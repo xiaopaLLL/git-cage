@@ -9,12 +9,12 @@ use crate::{
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
-    runner::{
-        pty_worker::{PtySpawnConfig, PtyWorker},
-        TaskManager, TaskSpec,
+    runner::{pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec},
+    sandbox::{
+        create_driver, detect_host_tier,
+        hydrate::{hydrate_worktree, HydrationReport},
+        SandboxDriver, SandboxPolicy,
     },
-    sandbox::detect_host_tier,
-    sandbox::hydrate::{hydrate_worktree, HydrationReport},
     ui,
 };
 use anyhow::{bail, Context, Result};
@@ -54,8 +54,8 @@ pub enum Commands {
     },
     /// Run an agent or a command after --.
     ///
-    /// Runs without OS sandbox enforcement. Agents receive auto-approval
-    /// flags by default. Pass --no-sandbox to omit those flags.
+    /// Uses the host sandbox tier reported by doctor. Pass --no-sandbox
+    /// to disable sandboxing and omit agent auto-approval flags.
     Run {
         #[arg(short, long)]
         agent: Option<String>,
@@ -162,21 +162,22 @@ pub fn run_cli() -> Result<()> {
             no_sandbox,
             passthrough,
         } => {
-            let spec = prepare_task(
+            let (spec, policy) = prepare_task(
                 agent.as_deref(),
                 prompt.as_deref(),
                 name.as_deref(),
-                !no_sandbox,
+                no_sandbox,
                 &passthrough,
                 verify,
             )?;
+            let driver = create_driver(policy.disabled);
             if no_tui {
-                run_headless(spec)?;
+                run_headless(spec, driver.as_ref(), &policy)?;
             } else {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone());
-                manager.spawn_task(spec, None)?;
-                ui::run_dashboard(&mut manager, rx, tx, detect_host_tier())?;
+                manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
+                ui::run_dashboard(&mut manager, rx, tx, driver.tier())?;
             }
         }
         Commands::Race { .. } => bail!("race not yet implemented"),
@@ -210,11 +211,7 @@ fn doctor() -> Result<()> {
     };
     println!("  {:<20} {OS}/{ARCH}", "OS/Arch");
     print_probe(probe_binary("git", "git"));
-    println!(
-        "  {:<20} {} (platform estimate)",
-        "Host Sandbox Tier",
-        detect_host_tier()
-    );
+    println!("  {:<20} {}", "Host Sandbox Tier", detect_host_tier());
     println!("Agent CLIs");
     for probe in probe_adapters(&config) {
         print_probe(probe);
@@ -230,14 +227,15 @@ fn prepare_task(
     agent: Option<&str>,
     prompt: Option<&str>,
     name: Option<&str>,
-    auto_approve: bool,
+    no_sandbox: bool,
     passthrough: &[String],
     verify: Option<String>,
-) -> Result<TaskSpec> {
+) -> Result<(TaskSpec, SandboxPolicy)> {
     let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
     let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
-    let command = adapter.build_command(prompt, auto_approve, passthrough)?;
+    let disabled = no_sandbox || config.sandbox.disable;
+    let command = adapter.build_command(prompt, !disabled, passthrough)?;
     let id = match name {
         Some(raw) => worktree::sanitize_id(raw),
         None => {
@@ -249,7 +247,8 @@ fn prepare_task(
         }
     };
     let (task, _) = spawn(&ctx, &config, &id, None, Some(adapter.id()))?;
-    Ok(TaskSpec {
+    let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
+    let spec = TaskSpec {
         id,
         agent_label: adapter.id().to_owned(),
         branch: task.branch,
@@ -263,10 +262,41 @@ fn prepare_task(
         verify_cmd: verify.or(config.verify),
         rows: 24,
         cols: 80,
+    };
+    Ok((spec, policy))
+}
+
+fn sandbox_policy(
+    ctx: &RepoContext,
+    task: &WorktreeMetadata,
+    config: &CageConfig,
+    command: &adapter::CommandSpec,
+    disabled: bool,
+) -> Result<SandboxPolicy> {
+    // Git may append a suffix if another checkout has the same basename.
+    let git_dir = git::run_git(&task.path, &["rev-parse", "--absolute-git-dir"])?;
+    let worktree_id = Path::new(&git_dir)
+        .file_name()
+        .and_then(|id| id.to_str())
+        .context("Resolving Git worktree id")?;
+    let extra_rw_paths = config
+        .sandbox
+        .extra_rw_paths
+        .iter()
+        .chain(&command.rw_config_dirs)
+        .map(|path| ctx.repo_root.join(path))
+        .collect();
+    Ok(SandboxPolicy {
+        worktree_path: task.path.clone(),
+        repo_root: ctx.repo_root.clone(),
+        git_common_dir: ctx.git_common_dir.clone(),
+        worktree_id: worktree_id.to_owned(),
+        extra_rw_paths,
+        disabled,
     })
 }
 
-fn run_headless(spec: TaskSpec) -> Result<()> {
+fn run_headless(spec: TaskSpec, driver: &dyn SandboxDriver, policy: &SandboxPolicy) -> Result<()> {
     let cfg = PtySpawnConfig {
         command: spec.command,
         cwd: spec.worktree_path,
@@ -274,8 +304,9 @@ fn run_headless(spec: TaskSpec) -> Result<()> {
         rows: spec.rows,
         cols: spec.cols,
     };
-    let mut worker = PtyWorker::spawn(cfg, || {}, |_| {})?;
+    let (mut worker, guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})?;
     let code = worker.wait()?;
+    drop(guard);
     let output = worker
         .parser()
         .lock()
