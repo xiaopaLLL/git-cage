@@ -4,11 +4,13 @@ use crate::{
         probe::{probe_adapters, probe_binary, probe_editors, ProbeResult},
     },
     config::CageConfig,
+    event::VerifyOutcome,
     git::{
         self,
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
+    observer::{conflict::ConflictRadar, verifier::run_verify},
     runner::{pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec},
     sandbox::{
         create_driver, detect_host_tier,
@@ -23,7 +25,7 @@ use std::{
     env::consts::{ARCH, OS},
     path::Path,
     sync::mpsc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Parser)]
@@ -177,6 +179,11 @@ pub fn run_cli() -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone());
                 manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
+                let _radar = ConflictRadar::start(
+                    manager.worktree_targets(),
+                    Duration::from_secs(2),
+                    tx.clone(),
+                )?;
                 ui::run_dashboard(&mut manager, rx, tx, driver.tier())?;
             }
         }
@@ -188,6 +195,11 @@ pub fn run_cli() -> Result<()> {
             for task in worktree::list_metadata(&ctx)? {
                 manager.register_existing_worktree(task);
             }
+            let _radar = ConflictRadar::start(
+                manager.worktree_targets(),
+                Duration::from_secs(2),
+                tx.clone(),
+            )?;
             ui::run_dashboard(&mut manager, rx, tx, detect_host_tier())?;
         }
         Commands::Open { .. } => bail!("open not yet implemented"),
@@ -259,7 +271,7 @@ fn prepare_task(
             ("CAGE_PORT".into(), task.port.to_string()),
             ("CAGE_TASK_ID".into(), task.id),
         ],
-        verify_cmd: verify.or(config.verify),
+        verify_cmd: verify.or_else(|| config.verify.clone()),
         rows: 24,
         cols: 80,
     };
@@ -297,9 +309,10 @@ fn sandbox_policy(
 }
 
 fn run_headless(spec: TaskSpec, driver: &dyn SandboxDriver, policy: &SandboxPolicy) -> Result<()> {
+    let extra_env = spec.verify_env();
     let cfg = PtySpawnConfig {
         command: spec.command,
-        cwd: spec.worktree_path,
+        cwd: spec.worktree_path.clone(),
         env: spec.extra_env,
         rows: spec.rows,
         cols: spec.cols,
@@ -318,6 +331,16 @@ fn run_headless(spec: TaskSpec, driver: &dyn SandboxDriver, policy: &SandboxPoli
     }
     if code != 0 {
         bail!("Task {} exited with code {code}", spec.id);
+    }
+    if let Some(cmd) = spec.verify_cmd {
+        match run_verify(&spec.worktree_path, &cmd, &extra_env) {
+            VerifyOutcome::Passed { summary } => println!("{summary}"),
+            VerifyOutcome::Failed { exit_code, output } => {
+                eprintln!("{output}");
+                bail!("Verify failed with exit code {exit_code}");
+            }
+            VerifyOutcome::Pending | VerifyOutcome::Running => bail!("Verification did not finish"),
+        }
     }
     Ok(())
 }
@@ -350,4 +373,50 @@ fn spawn(
         return Err(error);
     }
     result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{git::tests::TempRepo, sandbox::DisabledSandboxDriver};
+
+    #[test]
+    fn headless_verifies_only_successful_tasks() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let policy = SandboxPolicy {
+            worktree_path: repo.0.clone(),
+            repo_root: repo.0.clone(),
+            git_common_dir: repo.0.join(".git"),
+            worktree_id: "local".into(),
+            extra_rw_paths: vec![],
+            disabled: true,
+        };
+        let run = |agent: &str, check: &str| {
+            let spec = TaskSpec {
+                id: "local".into(),
+                agent_label: "local".into(),
+                branch: worktree::branch_name("local"),
+                worktree_path: repo.0.clone(),
+                port: 4000,
+                command: adapter::CommandSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), agent.into()],
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                extra_env: vec![("CAGE_TASK_ID".into(), "local".into())],
+                verify_cmd: Some(check.into()),
+                rows: 24,
+                cols: 80,
+            };
+            run_headless(spec, &DisabledSandboxDriver, &policy)
+        };
+        run("exit 0", r#"test "$CAGE_TASK_ID" = local && test -d .git"#)?;
+        let err = run("exit 0", "echo bad-verify >&2; exit 5").unwrap_err();
+        assert_eq!(err.to_string(), "Verify failed with exit code 5");
+        let err = run("exit 2", "echo unexpected > marker").unwrap_err();
+        assert_eq!(err.to_string(), "Task local exited with code 2");
+        assert!(!repo.0.join("marker").exists());
+        Ok(())
+    }
 }

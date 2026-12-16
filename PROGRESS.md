@@ -15,14 +15,17 @@
 - Implemented `event.rs`, `runner/mod.rs`, `ui/*`, interactive `cage run` / `cage ui`, `tests/concurrent_runner.rs`.
 
 ### M4: Cross-Platform OS Sandbox Layer (DONE)
+- Implemented Linux Landlock trampoline + `/proc` tree guard, macOS Seatbelt profile + guard, Windows Job Object guard, integrated into `runner` and `cli`, `tests/sandbox_isolation.rs`.
+
+### M5: Real-Time Conflict Radar & Automatic Post-Exit Verifier (DONE)
 - **Implemented:**
-  - `src/sandbox/mod.rs`: `compute_rw_paths` (explicitly excluding `repo_root`), `DisabledSandboxDriver`, `create_driver`, real runtime `detect_host_tier()`, trampoline dispatch.
-  - `src/sandbox/linux.rs`: Runtime Landlock probing, `__sandbox-exec --policy-json <json> -- <cmd...>` self-reexec trampoline, `AccessFs` read-only `/` + whitelisted RW paths + `CommandExt::exec()`, and `/proc` recursive descendant reaping `SandboxGuard`.
-  - `src/sandbox/macos.rs`: Seatbelt `.sb` profile generator, `/usr/bin/sandbox-exec` wrapping, and RAII profile/process-group cleanup guard.
-  - `src/sandbox/windows.rs`: Win32 anonymous Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and RAII `TerminateJobObject` + `CloseHandle` guard.
-  - `src/runner/mod.rs` & `src/cli.rs`: `spawn_sandboxed_task`, sandbox integration into both TUI and `--no-tui` runs, accurate `cage doctor` tier reporting.
-  - `tests/sandbox_isolation.rs`: 5 real-host isolation tests verifying Landlock blocks main-checkout writes, permits worktree edits & `git commit`, honors `--no-sandbox`, and reaps nested background process trees cleanly.
-- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings!), `cargo test` (19 unit + 14 integration = 33 passed, 0 failed). Zero AGENTS.md redline violations.
+  - `src/observer/conflict.rs`: `scan_worktrees` + `ConflictRadar` background thread polling every 2s (deduplicated sorted task IDs, instant shutdown via `Drop`).
+  - `src/observer/verifier.rs`: `run_verify` (combined stdout/stderr capped at 16 KiB, inherits task env) + `spawn_verify`.
+  - `src/runner/mod.rs`: `TaskManager::apply_process_exited` triggers `spawn_verify` on exit 0; `worktree_targets()` helper for radar.
+  - `src/ui/app.rs` & `src/ui/layout.rs`: `ModalState::VerifyLog` toggled by `v`, bottom border verify/conflict indicators, cleaned up top-bar `Sandbox: {}` badge.
+  - `src/cli.rs`: `--verify` / `.cage.toml` verify integration in both headless and TUI runs, `ConflictRadar` started for `cage run` and `cage ui`.
+  - `tests/observer_flow.rs`: End-to-end conflict radar, auto-verifier pass/fail/skip, and CLI headless verify tests.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (25 unit + 17 integration = 42 passed, 0 failed). Zero AGENTS.md redline violations.
 
 ## Next Milestone
-- **M5:** Real-time cross-worktree conflict radar (`observer/conflict.rs`) and automatic post-exit verifier (`observer/verifier.rs`), integrated into `ui/mod.rs` / `ui/layout.rs` / `cli.rs` (including verify failure log viewer / banner and conflict highlights) + integration tests.
+- **M6:** Race mode (`cage race`), one-click merge/squash & cleanup (`cage accept` + TUI `m`), and desktop IDE launch (`cage open` + TUI `o`), plus full end-to-end local race -> verify (1 pass, 1 fail) -> accept -> clean repo integration test.

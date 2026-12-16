@@ -44,7 +44,7 @@ fn header(state: &AppState, count: usize) -> Line<'static> {
     };
     Line::from(vec![
         " git-cage ".black().on_cyan().bold(),
-        format!("  Sandbox: {} (host)  Tasks: {count}  ", state.sandbox_tier).into(),
+        format!("  Sandbox: {}  Tasks: {count}  ", state.sandbox_tier).into(),
         if state.conflict_count > 0 {
             conflicts.red().bold()
         } else {
@@ -106,7 +106,16 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
     } else {
         Color::DarkGray
     };
-    let block = Block::bordered().title(title).border_style(border);
+    let mut block = Block::bordered().title(title).border_style(border);
+    if let Some(outcome) = &task.verify {
+        block = block.title_bottom(match outcome {
+            VerifyOutcome::Failed { exit_code, .. } => {
+                format!(" Verify FAILED (exit {exit_code}) · press v for log ").red()
+            }
+            VerifyOutcome::Passed { summary } => format!(" Verify PASSED: {summary} ").green(),
+            VerifyOutcome::Running | VerifyOutcome::Pending => " Verifying... ".yellow(),
+        });
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(parser) = task.parser() {
@@ -122,6 +131,39 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
     }
 }
 
+fn verify_log(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
+    let Some(outcome) = state
+        .selected_task(tasks)
+        .and_then(|task| task.verify.as_ref())
+    else {
+        return;
+    };
+    let (title, body) = match outcome {
+        VerifyOutcome::Passed { summary } => (" Passed ".green(), summary.as_str()),
+        VerifyOutcome::Failed { exit_code, output } => (
+            format!(" Failed (exit {exit_code}) ").red(),
+            output.as_str(),
+        ),
+        VerifyOutcome::Pending | VerifyOutcome::Running => (" Verifying... ".yellow(), ""),
+    };
+    let popup = frame
+        .area()
+        .centered(Constraint::Percentage(75), Constraint::Percentage(60));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(body)
+            .wrap(Wrap { trim: false })
+            .scroll((state.verify_scroll, 0))
+            .block(
+                Block::bordered()
+                    .title(title)
+                    .title_bottom(" Esc / v to close ")
+                    .title_bottom(" ↑/↓ scroll "),
+            ),
+        popup,
+    );
+}
+
 pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
     let [top, left, right, bottom] = panes(frame.area());
     frame.render_widget(header(state, tasks.len()), top);
@@ -134,7 +176,7 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
     terminal(frame, right, state, tasks);
 
     let hint = match state.mode {
-        InputMode::Normal => " j/k select  i attach  o open  m accept  q quit",
+        InputMode::Normal => " j/k select  i attach  v verify  o open  m accept  q quit",
         InputMode::Attach => " Esc or Ctrl+] detach  ·  keys go to the task",
     };
     let mut footer = Line::default();
@@ -142,10 +184,20 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
         footer.push_span(message.as_str().yellow());
         footer.push_span("  ");
     }
+    if let Some(task) = state.selected_task(tasks).filter(|task| task.has_conflict) {
+        footer.push_span(" Conflict: ".red().bold());
+        for (path, ids) in &state.conflicting_files {
+            if ids.contains(&task.id) {
+                footer.push_span(format!("{} ", path.display()).red());
+            }
+        }
+    }
     footer.push_span(hint);
     frame.render_widget(footer, bottom);
 
-    if state.modal == ModalState::ConfirmQuit {
+    if state.modal == ModalState::VerifyLog {
+        verify_log(frame, state, tasks);
+    } else if state.modal == ModalState::ConfirmQuit {
         let popup = frame
             .area()
             .centered(Constraint::Length(42), Constraint::Length(5));
@@ -217,6 +269,8 @@ mod tests {
             "hello PTY",
             "Δ3",
             "[PASS]",
+            "Verify PASSED: done",
+            "Conflict: shared",
             "!",
         ] {
             assert!(screen.contains(text), "missing {text} in {screen}");
@@ -232,6 +286,71 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains("4001") && screen.contains("Quit"));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_modal_shows_failure_and_preserves_selection() -> Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let v = press(KeyCode::Char('v'));
+        state.handle_key(v, manager.tasks());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("No verify output for selected task")
+        );
+        manager.apply_verify_finished(
+            "live",
+            VerifyOutcome::Failed {
+                exit_code: 7,
+                output: "first line\nboom-log".into(),
+            },
+        );
+        let snapshot = ConflictSnapshot {
+            conflicts: [("shared.txt".into(), vec!["live".into(), "idle".into()])].into(),
+            changed_counts: [("live".into(), 1)].into(),
+        };
+        manager.apply_conflict_snapshot(&snapshot);
+        state.apply_conflict_snapshot(&snapshot);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut screen = |state: &AppState| -> Result<String> {
+            terminal.draw(|frame| render(frame, state, manager.tasks()))?;
+            Ok(terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect())
+        };
+        let dashboard = screen(&state)?;
+        for text in [
+            "! Δ1 [FAIL]",
+            "Verify FAILED (exit 7)",
+            "shared.txt",
+            "v verify",
+        ] {
+            assert!(dashboard.contains(text), "missing {text} in {dashboard}");
+        }
+        for close in [
+            KeyCode::Esc,
+            KeyCode::Char('v'),
+            KeyCode::Char('q'),
+            KeyCode::Enter,
+        ] {
+            state.handle_key(v, manager.tasks());
+            assert_eq!(state.modal, ModalState::VerifyLog);
+            let log = screen(&state)?;
+            for text in ["Failed (exit 7)", "boom-log", "Esc / v to close"] {
+                assert!(log.contains(text));
+            }
+            state.handle_key(press(close), manager.tasks());
+            assert_eq!(state.modal, ModalState::None);
+            assert_eq!(state.selected, 0);
+        }
         Ok(())
     }
 }

@@ -35,7 +35,19 @@ pub struct TaskSpec {
     pub cols: u16,
 }
 
+impl TaskSpec {
+    pub(crate) fn verify_env(&self) -> Vec<(String, String)> {
+        self.command
+            .extra_env
+            .iter()
+            .chain(&self.extra_env)
+            .cloned()
+            .collect()
+    }
+}
+
 pub struct ManagedTask {
+    extra_env: Vec<(String, String)>,
     pub id: TaskId,
     pub agent_label: String,
     pub branch: String,
@@ -56,6 +68,7 @@ impl ManagedTask {
     fn from_metadata(meta: WorktreeMetadata) -> Self {
         let now = Instant::now();
         Self {
+            extra_env: Vec::new(),
             id: meta.id,
             agent_label: meta.agent.unwrap_or_else(|| "worktree".into()),
             branch: meta.branch,
@@ -124,6 +137,7 @@ impl ManagedTask {
             .transpose();
         if self.is_running() {
             self.status = TaskStatus::Killed;
+            self.verify = None;
             self.finished_at = Some(Instant::now());
         }
         killed.with_context(|| format!("Stopping task {}", self.id))?;
@@ -234,6 +248,7 @@ impl TaskManager {
             "Duplicate task id {}",
             spec.id
         );
+        let extra_env = spec.verify_env();
         let config = PtySpawnConfig {
             command: spec.command,
             cwd: spec.worktree_path.clone(),
@@ -266,6 +281,7 @@ impl TaskManager {
         }
         .with_context(|| format!("Starting task {}", spec.id))?;
         self.tasks.push(ManagedTask {
+            extra_env,
             id: spec.id,
             agent_label: spec.agent_label,
             branch: spec.branch,
@@ -304,10 +320,38 @@ impl TaskManager {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
+    pub fn worktree_targets(&self) -> Vec<(TaskId, PathBuf)> {
+        self.tasks
+            .iter()
+            .map(|task| (task.id.clone(), task.worktree_path.clone()))
+            .collect()
+    }
+
     pub fn apply_process_exited(&mut self, task_id: &str, exit_code: i32) {
-        if let Some(task) = self.get_mut(task_id).filter(|task| task.is_running()) {
-            task.status = TaskStatus::Exited(exit_code);
-            task.finished_at = Some(Instant::now());
+        let tx = self.event_tx.clone();
+        let Some(task) = self.get_mut(task_id).filter(|task| task.is_running()) else {
+            return;
+        };
+        task.status = TaskStatus::Exited(exit_code);
+        task.finished_at = Some(Instant::now());
+        if exit_code != 0 {
+            task.verify = None;
+            return;
+        }
+        if let Some(cmd) = &task.verify_cmd {
+            task.verify = Some(VerifyOutcome::Running);
+            if let Err(err) = crate::observer::verifier::spawn_verify(
+                task.id.clone(),
+                task.worktree_path.clone(),
+                cmd.clone(),
+                std::mem::take(&mut task.extra_env),
+                tx,
+            ) {
+                task.verify = Some(VerifyOutcome::Failed {
+                    exit_code: -1,
+                    output: format!("{err:#}"),
+                });
+            }
         }
     }
 

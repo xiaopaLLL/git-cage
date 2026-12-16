@@ -18,6 +18,7 @@ pub enum InputMode {
 pub enum ModalState {
     None,
     ConfirmQuit,
+    VerifyLog,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub struct AppState {
     pub selected: usize,
     pub mode: InputMode,
     pub modal: ModalState,
+    pub verify_scroll: u16,
     pub sandbox_tier: SandboxTier,
     pub conflict_count: usize,
     pub conflicting_files: Vec<(PathBuf, Vec<TaskId>)>,
@@ -47,6 +49,7 @@ impl AppState {
             selected: 0,
             mode: InputMode::Normal,
             modal: ModalState::None,
+            verify_scroll: 0,
             sandbox_tier,
             conflict_count: 0,
             conflicting_files: Vec::new(),
@@ -79,6 +82,22 @@ impl AppState {
             return UiEffect::None;
         }
         self.dirty = true;
+        if self.modal == ModalState::VerifyLog {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('v' | 'q') | KeyCode::Enter => {
+                    self.modal = ModalState::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.verify_scroll = self.verify_scroll.saturating_add(1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.verify_scroll = self.verify_scroll.saturating_sub(1)
+                }
+                KeyCode::Home => self.verify_scroll = 0,
+                _ => {}
+            }
+            return UiEffect::None;
+        }
         if self.modal == ModalState::ConfirmQuit {
             match key.code {
                 KeyCode::Char('y' | 'q') | KeyCode::Enter => return UiEffect::Quit,
@@ -117,6 +136,14 @@ impl AppState {
                     self.mode = InputMode::Attach;
                 } else {
                     self.status_message = Some("Selected task has no active PTY".into());
+                }
+            }
+            KeyCode::Char('v') => {
+                if selected.is_some_and(|task| task.verify.is_some()) {
+                    self.modal = ModalState::VerifyLog;
+                    self.verify_scroll = 0;
+                } else {
+                    self.status_message = Some("No verify output for selected task".into());
                 }
             }
             KeyCode::Char('o') => {
