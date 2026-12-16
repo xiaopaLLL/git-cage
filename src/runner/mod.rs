@@ -1,1 +1,330 @@
 pub mod pty_worker;
+
+use crate::{
+    adapter::CommandSpec,
+    event::{AppEvent, ConflictSnapshot, TaskId, VerifyOutcome},
+    git::worktree::WorktreeMetadata,
+    sandbox::SandboxGuard,
+};
+use anyhow::{ensure, Context, Result};
+use pty_worker::{PtySpawnConfig, PtyWorker};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Running,
+    Exited(i32),
+    Killed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskSpec {
+    pub id: TaskId,
+    pub agent_label: String,
+    pub branch: String,
+    pub worktree_path: PathBuf,
+    pub port: u16,
+    pub command: CommandSpec,
+    pub extra_env: Vec<(String, String)>,
+    pub verify_cmd: Option<String>,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+pub struct ManagedTask {
+    pub id: TaskId,
+    pub agent_label: String,
+    pub branch: String,
+    pub worktree_path: PathBuf,
+    pub port: u16,
+    pub started_at: Instant,
+    pub finished_at: Option<Instant>,
+    pub status: TaskStatus,
+    pub verify_cmd: Option<String>,
+    pub verify: Option<VerifyOutcome>,
+    pub changed_files: usize,
+    pub has_conflict: bool,
+    worker: Option<PtyWorker>,
+    guard: Option<Box<dyn SandboxGuard>>,
+}
+
+impl ManagedTask {
+    fn from_metadata(meta: WorktreeMetadata) -> Self {
+        let now = Instant::now();
+        Self {
+            id: meta.id,
+            agent_label: meta.agent.unwrap_or_else(|| "worktree".into()),
+            branch: meta.branch,
+            worktree_path: meta.path,
+            port: meta.port,
+            started_at: now,
+            finished_at: Some(now),
+            status: TaskStatus::Exited(0),
+            verify_cmd: None,
+            verify: None,
+            changed_files: 0,
+            has_conflict: false,
+            worker: None,
+            guard: None,
+        }
+    }
+
+    pub fn has_pty(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == TaskStatus::Running
+    }
+
+    pub fn parser(&self) -> Option<Arc<Mutex<vt100::Parser>>> {
+        self.worker.as_ref().map(PtyWorker::parser)
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.finished_at
+            .unwrap_or_else(Instant::now)
+            .duration_since(self.started_at)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.worker.as_ref().and_then(PtyWorker::pid)
+    }
+
+    pub fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(self.is_running(), "Task {} is not running", self.id);
+        self.worker
+            .as_ref()
+            .context("Task has no PTY")?
+            .write_input(bytes)
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            worker.resize(rows, cols)?;
+        }
+        Ok(())
+    }
+
+    pub fn terminate(&mut self) -> Result<()> {
+        let killed = self
+            .worker
+            .take()
+            .map(|mut worker| worker.kill())
+            .transpose();
+        let guarded = self
+            .guard
+            .take()
+            .map(|mut guard| guard.terminate())
+            .transpose();
+        if self.is_running() {
+            self.status = TaskStatus::Killed;
+            self.finished_at = Some(Instant::now());
+        }
+        killed.with_context(|| format!("Stopping task {}", self.id))?;
+        guarded.with_context(|| format!("Terminating sandbox for {}", self.id))?;
+        Ok(())
+    }
+}
+
+pub struct TaskManager {
+    tasks: Vec<ManagedTask>,
+    event_tx: mpsc::Sender<AppEvent>,
+}
+
+impl TaskManager {
+    pub fn new(event_tx: mpsc::Sender<AppEvent>) -> Self {
+        Self {
+            tasks: Vec::new(),
+            event_tx,
+        }
+    }
+
+    pub fn spawn_task(
+        &mut self,
+        spec: TaskSpec,
+        guard: Option<Box<dyn SandboxGuard>>,
+    ) -> Result<()> {
+        ensure!(
+            self.get(&spec.id).is_none(),
+            "Duplicate task id {}",
+            spec.id
+        );
+        let config = PtySpawnConfig {
+            command: spec.command,
+            cwd: spec.worktree_path.clone(),
+            env: spec.extra_env,
+            rows: spec.rows,
+            cols: spec.cols,
+        };
+        let dirty_tx = self.event_tx.clone();
+        let dirty_id = spec.id.clone();
+        let exit_tx = self.event_tx.clone();
+        let exit_id = spec.id.clone();
+        let started_at = Instant::now();
+        let worker = PtyWorker::spawn(
+            config,
+            move || {
+                let _ = dirty_tx.send(AppEvent::TerminalDirty(dirty_id.clone()));
+            },
+            move |exit_code| {
+                let _ = exit_tx.send(AppEvent::ProcessExited {
+                    task_id: exit_id.clone(),
+                    exit_code,
+                });
+            },
+        )
+        .with_context(|| format!("Starting task {}", spec.id))?;
+        self.tasks.push(ManagedTask {
+            id: spec.id,
+            agent_label: spec.agent_label,
+            branch: spec.branch,
+            worktree_path: spec.worktree_path,
+            port: spec.port,
+            started_at,
+            finished_at: None,
+            status: TaskStatus::Running,
+            verify: spec.verify_cmd.as_ref().map(|_| VerifyOutcome::Pending),
+            verify_cmd: spec.verify_cmd,
+            changed_files: 0,
+            has_conflict: false,
+            worker: Some(worker),
+            guard,
+        });
+        Ok(())
+    }
+
+    pub fn register_existing_worktree(&mut self, meta: WorktreeMetadata) {
+        self.tasks.push(ManagedTask::from_metadata(meta));
+    }
+
+    pub fn tasks(&self) -> &[ManagedTask] {
+        &self.tasks
+    }
+
+    pub fn tasks_mut(&mut self) -> &mut [ManagedTask] {
+        &mut self.tasks
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ManagedTask> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut ManagedTask> {
+        self.tasks.iter_mut().find(|task| task.id == id)
+    }
+
+    pub fn apply_process_exited(&mut self, task_id: &str, exit_code: i32) {
+        if let Some(task) = self.get_mut(task_id).filter(|task| task.is_running()) {
+            task.status = TaskStatus::Exited(exit_code);
+            task.finished_at = Some(Instant::now());
+        }
+    }
+
+    pub fn apply_verify_finished(&mut self, task_id: &str, outcome: VerifyOutcome) {
+        if let Some(task) = self.get_mut(task_id) {
+            task.verify = Some(outcome);
+        }
+    }
+
+    pub fn apply_conflict_snapshot(&mut self, snapshot: &ConflictSnapshot) {
+        for task in &mut self.tasks {
+            task.changed_files = snapshot
+                .changed_counts
+                .get(&task.id)
+                .copied()
+                .unwrap_or_default();
+            task.has_conflict = snapshot
+                .conflicts
+                .values()
+                .any(|ids| ids.contains(&task.id));
+        }
+    }
+
+    pub fn resize_all(&self, rows: u16, cols: u16) {
+        for task in &self.tasks {
+            let _ = task.resize(rows, cols);
+        }
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.tasks.iter().any(ManagedTask::is_running)
+    }
+
+    pub fn terminate_all(&mut self) {
+        for task in &mut self.tasks {
+            let _ = task.terminate();
+        }
+    }
+}
+
+impl Drop for TaskManager {
+    fn drop(&mut self) {
+        self.terminate_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::git::{tests::TempRepo, worktree::branch_name};
+
+    pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
+        let (tx, rx) = mpsc::channel();
+        let mut manager = TaskManager::new(tx);
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd",
+                vec!["/d", "/c", "echo \x1b[31mhello PTY\x1b[0m& set /p line="],
+            )
+        } else {
+            (
+                "sh",
+                vec!["-c", r"printf '\033[31mhello PTY\033[0m\n'; read line"],
+            )
+        };
+        manager.spawn_task(
+            TaskSpec {
+                id: "live".into(),
+                agent_label: "local".into(),
+                branch: branch_name("live"),
+                worktree_path: repo.0.clone(),
+                port: 4000,
+                command: CommandSpec {
+                    program: program.into(),
+                    args: args.into_iter().map(str::to_owned).collect(),
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                extra_env: vec![],
+                verify_cmd: None,
+                rows: 26,
+                cols: 68,
+            },
+            None,
+        )?;
+        manager.register_existing_worktree(WorktreeMetadata {
+            id: "idle".into(),
+            branch: branch_name("idle"),
+            agent: None,
+            path: repo.0.clone(),
+            port: 4001,
+        });
+        let parser = manager.tasks()[0].parser().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("hello PTY")
+        {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        Ok(manager)
+    }
+}

@@ -9,15 +9,20 @@ use crate::{
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
-    runner::pty_worker::{PtySpawnConfig, PtyWorker},
+    runner::{
+        pty_worker::{PtySpawnConfig, PtyWorker},
+        TaskManager, TaskSpec,
+    },
     sandbox::detect_host_tier,
     sandbox::hydrate::{hydrate_worktree, HydrationReport},
+    ui,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
     env::consts::{ARCH, OS},
     path::Path,
+    sync::mpsc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -49,7 +54,7 @@ pub enum Commands {
     },
     /// Run an agent or a command after --.
     ///
-    /// M2 runs without OS sandbox enforcement. Agents receive auto-approval
+    /// Runs without OS sandbox enforcement. Agents receive auto-approval
     /// flags by default. Pass --no-sandbox to omit those flags.
     Run {
         #[arg(short, long)]
@@ -148,28 +153,42 @@ pub fn run_cli() -> Result<()> {
             }
         }
         Commands::Doctor => doctor()?,
-        Commands::Run { no_tui: false, .. } => {
-            bail!(
-                "Interactive TUI mode will be implemented in M3; \
-                 pass --no-tui to run in headless PTY mode"
-            )
-        }
         Commands::Run {
             agent,
             prompt,
             name,
+            verify,
+            no_tui,
             no_sandbox,
             passthrough,
-            ..
-        } => run_headless(
-            agent.as_deref(),
-            prompt.as_deref(),
-            name.as_deref(),
-            !no_sandbox,
-            &passthrough,
-        )?,
+        } => {
+            let spec = prepare_task(
+                agent.as_deref(),
+                prompt.as_deref(),
+                name.as_deref(),
+                !no_sandbox,
+                &passthrough,
+                verify,
+            )?;
+            if no_tui {
+                run_headless(spec)?;
+            } else {
+                let (tx, rx) = mpsc::channel();
+                let mut manager = TaskManager::new(tx.clone());
+                manager.spawn_task(spec, None)?;
+                ui::run_dashboard(&mut manager, rx, tx, detect_host_tier())?;
+            }
+        }
         Commands::Race { .. } => bail!("race not yet implemented"),
-        Commands::Ui => bail!("ui not yet implemented"),
+        Commands::Ui => {
+            let ctx = git::discover(Path::new("."))?;
+            let (tx, rx) = mpsc::channel();
+            let mut manager = TaskManager::new(tx.clone());
+            for task in worktree::list_metadata(&ctx)? {
+                manager.register_existing_worktree(task);
+            }
+            ui::run_dashboard(&mut manager, rx, tx, detect_host_tier())?;
+        }
         Commands::Open { .. } => bail!("open not yet implemented"),
         Commands::Accept { .. } => bail!("accept not yet implemented"),
     }
@@ -207,13 +226,14 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
-fn run_headless(
+fn prepare_task(
     agent: Option<&str>,
     prompt: Option<&str>,
     name: Option<&str>,
     auto_approve: bool,
     passthrough: &[String],
-) -> Result<()> {
+    verify: Option<String>,
+) -> Result<TaskSpec> {
     let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
     let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
@@ -229,15 +249,30 @@ fn run_headless(
         }
     };
     let (task, _) = spawn(&ctx, &config, &id, None, Some(adapter.id()))?;
-    let cfg = PtySpawnConfig {
+    Ok(TaskSpec {
+        id,
+        agent_label: adapter.id().to_owned(),
+        branch: task.branch,
+        worktree_path: task.path,
+        port: task.port,
         command,
-        cwd: task.path,
-        env: vec![
+        extra_env: vec![
             ("CAGE_PORT".into(), task.port.to_string()),
             ("CAGE_TASK_ID".into(), task.id),
         ],
+        verify_cmd: verify.or(config.verify),
         rows: 24,
         cols: 80,
+    })
+}
+
+fn run_headless(spec: TaskSpec) -> Result<()> {
+    let cfg = PtySpawnConfig {
+        command: spec.command,
+        cwd: spec.worktree_path,
+        env: spec.extra_env,
+        rows: spec.rows,
+        cols: spec.cols,
     };
     let mut worker = PtyWorker::spawn(cfg, || {}, |_| {})?;
     let code = worker.wait()?;
@@ -251,7 +286,7 @@ fn run_headless(
         println!("{output}");
     }
     if code != 0 {
-        bail!("Task {id} exited with code {code}");
+        bail!("Task {} exited with code {code}", spec.id);
     }
     Ok(())
 }
