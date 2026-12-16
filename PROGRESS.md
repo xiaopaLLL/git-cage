@@ -3,18 +3,20 @@
 ## Completed Milestones
 
 ### M0: Environment Check & Project Scaffold (DONE)
-- **Environment verified:**
-  - OS: Linux WSL2 (`6.18.58.1-microsoft-standard-WSL2`)
-  - Rust: `rustc 1.100.1`, `cargo 1.100.1`, `clippy`, `rustfmt`
-  - Git: `git 2.34.1`
-  - Codex CLI: `codex-cli 0.177.4` (via nvm, model `gpt-6.3-astra`)
-- **Project setup:**
-  - Initialized Git repository on `main` branch.
-  - Configured `Cargo.toml` (`name = "git-cage"`, `[[bin]] name = "cage"`, `[lib] name = "git_cage"`).
-  - Locked compatible TUI/PTY crates: `tui-term 0.3.4`, `vt100 0.16.2`, `ratatui 0.30`, `crossterm 0.29`, `portable-pty 0.9`, plus `clap 4.6`, `anyhow`, `serde`, `serde_json`, `toml 1.2`, `which 8.0`, and target-gated `landlock 0.4` (Linux) / `windows-sys 0.101` (Windows).
-  - Created full module skeleton (`cli`, `config`, `event`, `git/*`, `adapter/*`, `sandbox/*`, `runner/*`, `observer/*`, `ui/*`).
-  - Verified zero forbidden dependencies (`tokio`, `async-std`, `smol`, `git2`, `libgit2`).
-- **Verification:** `cargo check --all-targets`, `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` all passed.
+- Verified Linux WSL2 (`6.18.58.1`), `rustc 1.100.1`, `cargo 1.100.1`, `git 2.34.1`, `codex-cli 0.177.4`.
+- Initialized Git repository, `Cargo.toml` (`name = "git-cage"`, `[[bin]] name = "cage"`), and module skeleton.
+- Verified zero forbidden dependencies (`tokio`, `async-std`, `smol`, `git2`, `libgit2`).
+
+### M1: CLI Skeleton, Git Worktree Management & Hydration (DONE)
+- **Implemented:**
+  - `src/config.rs`: `.cage.toml` deserialization, defaults, and idempotent `write_default_template`.
+  - `src/git/mod.rs`: `RepoContext` discovery via `git rev-parse`, `run_git` wrapper, `current_branch`, idempotent `.git/info/exclude` injection (`.cage/`), `init_cage_dir`.
+  - `src/git/worktree.rs`: `WorktreeMetadata`, `WorktreeEntry`, `create_worktree`, `list_worktrees`, `remove_worktree`, `clean_all`, metadata JSON persistence under `.cage/meta/`.
+  - `src/git/diff.rs`: `status_porcelain`, `changed_files`, `diff_summary` (`git diff --shortstat`).
+  - `src/sandbox/hydrate.rs`: recursive file/dir copy, cross-platform symlinks, loopback TCP `allocate_port`, `hydrate_worktree`.
+  - `src/cli.rs`: Full `clap` command hierarchy (`doctor`, `init`, `spawn`, `run`, `race`, `ui`, `open`, `accept`, `clean`) with `init`, `spawn` (with rollback on error), and `clean` implemented.
+  - `tests/worktree_flow.rs`: 5 end-to-end integration tests against real temp Git repos (including compiled `cage` binary checks).
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` all passed (5 unit tests + 5 integration tests = 10 passed, 0 failed). Zero AGENTS.md redline violations.
 
 ## Next Milestone
-- **M1:** CLI skeleton (`cli.rs`), `.cage.toml` config parsing (`config.rs`), native Git worktree lifecycle + `.git/info/exclude` injection (`git/*`), worktree hydration (`sandbox/hydrate.rs`), CLI commands `init` / `spawn` / `clean`, and end-to-end integration test `tests/worktree_flow.rs`.
+- **M2:** Host CLI probe (`adapter/probe.rs`), adapter abstraction & presets (`adapter/mod.rs`, `adapter/presets.rs`), minimal `SandboxTier` reporting in `sandbox/mod.rs` (for `doctor`), single-task PTY worker (`runner/pty_worker.rs`), `cage doctor`, and `--no-tui` single-task `cage run` + PTY ANSI/input/exit-code unit & integration tests.

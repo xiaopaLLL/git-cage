@@ -1,1 +1,138 @@
-//! Configuration parsing for `.cage.toml`.
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CageConfig {
+    #[serde(default)]
+    pub hydrate: HydrateConfig,
+    pub verify: Option<String>,
+    #[serde(default = "default_port")]
+    pub base_port: u16,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub adapters: BTreeMap<String, CustomAdapterConfig>,
+}
+
+fn default_port() -> u16 {
+    4000
+}
+
+impl Default for CageConfig {
+    fn default() -> Self {
+        Self {
+            hydrate: HydrateConfig::default(),
+            verify: None,
+            base_port: default_port(),
+            sandbox: SandboxConfig::default(),
+            adapters: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct SandboxConfig {
+    pub extra_rw_paths: Vec<PathBuf>,
+    pub disable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CustomAdapterConfig {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub auto_approve_args: Vec<String>,
+    #[serde(default)]
+    pub rw_config_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HydrateConfig {
+    pub copy: Vec<PathBuf>,
+    pub symlink: Vec<PathBuf>,
+}
+
+impl Default for HydrateConfig {
+    fn default() -> Self {
+        Self {
+            copy: vec![".env".into(), ".env.local".into()],
+            symlink: vec!["node_modules".into(), ".venv".into(), "target".into()],
+        }
+    }
+}
+
+impl CageConfig {
+    pub fn load(repo_root: &Path) -> Result<Self> {
+        let path = repo_root.join(".cage.toml");
+        let contents = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            result => result.with_context(|| format!("Reading {}", path.display()))?,
+        };
+        toml::from_str(&contents).with_context(|| format!("Parsing {}", path.display()))
+    }
+
+    pub fn write_default_template(repo_root: &Path) -> Result<PathBuf> {
+        let path = repo_root.join(".cage.toml");
+        let template =
+            toml::to_string_pretty(&Self::default()).context("Serializing default config")?;
+        match fs::File::create_new(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && path.is_file() => (),
+            result => result
+                .with_context(|| format!("Creating {}", path.display()))?
+                .write_all(template.as_bytes())
+                .with_context(|| format!("Writing {}", path.display()))?,
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::tests::TempRepo;
+
+    #[test]
+    fn template_defaults_and_overrides() -> Result<()> {
+        let repo = TempRepo::new()?;
+        assert_eq!(CageConfig::load(&repo.0)?.base_port, 4000);
+        let path = CageConfig::write_default_template(&repo.0)?;
+        let config = CageConfig::load(&repo.0)?;
+        assert_eq!(
+            config.hydrate.copy,
+            [PathBuf::from(".env"), ".env.local".into()]
+        );
+        fs::write(
+            &path,
+            r#"base_port = 8000
+[hydrate]
+copy = []
+[sandbox]
+disable = true
+[adapters.local]
+program = "echo"
+"#,
+        )?;
+        CageConfig::write_default_template(&repo.0)?;
+        let config = CageConfig::load(&repo.0)?;
+        assert_eq!(config.base_port, 8000);
+        assert!(config.hydrate.copy.is_empty());
+        assert_eq!(config.hydrate.symlink, HydrateConfig::default().symlink);
+        assert!(config.sandbox.disable);
+        assert_eq!(config.adapters["local"].program, "echo");
+        fs::write(path, "base_port = -1")?;
+        assert!(CageConfig::load(&repo.0)
+            .unwrap_err()
+            .to_string()
+            .contains(".cage.toml"));
+        Ok(())
+    }
+}
