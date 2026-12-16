@@ -47,69 +47,90 @@ pub enum Commands {
     Doctor,
     /// Prepare the repository for cage worktrees.
     Init {
+        /// Create .cage.toml with defaults if it does not exist.
         #[arg(long)]
         write_config: bool,
     },
     /// Create and hydrate a task worktree.
     Spawn {
+        /// Task name used for the worktree and branch.
         name: String,
+        /// Start the task branch at this Git revision (default: HEAD).
         #[arg(long)]
         base: Option<String>,
     },
-    /// Run an agent or a command after --.
+    /// Run an agent or a command in a new worktree.
     ///
     /// Uses the host sandbox tier reported by doctor. Pass --no-sandbox
     /// to disable sandboxing and omit agent auto-approval flags.
     Run {
+        /// Use a built-in or configured agent adapter.
         #[arg(short, long)]
         agent: Option<String>,
+        /// Pass a prompt to the agent.
         #[arg(short, long)]
         prompt: Option<String>,
+        /// Set the task ID (default: run-<timestamp>).
         #[arg(long)]
         name: Option<String>,
+        /// Run this shell command after success, overriding the configured check.
         #[arg(long)]
         verify: Option<String>,
+        /// Print the final terminal screen without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
+        /// Disable sandboxing and omit agent auto-approval flags.
         #[arg(long)]
         no_sandbox: bool,
+        /// Command to run after --, or extra arguments for the selected agent.
         #[arg(last = true)]
         passthrough: Vec<String>,
     },
     /// Compare agents on the same prompt.
     Race {
+        /// Comma-separated adapter names (at least one required).
         #[arg(long, value_delimiter = ',')]
         agents: Vec<String>,
+        /// Give every contender this prompt.
         #[arg(short, long)]
         prompt: String,
+        /// Run this shell command after each successful task, overriding the configured check.
         #[arg(long)]
         verify: Option<String>,
+        /// Print a results table without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
+        /// Disable sandboxing and omit agent auto-approval flags.
         #[arg(long)]
         no_sandbox: bool,
     },
-    /// Show the task dashboard.
+    /// Show the dashboard for existing worktrees.
     Ui,
     /// Open a task worktree.
     Open {
+        /// Task ID to open in an editor.
         id: String,
+        /// Choose an editor executable (default order: cursor, code, zed).
         #[arg(long)]
         with: Option<String>,
     },
     /// Merge a task branch and remove all cage tasks unless --keep is set.
     Accept {
+        /// Task ID to merge into the current branch.
         id: String,
+        /// Combine the task changes into one commit.
         #[arg(long)]
         squash: bool,
+        /// Keep all task worktrees and branches after merging.
         #[arg(long)]
         keep: bool,
     },
     /// Remove worktrees and branches for one task or all cage tasks.
     Clean {
+        /// Remove only this task (default: all tasks).
         #[arg(long)]
         id: Option<String>,
-        /// Discard uncommitted changes and untracked files.
+        /// Discard uncommitted changes and untracked files during removal.
         #[arg(long)]
         force: bool,
     },

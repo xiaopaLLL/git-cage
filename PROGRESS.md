@@ -1,33 +1,31 @@
 # git-cage Development Progress
 
-## Completed Milestones
+## All Milestones Completed (M0 → M7)
 
 ### M0: Environment Check & Project Scaffold (DONE)
-- Initialized Git repo, `Cargo.toml`, and module skeleton.
+- Verified Linux WSL2 (`6.18.58.1`), `rustc 1.100.1`, `cargo 1.100.1`, `git 2.34.1`, `codex-cli 0.177.4`.
+- Initialized Git repository, `Cargo.toml` (`name = "git-cage"`, `[[bin]] name = "cage"`), and clean module skeleton.
 
 ### M1: CLI Skeleton, Git Worktree Management & Hydration (DONE)
-- Implemented `config.rs`, `git/*`, `sandbox/hydrate.rs`, `cli.rs` (`init`/`spawn`/`clean`), `tests/worktree_flow.rs`.
+- Implemented `src/config.rs`, `src/git/{mod,worktree,diff}.rs`, `src/sandbox/hydrate.rs`, `src/cli.rs` (`init`/`spawn`/`clean`), and `tests/worktree_flow.rs`.
 
 ### M2: Host CLI Probe, Adapter Layer & Single-Task PTY Worker (DONE)
-- Implemented `adapter/*`, `sandbox/mod.rs` core traits, `runner/pty_worker.rs`, `cage doctor`, `cage run --no-tui`, `tests/pty_and_doctor.rs`.
+- Implemented `src/adapter/{mod,presets,probe}.rs`, core `src/sandbox/mod.rs` traits, `src/runner/pty_worker.rs`, `cage doctor`, `cage run --no-tui`, and `tests/pty_and_doctor.rs`.
 
 ### M3: Concurrent Runner & `ratatui` + `tui-term` Split-Pane TUI Dashboard (DONE)
-- Implemented `event.rs`, `runner/mod.rs`, `ui/*`, interactive `cage run` / `cage ui`, `tests/concurrent_runner.rs`.
+- Implemented `src/event.rs`, `src/runner/mod.rs`, `src/ui/{mod,app,layout}.rs`, interactive `cage run` & `cage ui`, and `tests/concurrent_runner.rs`.
 
 ### M4: Cross-Platform OS Sandbox Layer (DONE)
-- Implemented Linux Landlock trampoline + `/proc` tree guard, macOS Seatbelt profile + guard, Windows Job Object guard, `tests/sandbox_isolation.rs`.
+- Implemented Linux Landlock `__sandbox-exec` trampoline & `/proc` process-tree guard (`src/sandbox/linux.rs`), macOS Seatbelt profile & guard (`src/sandbox/macos.rs`), Windows Win32 Job Object guard (`src/sandbox/windows.rs`), and `tests/sandbox_isolation.rs`.
 
 ### M5: Real-Time Conflict Radar & Automatic Post-Exit Verifier (DONE)
-- Implemented `observer/conflict.rs`, `observer/verifier.rs`, TUI verify log modal & conflict indicators, `tests/observer_flow.rs`.
+- Implemented `src/observer/conflict.rs`, `src/observer/verifier.rs`, TUI verify log modal (`v`) & conflict indicators, and `tests/observer_flow.rs`.
 
 ### M6: Race Mode, One-Click Accept/Merge & Desktop IDE Open (DONE)
-- **Implemented:**
-  - `src/git/worktree.rs`: `AcceptReport` and `accept_worktree` (dirty main-checkout guard, automatic worktree snapshot commit, normal merge & `--squash` merge, `--keep` option, and full cleanup of all cage worktrees & `cage/*` branches).
-  - `src/adapter/probe.rs`: `open_in_editor` (auto-detects `cursor`/`code`/`zed` or `--with <editor>`, spawns non-blocking).
-  - `src/ui/app.rs`, `src/ui/layout.rs`, `src/ui/mod.rs`: `ModalState::ConfirmAccept`, `DashboardAction` / `ActionOutcome` callback seam (zero business logic in `ui/`), non-blocking action worker with clean teardown & error recovery.
-  - `src/cli.rs`: `cage race` (concurrent multi-agent TUI & headless summary table + rollback on setup failure), `cage accept`, `cage open`, plus `o`/`m` callbacks across `run`/`race`/`ui`.
-  - `tests/race_accept_open.rs`: 7 full end-to-end tests covering local `race` (1 pass, 1 fail) -> `accept` -> clean repo, `--squash`, dirty main guard, `--keep`, rollback, and non-blocking `open`.
-- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (27 unit + 24 integration = 51 passed, 0 failed). Zero AGENTS.md redline violations.
+- Implemented `cage race`, `cage accept` (merge & `--squash` & `--keep` + dirty main guard), `cage open`, TUI `o`/`m` action callbacks, and `tests/race_accept_open.rs`.
 
-## Next Milestone
-- **M7:** Final polish, CLI help review, bilingual `README.md` + `README_ZH.md`, cross-platform GitHub Actions CI & Release workflow (Linux/macOS/Windows), `cargo build --release`, and full zero-warning verification.
+### M7: Polish, Clippy Zero Warnings, Bilingual Docs & CI/Release (DONE)
+- Polished `cage --help` and subcommand option docs in `src/cli.rs`.
+- Authored cross-linked `README.md` and `README_ZH.md` + `LICENSE` (MIT).
+- Added `.github/workflows/ci.yml` (Linux/macOS/Windows) and `.github/workflows/release.yml` (4-target release packaging + SHA256 checksums + GitHub Releases).
+- Verified `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (51/51 passed), and `cargo build --release --locked` (`target/release/cage`, 3.3 MB).
