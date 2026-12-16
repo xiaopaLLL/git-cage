@@ -18,6 +18,7 @@ pub enum InputMode {
 pub enum ModalState {
     None,
     ConfirmQuit,
+    ConfirmAccept { task_id: TaskId },
     VerifyLog,
 }
 
@@ -98,6 +99,18 @@ impl AppState {
             }
             return UiEffect::None;
         }
+        if let ModalState::ConfirmAccept { task_id } = &self.modal {
+            let effect = match key.code {
+                KeyCode::Char('m' | 's') | KeyCode::Enter => UiEffect::AcceptTask {
+                    task_id: task_id.clone(),
+                    squash: key.code == KeyCode::Char('s'),
+                },
+                KeyCode::Char('n') | KeyCode::Esc => UiEffect::None,
+                _ => return UiEffect::None,
+            };
+            self.modal = ModalState::None;
+            return effect;
+        }
         if self.modal == ModalState::ConfirmQuit {
             match key.code {
                 KeyCode::Char('y' | 'q') | KeyCode::Enter => return UiEffect::Quit,
@@ -153,9 +166,8 @@ impl AppState {
             }
             KeyCode::Char('m') => {
                 if let Some(task) = selected {
-                    return UiEffect::AcceptTask {
+                    self.modal = ModalState::ConfirmAccept {
                         task_id: task.id.clone(),
-                        squash: false,
                     };
                 }
             }
@@ -234,13 +246,32 @@ mod tests {
             state.handle_key(press(KeyCode::Char('o')), tasks),
             UiEffect::OpenTask("idle".into())
         );
-        assert_eq!(
-            state.handle_key(press(KeyCode::Char('m')), tasks),
-            UiEffect::AcceptTask {
-                task_id: "idle".into(),
-                squash: false
-            }
-        );
+        for (key, squash) in [
+            (KeyCode::Char('m'), Some(false)),
+            (KeyCode::Enter, Some(false)),
+            (KeyCode::Char('s'), Some(true)),
+            (KeyCode::Esc, None),
+            (KeyCode::Char('n'), None),
+        ] {
+            assert_eq!(
+                state.handle_key(press(KeyCode::Char('m')), tasks),
+                UiEffect::None
+            );
+            assert_eq!(
+                state.modal,
+                ModalState::ConfirmAccept {
+                    task_id: "idle".into()
+                }
+            );
+            assert_eq!(
+                state.handle_key(press(key), tasks),
+                squash.map_or(UiEffect::None, |squash| UiEffect::AcceptTask {
+                    task_id: "idle".into(),
+                    squash,
+                })
+            );
+            assert_eq!(state.modal, ModalState::None);
+        }
         state.clamp_selection(0);
         assert_eq!(state.selected, 0);
         assert!(state.selected_task(&[]).is_none());

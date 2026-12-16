@@ -1,23 +1,25 @@
 use crate::{
     adapter::{
         self,
-        probe::{probe_adapters, probe_binary, probe_editors, ProbeResult},
+        probe::{open_in_editor, probe_adapters, probe_binary, probe_editors, ProbeResult},
     },
     config::CageConfig,
-    event::VerifyOutcome,
+    event::{AppEvent, VerifyOutcome},
     git::{
         self,
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
     observer::{conflict::ConflictRadar, verifier::run_verify},
-    runner::{pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec},
+    runner::{
+        pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec, TaskStatus,
+    },
     sandbox::{
         create_driver, detect_host_tier,
         hydrate::{hydrate_worktree, HydrationReport},
-        SandboxDriver, SandboxPolicy,
+        SandboxDriver, SandboxPolicy, SandboxTier,
     },
-    ui,
+    ui::{self, ActionOutcome, DashboardAction},
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -95,7 +97,7 @@ pub enum Commands {
         #[arg(long)]
         with: Option<String>,
     },
-    /// Merge a task branch.
+    /// Merge a task branch and remove all cage tasks unless --keep is set.
     Accept {
         id: String,
         #[arg(long)]
@@ -133,6 +135,7 @@ pub fn run_cli() -> Result<()> {
                 &worktree::sanitize_id(&name),
                 base.as_deref(),
                 None,
+                worktree::list_metadata(&ctx)?.len(),
             )?;
             println!(
                 "Spawned {} path={} branch={} port={} copied={} symlinked={}",
@@ -164,7 +167,9 @@ pub fn run_cli() -> Result<()> {
             no_sandbox,
             passthrough,
         } => {
+            let ctx = git::discover(Path::new("."))?;
             let (spec, policy) = prepare_task(
+                &ctx,
                 agent.as_deref(),
                 prompt.as_deref(),
                 name.as_deref(),
@@ -179,15 +184,18 @@ pub fn run_cli() -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone());
                 manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
-                let _radar = ConflictRadar::start(
-                    manager.worktree_targets(),
-                    Duration::from_secs(2),
-                    tx.clone(),
-                )?;
-                ui::run_dashboard(&mut manager, rx, tx, driver.tier())?;
+                dashboard(&ctx, &mut manager, rx, tx, driver.tier())?;
             }
         }
-        Commands::Race { .. } => bail!("race not yet implemented"),
+        Commands::Race {
+            agents,
+            prompt,
+            verify,
+            no_tui,
+            no_sandbox,
+        } => {
+            race(agents, &prompt, verify, no_tui, no_sandbox)?;
+        }
         Commands::Ui => {
             let ctx = git::discover(Path::new("."))?;
             let (tx, rx) = mpsc::channel();
@@ -195,15 +203,163 @@ pub fn run_cli() -> Result<()> {
             for task in worktree::list_metadata(&ctx)? {
                 manager.register_existing_worktree(task);
             }
-            let _radar = ConflictRadar::start(
-                manager.worktree_targets(),
-                Duration::from_secs(2),
-                tx.clone(),
-            )?;
-            ui::run_dashboard(&mut manager, rx, tx, detect_host_tier())?;
+            dashboard(&ctx, &mut manager, rx, tx, detect_host_tier())?;
         }
-        Commands::Open { .. } => bail!("open not yet implemented"),
-        Commands::Accept { .. } => bail!("accept not yet implemented"),
+        Commands::Open { id, with } => {
+            let ctx = git::discover(Path::new("."))?;
+            println!("{}", open_task(&ctx, &id, with.as_deref())?);
+        }
+        Commands::Accept { id, squash, keep } => {
+            let ctx = git::discover(Path::new("."))?;
+            println!("{}", accept_task(&ctx, &id, squash, keep)?);
+        }
+    }
+    Ok(())
+}
+
+fn open_task(ctx: &RepoContext, id: &str, preferred: Option<&str>) -> Result<String> {
+    let id = worktree::sanitize_id(id);
+    let path = worktree::task_path(ctx, &id)?;
+    let editor = open_in_editor(&path, preferred)?;
+    Ok(format!("Opened {id} in {editor} ({})", path.display()))
+}
+
+fn accept_task(ctx: &RepoContext, id: &str, squash: bool, keep: bool) -> Result<String> {
+    let report = worktree::accept_worktree(ctx, id, squash, keep)?;
+    Ok(format!(
+        "Merged {} -> {} (squashed={}, auto-committed={}, cleaned={} tasks)",
+        report.branch,
+        report.target_branch,
+        report.squashed,
+        report.auto_committed,
+        report.cleaned.len()
+    ))
+}
+
+fn dashboard(
+    ctx: &RepoContext,
+    manager: &mut TaskManager,
+    rx: mpsc::Receiver<AppEvent>,
+    tx: mpsc::Sender<AppEvent>,
+    tier: SandboxTier,
+) -> Result<()> {
+    let targets = manager.worktree_targets();
+    let start_radar = || ConflictRadar::start(targets.clone(), Duration::from_secs(2), tx.clone());
+    let mut radar = start_radar().context(ui::DashboardStartup)?;
+    let mut on_action = |action| match action {
+        DashboardAction::OpenTask(id) => open_task(ctx, &id, None).map(ActionOutcome::Message),
+        DashboardAction::AcceptTask { task_id, squash } => {
+            radar.stop();
+            let result = accept_task(ctx, &task_id, squash, false);
+            if result.is_err() {
+                radar = start_radar()?;
+            }
+            result.map(ActionOutcome::Exit)
+        }
+    };
+    if let Some(message) =
+        ui::run_dashboard_with_actions(manager, rx, tx.clone(), tier, &mut on_action)?
+    {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn race(
+    agents: Vec<String>,
+    prompt: &str,
+    verify: Option<String>,
+    no_tui: bool,
+    no_sandbox: bool,
+) -> Result<()> {
+    if agents.is_empty() || agents.iter().any(|name| name.trim().is_empty()) {
+        bail!("Specify at least one agent via --agents a,b");
+    }
+    let ctx = git::discover(Path::new("."))?;
+    let config = CageConfig::load(&ctx.repo_root)?;
+    let verify = verify.or_else(|| config.verify.clone());
+    let disabled = no_sandbox || config.sandbox.disable;
+    let driver = create_driver(disabled);
+    let (tx, rx) = mpsc::channel();
+    let mut manager = TaskManager::new(tx.clone());
+    let existing = worktree::list_metadata(&ctx)?.len();
+    let mut created = Vec::new();
+    let setup = (|| -> Result<()> {
+        let mut contenders = Vec::with_capacity(agents.len());
+        for (idx, name) in agents.into_iter().enumerate() {
+            let id = worktree::sanitize_id(&format!("race-{name}-{}", idx + 1));
+            let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
+            let (task, _) = spawn(&ctx, &config, &id, None, Some(&name), existing + idx)?;
+            created.push(id);
+            let command = adapter.build_command(Some(prompt), !disabled, &[])?;
+            let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
+            let mut spec = task_spec(task, command, verify.clone());
+            spec.extra_env.push(("CAGE_RACE_AGENT".into(), name));
+            contenders.push((spec, policy));
+        }
+        for (spec, policy) in contenders {
+            manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
+        }
+        Ok(())
+    })();
+    // Keep completed contenders available for inspection even when every check fails.
+    let mut error = match setup {
+        Err(error) => error,
+        Ok(()) if no_tui => return finish_race(&mut manager, rx),
+        Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
+            Err(error) if error.is::<ui::DashboardStartup>() => error,
+            result => return result,
+        },
+    };
+    manager.terminate_all();
+    for id in created.iter().rev() {
+        if let Err(cleanup) = worktree::remove_worktree(&ctx, id, true) {
+            error = error.context(format!("Could not roll back {id}: {cleanup:#}"));
+        }
+    }
+    Err(error)
+}
+
+fn finish_race(manager: &mut TaskManager, rx: mpsc::Receiver<AppEvent>) -> Result<()> {
+    while manager.tasks().iter().any(|task| {
+        task.is_running()
+            || matches!(
+                task.verify,
+                Some(VerifyOutcome::Pending | VerifyOutcome::Running)
+            )
+    }) {
+        match rx.recv().context("Race event channel closed")? {
+            AppEvent::ProcessExited { task_id, exit_code } => {
+                manager.apply_process_exited(&task_id, exit_code);
+            }
+            AppEvent::VerifyFinished { task_id, outcome } => {
+                manager.apply_verify_finished(&task_id, outcome);
+            }
+            _ => {}
+        }
+    }
+    println!(
+        "{:<24} {:<16} {:<30} {:<12} VERIFY",
+        "ID", "AGENT", "BRANCH", "STATUS"
+    );
+    let mut succeeded = false;
+    for task in manager.tasks() {
+        let verdict = match task.verify {
+            Some(VerifyOutcome::Passed { .. }) => "PASS",
+            Some(VerifyOutcome::Failed { .. }) => "FAIL",
+            _ => "-",
+        };
+        let status = format!("{:?}", task.status);
+        println!(
+            "{:<24} {:<16} {:<30} {status:<12} {verdict}",
+            task.id, task.agent_label, task.branch
+        );
+        succeeded |= task.status == TaskStatus::Exited(0)
+            && (task.verify_cmd.is_none()
+                || matches!(task.verify, Some(VerifyOutcome::Passed { .. })));
+    }
+    if !succeeded {
+        bail!("All race contenders failed");
     }
     Ok(())
 }
@@ -236,6 +392,7 @@ fn doctor() -> Result<()> {
 }
 
 fn prepare_task(
+    ctx: &RepoContext,
     agent: Option<&str>,
     prompt: Option<&str>,
     name: Option<&str>,
@@ -243,7 +400,6 @@ fn prepare_task(
     passthrough: &[String],
     verify: Option<String>,
 ) -> Result<(TaskSpec, SandboxPolicy)> {
-    let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
     let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
     let disabled = no_sandbox || config.sandbox.disable;
@@ -258,11 +414,26 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, _) = spawn(&ctx, &config, &id, None, Some(adapter.id()))?;
-    let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
-    let spec = TaskSpec {
-        id,
-        agent_label: adapter.id().to_owned(),
+    let (task, _) = spawn(
+        ctx,
+        &config,
+        &id,
+        None,
+        Some(adapter.id()),
+        worktree::list_metadata(ctx)?.len(),
+    )?;
+    let policy = sandbox_policy(ctx, &task, &config, &command, disabled)?;
+    Ok((task_spec(task, command, verify.or(config.verify)), policy))
+}
+
+fn task_spec(
+    task: WorktreeMetadata,
+    command: adapter::CommandSpec,
+    verify_cmd: Option<String>,
+) -> TaskSpec {
+    TaskSpec {
+        id: task.id.clone(),
+        agent_label: task.agent.unwrap_or_default(),
         branch: task.branch,
         worktree_path: task.path,
         port: task.port,
@@ -271,11 +442,10 @@ fn prepare_task(
             ("CAGE_PORT".into(), task.port.to_string()),
             ("CAGE_TASK_ID".into(), task.id),
         ],
-        verify_cmd: verify.or_else(|| config.verify.clone()),
+        verify_cmd,
         rows: 24,
         cols: 80,
-    };
-    Ok((spec, policy))
+    }
 }
 
 fn sandbox_policy(
@@ -351,9 +521,9 @@ fn spawn(
     id: &str,
     base: Option<&str>,
     agent: Option<&str>,
+    slot: usize,
 ) -> Result<(WorktreeMetadata, HydrationReport)> {
-    let existing = worktree::list_metadata(ctx)?;
-    let slot = u16::try_from(existing.len()).context("Too many cage tasks")?;
+    let slot = u16::try_from(slot).context("Too many cage tasks")?;
     let path = worktree::create_worktree(ctx, id, base)?;
     let result = hydrate_worktree(&ctx.repo_root, &path, config, slot).and_then(|report| {
         let task = WorktreeMetadata {

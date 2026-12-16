@@ -1,4 +1,6 @@
-use super::{check_directory, init_cage_dir, run_git, RepoContext};
+use super::{
+    check_directory, current_branch, diff::status_porcelain, init_cage_dir, run_git, RepoContext,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +26,16 @@ pub struct WorktreeEntry {
     pub head: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AcceptReport {
+    pub id: String,
+    pub branch: String,
+    pub target_branch: String,
+    pub squashed: bool,
+    pub auto_committed: bool,
+    pub cleaned: Vec<String>,
+}
+
 pub fn sanitize_id(raw: &str) -> String {
     let id: String = raw
         .chars()
@@ -44,6 +56,85 @@ fn validate_id(id: &str) -> Result<()> {
 
 pub fn branch_name(id: &str) -> String {
     format!("cage/{id}")
+}
+
+pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    Ok(load_metadata(ctx, id)?
+        .map(|meta| meta.path)
+        .unwrap_or_else(|| ctx.worktrees_dir.join(id)))
+}
+
+pub fn accept_worktree(
+    ctx: &RepoContext,
+    id: &str,
+    squash: bool,
+    keep: bool,
+) -> Result<AcceptReport> {
+    let id = sanitize_id(id);
+    let branch = branch_name(&id);
+    let root = &ctx.repo_root;
+    run_git(
+        root,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .with_context(|| format!("Cannot find task branch {branch}"))?;
+    let path = task_path(ctx, &id)?;
+    ensure!(
+        status_porcelain(root)?.is_empty(),
+        "Main repository has uncommitted changes; commit or stash them before accepting a cage task"
+    );
+
+    let mut auto_committed = false;
+    if path.try_exists().context("Checking task worktree")? {
+        // Stale metadata or a branch switch must never snapshot another checkout.
+        ensure!(
+            super::discover(&path)?.git_common_dir == ctx.git_common_dir
+                && current_branch(&path)? == branch,
+            "Expected {branch} to be checked out at {}",
+            path.display()
+        );
+        if !status_porcelain(&path)?.is_empty() {
+            run_git(&path, &["add", "-A"])?;
+            run_git(
+                &path,
+                &["commit", "-m", &format!("cage: snapshot changes from {id}")],
+            )?;
+            auto_committed = true;
+        }
+    }
+
+    let target_branch = current_branch(root)?;
+    if squash {
+        run_git(root, &["merge", "--squash", &branch])?;
+        ensure!(
+            !super::git_output(root, &["diff", "--cached", "--name-only", "-z"])?.is_empty(),
+            "No changes to merge from {branch}"
+        );
+        run_git(
+            root,
+            &["commit", "-m", &format!("cage: accept {id} (squash)")],
+        )?;
+    } else {
+        run_git(root, &["merge", "--no-edit", &branch])?;
+    }
+    let cleaned = if keep {
+        Vec::new()
+    } else {
+        clean_all(ctx, true)?
+    };
+    Ok(AcceptReport {
+        id,
+        branch,
+        target_branch,
+        squashed: squash,
+        auto_committed,
+        cleaned,
+    })
 }
 
 fn git_path(path: &Path) -> Result<&str> {

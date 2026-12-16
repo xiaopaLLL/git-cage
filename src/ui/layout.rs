@@ -197,6 +197,20 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
 
     if state.modal == ModalState::VerifyLog {
         verify_log(frame, state, tasks);
+    } else if let ModalState::ConfirmAccept { task_id } = &state.modal {
+        let popup = frame
+            .area()
+            .centered(Constraint::Length(64), Constraint::Length(7));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Accept task {task_id} into main branch?\n\nm / Enter  Merge     s  Squash merge     n / Esc  Cancel"
+            ))
+            .centered()
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title(" Accept ").title_bottom(" Stops all tasks and cleans all cage worktrees ").border_style(Color::Yellow)),
+            popup,
+        );
     } else if state.modal == ModalState::ConfirmQuit {
         let popup = frame
             .area()
@@ -286,6 +300,28 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains("4001") && screen.contains("Quit"));
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_accept_shows_task_and_all_choices() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        state.modal = ModalState::ConfirmAccept {
+            task_id: "idle".into(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Accept task idle into main branch?"));
+        assert!(screen.contains("m / Enter  Merge     s  Squash merge     n / Esc  Cancel"));
         Ok(())
     }
 

@@ -15,17 +15,19 @@
 - Implemented `event.rs`, `runner/mod.rs`, `ui/*`, interactive `cage run` / `cage ui`, `tests/concurrent_runner.rs`.
 
 ### M4: Cross-Platform OS Sandbox Layer (DONE)
-- Implemented Linux Landlock trampoline + `/proc` tree guard, macOS Seatbelt profile + guard, Windows Job Object guard, integrated into `runner` and `cli`, `tests/sandbox_isolation.rs`.
+- Implemented Linux Landlock trampoline + `/proc` tree guard, macOS Seatbelt profile + guard, Windows Job Object guard, `tests/sandbox_isolation.rs`.
 
 ### M5: Real-Time Conflict Radar & Automatic Post-Exit Verifier (DONE)
+- Implemented `observer/conflict.rs`, `observer/verifier.rs`, TUI verify log modal & conflict indicators, `tests/observer_flow.rs`.
+
+### M6: Race Mode, One-Click Accept/Merge & Desktop IDE Open (DONE)
 - **Implemented:**
-  - `src/observer/conflict.rs`: `scan_worktrees` + `ConflictRadar` background thread polling every 2s (deduplicated sorted task IDs, instant shutdown via `Drop`).
-  - `src/observer/verifier.rs`: `run_verify` (combined stdout/stderr capped at 16 KiB, inherits task env) + `spawn_verify`.
-  - `src/runner/mod.rs`: `TaskManager::apply_process_exited` triggers `spawn_verify` on exit 0; `worktree_targets()` helper for radar.
-  - `src/ui/app.rs` & `src/ui/layout.rs`: `ModalState::VerifyLog` toggled by `v`, bottom border verify/conflict indicators, cleaned up top-bar `Sandbox: {}` badge.
-  - `src/cli.rs`: `--verify` / `.cage.toml` verify integration in both headless and TUI runs, `ConflictRadar` started for `cage run` and `cage ui`.
-  - `tests/observer_flow.rs`: End-to-end conflict radar, auto-verifier pass/fail/skip, and CLI headless verify tests.
-- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (25 unit + 17 integration = 42 passed, 0 failed). Zero AGENTS.md redline violations.
+  - `src/git/worktree.rs`: `AcceptReport` and `accept_worktree` (dirty main-checkout guard, automatic worktree snapshot commit, normal merge & `--squash` merge, `--keep` option, and full cleanup of all cage worktrees & `cage/*` branches).
+  - `src/adapter/probe.rs`: `open_in_editor` (auto-detects `cursor`/`code`/`zed` or `--with <editor>`, spawns non-blocking).
+  - `src/ui/app.rs`, `src/ui/layout.rs`, `src/ui/mod.rs`: `ModalState::ConfirmAccept`, `DashboardAction` / `ActionOutcome` callback seam (zero business logic in `ui/`), non-blocking action worker with clean teardown & error recovery.
+  - `src/cli.rs`: `cage race` (concurrent multi-agent TUI & headless summary table + rollback on setup failure), `cage accept`, `cage open`, plus `o`/`m` callbacks across `run`/`race`/`ui`.
+  - `tests/race_accept_open.rs`: 7 full end-to-end tests covering local `race` (1 pass, 1 fail) -> `accept` -> clean repo, `--squash`, dirty main guard, `--keep`, rollback, and non-blocking `open`.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (27 unit + 24 integration = 51 passed, 0 failed). Zero AGENTS.md redline violations.
 
 ## Next Milestone
-- **M6:** Race mode (`cage race`), one-click merge/squash & cleanup (`cage accept` + TUI `m`), and desktop IDE launch (`cage open` + TUI `o`), plus full end-to-end local race -> verify (1 pass, 1 fail) -> accept -> clean repo integration test.
+- **M7:** Final polish, CLI help review, bilingual `README.md` + `README_ZH.md`, cross-platform GitHub Actions CI & Release workflow (Linux/macOS/Windows), `cargo build --release`, and full zero-warning verification.

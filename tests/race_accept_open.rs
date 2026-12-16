@@ -1,0 +1,287 @@
+use anyhow::{ensure, Result};
+use git_cage::git::{discover, run_git, worktree};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct TempRepo(PathBuf);
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempRepo {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cage race {} {}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)?;
+        let repo = Self(path);
+        let root = &repo.0;
+        run_git(root, &["init", "-q", "-b", "main"])?;
+        run_git(root, &["config", "user.name", "Cage Test"])?;
+        run_git(root, &["config", "user.email", "test@example.invalid"])?;
+        run_git(root, &["config", "commit.gpgsign", "false"])?;
+        fs::write(root.join("README.md"), "initial\n")?;
+        fs::write(
+            root.join(".cage.toml"),
+            r#"
+[adapters.mock-win]
+program = "sh"
+args = ["-c", 'echo "winner-impl" > solution.txt && echo "prompt:$1"', "_"]
+
+[adapters.mock-lose]
+program = "sh"
+args = ["-c", 'echo "broken-impl" > solution.txt && echo "prompt:$1"', "_"]
+
+[adapters.mock-error]
+program = "sh"
+args = ["-c", "exit 7", "_"]
+"#,
+        )?;
+        run_git(root, &["add", "README.md", ".cage.toml"])?;
+        run_git(root, &["commit", "-m", "initial"])?;
+        Ok(repo)
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()?)
+    }
+
+    fn cage(&self, args: &[&str]) -> Result<String> {
+        let output = self.output(args)?;
+        ensure!(
+            output.status.success(),
+            "cage {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn assert_clean(&self) -> Result<()> {
+        let ctx = discover(&self.0)?;
+        assert_eq!(run_git(&self.0, &["branch", "--show-current"])?, "main");
+        assert!(run_git(&self.0, &["status", "--porcelain"])?.is_empty());
+        assert!(run_git(&self.0, &["branch", "--list", "cage/*"])?.is_empty());
+        assert_eq!(worktree::list_worktrees(&ctx)?.len(), 1);
+        assert!(worktree::list_metadata(&ctx)?.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn race_verify_accept_and_clean_full_flow() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let table = repo.cage(&[
+        "race",
+        "--agents",
+        "mock-win,mock-lose",
+        "--prompt",
+        "build feature",
+        "--verify",
+        "grep -q winner-impl solution.txt",
+        "--no-tui",
+    ])?;
+    for (id, agent, verdict) in [
+        ("race-mock-win-1", "mock-win", "PASS"),
+        ("race-mock-lose-2", "mock-lose", "FAIL"),
+    ] {
+        let row = table
+            .lines()
+            .find(|line| line.starts_with(id))
+            .unwrap_or_default();
+        let fields: Vec<_> = row.split_whitespace().collect();
+        assert_eq!(fields.get(1), Some(&agent), "{table}");
+        assert_eq!(fields.get(2).copied(), Some(format!("cage/{id}").as_str()));
+        assert_eq!(fields.get(3), Some(&"Exited(0)"), "{table}");
+        assert_eq!(fields.last(), Some(&verdict), "{table}");
+    }
+    let summary = repo.cage(&["accept", "race-mock-win-1"])?;
+    assert!(
+        summary.contains("cage/race-mock-win-1 -> main"),
+        "{summary}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.0.join("solution.txt"))?,
+        "winner-impl\n"
+    );
+    assert_eq!(
+        run_git(&repo.0, &["log", "-1", "--format=%s"])?,
+        "cage: snapshot changes from race-mock-win-1"
+    );
+    repo.assert_clean()
+}
+
+#[test]
+fn accept_squash_and_dirty_main_guard() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    fs::write(tree.join("README.md"), "first\n")?;
+    run_git(&tree, &["commit", "-am", "first change"])?;
+    fs::write(tree.join("solution.txt"), "second\n")?;
+    let dirty = repo.0.join("untracked");
+    fs::write(&dirty, "main edit")?;
+    let refused = repo.output(&["accept", "alpha"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("Main repository has uncommitted changes"));
+    assert_eq!(
+        run_git(&tree, &["status", "--porcelain"])?,
+        "?? solution.txt"
+    );
+    fs::remove_file(dirty)?;
+    repo.cage(&["accept", "Alpha", "--squash"])?;
+    assert_eq!(run_git(&repo.0, &["rev-list", "--count", "HEAD"])?, "2");
+    assert_eq!(
+        run_git(&repo.0, &["log", "-1", "--format=%s"])?,
+        "cage: accept alpha (squash)"
+    );
+    assert_eq!(fs::read_to_string(repo.0.join("README.md"))?, "first\n");
+    assert_eq!(fs::read_to_string(repo.0.join("solution.txt"))?, "second\n");
+    repo.assert_clean()
+}
+
+#[test]
+fn empty_squash_preserves_tasks_and_keep_skips_cleanup() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    let empty = repo.output(&["accept", "alpha", "--squash"])?;
+    assert!(!empty.status.success());
+    assert!(String::from_utf8(empty.stderr)?.contains("No changes"));
+    fs::write(tree.join("solution.txt"), "kept")?;
+    repo.cage(&["accept", "alpha", "--keep"])?;
+    assert_eq!(fs::read_to_string(repo.0.join("solution.txt"))?, "kept");
+    assert_eq!(run_git(&tree, &["branch", "--show-current"])?, "cage/alpha");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn race_rolls_back_only_new_tasks_and_reports_total_failure() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.cage(&["spawn", "existing"])?;
+    let ctx = discover(&repo.0)?;
+    let race = |agents| {
+        repo.output(&[
+            "race", "--agents", agents, "-p", "test", "--verify", "exit 1", "--no-tui",
+        ])
+    };
+    let invalid = race("mock-win,unknown")?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8(invalid.stderr)?.contains("Unknown or missing adapter"));
+    assert_eq!(worktree::list_worktrees(&ctx)?.len(), 2);
+    assert_eq!(worktree::list_metadata(&ctx)?.len(), 1);
+    assert_eq!(
+        run_git(
+            &repo.0,
+            &["branch", "--list", "--format=%(refname:short)", "cage/*"]
+        )?,
+        "cage/existing"
+    );
+    let failed = race("mock-win,mock-error")?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8(failed.stderr)?.contains("All race contenders failed"));
+    let table = String::from_utf8(failed.stdout)?;
+    assert!(table
+        .lines()
+        .any(|row| row.starts_with("race-mock-win-1") && row.ends_with("FAIL")));
+    assert!(table
+        .lines()
+        .any(|row| row.starts_with("race-mock-error-2") && row.ends_with('-')));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn open_command_launches_configured_editor_nonblocking() -> Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        thread,
+        time::{Duration, Instant},
+    };
+    let repo = TempRepo::new()?;
+    repo.cage(&["spawn", "editor-test"])?;
+    let path = discover(&repo.0)?.worktrees_dir.join("editor-test");
+    let editor = repo.0.join("fake-editor.sh");
+    let marker = repo.0.join("marker");
+    fs::write(&editor, "#!/bin/sh\nprintf '%s' \"$1\" > marker\n")?;
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755))?;
+    let output = repo.cage(&["open", "editor-test", "--with", editor.to_str().unwrap()])?;
+    assert!(output.contains("Opened editor-test in") && output.contains("fake-editor.sh"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&marker).unwrap_or_default() != path.to_string_lossy() {
+        ensure!(
+            Instant::now() < deadline,
+            "Editor did not receive {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_agents_and_tasks_are_reported_without_side_effects() -> Result<()> {
+    let repo = TempRepo::new()?;
+    for (args, message) in [
+        (
+            vec!["race", "-p", "test", "--no-tui"],
+            "Specify at least one agent",
+        ),
+        (vec!["open", "missing"], "does not exist"),
+        (
+            vec!["accept", "missing"],
+            "Cannot find task branch cage/missing",
+        ),
+    ] {
+        let output = repo.output(&args)?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains(message));
+    }
+    repo.assert_clean()
+}
+
+#[cfg(unix)]
+#[test]
+fn race_uses_config_verification_and_per_task_environment() -> Result<()> {
+    let repo = TempRepo::new()?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        r#"
+verify = 'test "$CAGE_RACE_AGENT" = local && test -n "$CAGE_PORT" && grep -qx "build feature" "$CAGE_TASK_ID"'
+[adapters.local]
+program = "sh"
+args = ["-c", 'echo "$1" > "$CAGE_TASK_ID"', "_"]
+auto_approve_args = ["unexpected"]
+"#,
+    )?;
+    let table = repo.cage(&[
+        "race",
+        "--agents",
+        "local,local",
+        "-p",
+        "build feature",
+        "--no-tui",
+        "--no-sandbox",
+    ])?;
+    for id in ["race-local-1", "race-local-2"] {
+        assert!(
+            table
+                .lines()
+                .any(|line| line.starts_with(id) && line.ends_with("PASS")),
+            "{table}"
+        );
+    }
+    Ok(())
+}
