@@ -1,0 +1,109 @@
+use anyhow::{ensure, Context, Result};
+use git_cage::git::{
+    discover, run_git,
+    worktree::{list_metadata, list_worktrees},
+};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TempRepo(PathBuf);
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempRepo {
+    fn new() -> Result<Self> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cage pty {} {stamp}", std::process::id()));
+        fs::create_dir(&root)?;
+        let repo = Self(root);
+        run_git(&repo.0, &["init", "-q"])?;
+        run_git(
+            &repo.0,
+            &[
+                "-c",
+                "user.name=Cage Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )?;
+        Ok(repo)
+    }
+
+    fn cage(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "cage {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+}
+
+#[test]
+fn doctor_inside_and_outside_repo() -> Result<()> {
+    let repo = TempRepo::new()?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        "[adapters.local]\nprogram='echo'\n",
+    )?;
+    let output = repo.cage(&["doctor"])?;
+    for label in [
+        "Sandbox", "codex", "claude", "aider", "local", "cursor", "code", "zed",
+    ] {
+        assert!(output.contains(label), "{output}");
+    }
+    fs::rename(repo.0.join(".git"), repo.0.join("git-backup"))?;
+    let output = repo.cage(&["doctor"])?;
+    assert!(output.contains("Sandbox"));
+    assert!(!output
+        .lines()
+        .any(|line| line.trim_start().starts_with("local ")));
+    Ok(())
+}
+
+#[test]
+fn headless_port_and_cleanup() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let mut args = vec!["run", "--no-tui", "--name", "smoke", "--"];
+    #[cfg(unix)]
+    args.extend(["sh", "-c", r#"printf "CAGE_PORT=%s\n" "$CAGE_PORT""#]);
+    #[cfg(windows)]
+    args.extend(["cmd", "/d", "/c", "echo CAGE_PORT=%CAGE_PORT%"]);
+    let output = repo.cage(&args)?;
+    let port = output
+        .trim()
+        .strip_prefix("CAGE_PORT=")
+        .context("Missing port")?
+        .parse::<u16>()?;
+    assert!(port > 0);
+    let ctx = discover(&repo.0)?;
+    let tasks = list_metadata(&ctx)?;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.id, "smoke");
+    assert_eq!(task.port, port);
+    assert_eq!(task.agent.as_deref(), Some("generic"));
+    assert!(run_git(&task.path, &["status", "--porcelain"])?.is_empty());
+    repo.cage(&["clean", "--force"])?;
+    assert!(!task.path.exists());
+    assert!(list_metadata(&ctx)?.is_empty());
+    assert_eq!(list_worktrees(&ctx)?.len(), 1);
+    Ok(())
+}

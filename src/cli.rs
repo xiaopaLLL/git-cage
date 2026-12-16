@@ -1,15 +1,25 @@
 use crate::{
+    adapter::{
+        self,
+        probe::{probe_adapters, probe_binary, probe_editors, ProbeResult},
+    },
     config::CageConfig,
     git::{
         self,
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
-    sandbox::hydrate::hydrate_worktree,
+    runner::pty_worker::{PtySpawnConfig, PtyWorker},
+    sandbox::detect_host_tier,
+    sandbox::hydrate::{hydrate_worktree, HydrationReport},
 };
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::Path;
+use std::{
+    env::consts::{ARCH, OS},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +48,9 @@ pub enum Commands {
         base: Option<String>,
     },
     /// Run an agent or a command after --.
+    ///
+    /// M2 runs without OS sandbox enforcement. Agents receive auto-approval
+    /// flags by default. Pass --no-sandbox to omit those flags.
     Run {
         #[arg(short, long)]
         agent: Option<String>,
@@ -106,7 +119,23 @@ pub fn run_cli() -> Result<()> {
         }
         Commands::Spawn { name, base } => {
             let ctx = git::discover(Path::new("."))?;
-            spawn(&ctx, &worktree::sanitize_id(&name), base.as_deref())?;
+            let config = CageConfig::load(&ctx.repo_root)?;
+            let (task, report) = spawn(
+                &ctx,
+                &config,
+                &worktree::sanitize_id(&name),
+                base.as_deref(),
+                None,
+            )?;
+            println!(
+                "Spawned {} path={} branch={} port={} copied={} symlinked={}",
+                task.id,
+                task.path.display(),
+                task.branch,
+                task.port,
+                report.copied.len(),
+                report.symlinked.len()
+            );
         }
         Commands::Clean { id, force } => {
             let ctx = git::discover(Path::new("."))?;
@@ -118,8 +147,27 @@ pub fn run_cli() -> Result<()> {
                 println!("Cleaned {} tasks {}", ids.len(), ids.join(", "));
             }
         }
-        Commands::Doctor => bail!("doctor not yet implemented"),
-        Commands::Run { .. } => bail!("run not yet implemented"),
+        Commands::Doctor => doctor()?,
+        Commands::Run { no_tui: false, .. } => {
+            bail!(
+                "Interactive TUI mode will be implemented in M3; \
+                 pass --no-tui to run in headless PTY mode"
+            )
+        }
+        Commands::Run {
+            agent,
+            prompt,
+            name,
+            no_sandbox,
+            passthrough,
+            ..
+        } => run_headless(
+            agent.as_deref(),
+            prompt.as_deref(),
+            name.as_deref(),
+            !no_sandbox,
+            &passthrough,
+        )?,
         Commands::Race { .. } => bail!("race not yet implemented"),
         Commands::Ui => bail!("ui not yet implemented"),
         Commands::Open { .. } => bail!("open not yet implemented"),
@@ -128,40 +176,112 @@ pub fn run_cli() -> Result<()> {
     Ok(())
 }
 
-fn spawn(ctx: &RepoContext, id: &str, base: Option<&str>) -> Result<()> {
+fn print_probe(probe: ProbeResult) {
+    let path = probe
+        .installed_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "not found".into());
+    println!("  {:<20} {path}", probe.id);
+}
+
+fn doctor() -> Result<()> {
+    let config = match git::discover(Path::new(".")) {
+        Ok(ctx) => CageConfig::load(&ctx.repo_root)?,
+        Err(_) => CageConfig::default(),
+    };
+    println!("  {:<20} {OS}/{ARCH}", "OS/Arch");
+    print_probe(probe_binary("git", "git"));
+    println!(
+        "  {:<20} {} (platform estimate)",
+        "Host Sandbox Tier",
+        detect_host_tier()
+    );
+    println!("Agent CLIs");
+    for probe in probe_adapters(&config) {
+        print_probe(probe);
+    }
+    println!("Desktop Editors");
+    for probe in probe_editors() {
+        print_probe(probe);
+    }
+    Ok(())
+}
+
+fn run_headless(
+    agent: Option<&str>,
+    prompt: Option<&str>,
+    name: Option<&str>,
+    auto_approve: bool,
+    passthrough: &[String],
+) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
+    let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
+    let command = adapter.build_command(prompt, auto_approve, passthrough)?;
+    let id = match name {
+        Some(raw) => worktree::sanitize_id(raw),
+        None => {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("Generating task timestamp")?
+                .as_millis();
+            format!("run-{stamp}")
+        }
+    };
+    let (task, _) = spawn(&ctx, &config, &id, None, Some(adapter.id()))?;
+    let cfg = PtySpawnConfig {
+        command,
+        cwd: task.path,
+        env: vec![
+            ("CAGE_PORT".into(), task.port.to_string()),
+            ("CAGE_TASK_ID".into(), task.id),
+        ],
+        rows: 24,
+        cols: 80,
+    };
+    let mut worker = PtyWorker::spawn(cfg, || {}, |_| {})?;
+    let code = worker.wait()?;
+    let output = worker
+        .parser()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("PTY parser lock poisoned"))?
+        .screen()
+        .contents();
+    if !output.is_empty() {
+        println!("{output}");
+    }
+    if code != 0 {
+        bail!("Task {id} exited with code {code}");
+    }
+    Ok(())
+}
+
+fn spawn(
+    ctx: &RepoContext,
+    config: &CageConfig,
+    id: &str,
+    base: Option<&str>,
+    agent: Option<&str>,
+) -> Result<(WorktreeMetadata, HydrationReport)> {
     let existing = worktree::list_metadata(ctx)?;
     let slot = u16::try_from(existing.len()).context("Too many cage tasks")?;
     let path = worktree::create_worktree(ctx, id, base)?;
-    let branch = worktree::branch_name(id);
-    let result = hydrate_worktree(&ctx.repo_root, &path, &config, slot).and_then(|report| {
-        worktree::save_metadata(
-            ctx,
-            &WorktreeMetadata {
-                id: id.to_owned(),
-                branch: branch.clone(),
-                path: path.clone(),
-                port: report.port,
-                agent: None,
-            },
-        )?;
-        Ok(report)
+    let result = hydrate_worktree(&ctx.repo_root, &path, config, slot).and_then(|report| {
+        let task = WorktreeMetadata {
+            id: id.to_owned(),
+            branch: worktree::branch_name(id),
+            path,
+            port: report.port,
+            agent: agent.map(str::to_owned),
+        };
+        worktree::save_metadata(ctx, &task)?;
+        Ok((task, report))
     });
-    let report = match result {
-        Ok(report) => report,
-        Err(error) => {
-            if let Err(cleanup) = worktree::remove_worktree(ctx, id, true) {
-                return Err(error.context(format!("Spawn failed and cleanup failed ({cleanup:#})")));
-            }
-            return Err(error);
+    if let Err(error) = result {
+        if let Err(cleanup) = worktree::remove_worktree(ctx, id, true) {
+            return Err(error.context(format!("Spawn failed and cleanup failed ({cleanup:#})")));
         }
-    };
-    println!(
-        "Spawned {id} path={} branch={branch} port={} copied={} symlinked={}",
-        path.display(),
-        report.port,
-        report.copied.len(),
-        report.symlinked.len()
-    );
-    Ok(())
+        return Err(error);
+    }
+    result
 }

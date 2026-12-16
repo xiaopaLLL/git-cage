@@ -5,18 +5,20 @@
 ### M0: Environment Check & Project Scaffold (DONE)
 - Verified Linux WSL2 (`6.18.58.1`), `rustc 1.100.1`, `cargo 1.100.1`, `git 2.34.1`, `codex-cli 0.177.4`.
 - Initialized Git repository, `Cargo.toml` (`name = "git-cage"`, `[[bin]] name = "cage"`), and module skeleton.
-- Verified zero forbidden dependencies (`tokio`, `async-std`, `smol`, `git2`, `libgit2`).
 
 ### M1: CLI Skeleton, Git Worktree Management & Hydration (DONE)
+- Implemented `config.rs`, `git/*`, `sandbox/hydrate.rs`, `cli.rs` (`init`/`spawn`/`clean`), and `tests/worktree_flow.rs`.
+- Verification: 10 tests passed, zero clippy warnings.
+
+### M2: Host CLI Probe, Adapter Layer & Single-Task PTY Worker (DONE)
 - **Implemented:**
-  - `src/config.rs`: `.cage.toml` deserialization, defaults, and idempotent `write_default_template`.
-  - `src/git/mod.rs`: `RepoContext` discovery via `git rev-parse`, `run_git` wrapper, `current_branch`, idempotent `.git/info/exclude` injection (`.cage/`), `init_cage_dir`.
-  - `src/git/worktree.rs`: `WorktreeMetadata`, `WorktreeEntry`, `create_worktree`, `list_worktrees`, `remove_worktree`, `clean_all`, metadata JSON persistence under `.cage/meta/`.
-  - `src/git/diff.rs`: `status_porcelain`, `changed_files`, `diff_summary` (`git diff --shortstat`).
-  - `src/sandbox/hydrate.rs`: recursive file/dir copy, cross-platform symlinks, loopback TCP `allocate_port`, `hydrate_worktree`.
-  - `src/cli.rs`: Full `clap` command hierarchy (`doctor`, `init`, `spawn`, `run`, `race`, `ui`, `open`, `accept`, `clean`) with `init`, `spawn` (with rollback on error), and `clean` implemented.
-  - `tests/worktree_flow.rs`: 5 end-to-end integration tests against real temp Git repos (including compiled `cage` binary checks).
-- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` all passed (5 unit tests + 5 integration tests = 10 passed, 0 failed). Zero AGENTS.md redline violations.
+  - `src/sandbox/mod.rs`: Core `SandboxTier`, `SandboxPolicy`, `SandboxGuard`, `SandboxDriver`, and `detect_host_tier()`.
+  - `src/adapter/mod.rs` & `src/adapter/presets.rs`: `CommandSpec`, `AgentAdapter` trait, `resolve_adapter`, built-in `CodexAdapter` / `ClaudeAdapter` / `AiderAdapter`, `GenericAdapter` (`--` passthrough), and `CustomAdapter`.
+  - `src/adapter/probe.rs`: `ProbeResult`, `probe_adapters`, `probe_editors` via `which`.
+  - `src/runner/pty_worker.rs`: Synchronous multi-threaded `PtyWorker` (`portable-pty` + in-thread `vt100::Parser`, minimal lock granularity, `write_input`, `resize`, `wait`, `kill`, RAII `Drop` cleanup).
+  - `src/cli.rs`: `cage doctor` (works inside/outside git repo) and `cage run --no-tui`.
+  - `tests/pty_and_doctor.rs`: End-to-end tests for `cage doctor` and `cage run --no-tui`.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` all passed (12 unit tests + 7 integration tests = 19 passed, 0 failed). Zero AGENTS.md redline violations.
 
 ## Next Milestone
-- **M2:** Host CLI probe (`adapter/probe.rs`), adapter abstraction & presets (`adapter/mod.rs`, `adapter/presets.rs`), minimal `SandboxTier` reporting in `sandbox/mod.rs` (for `doctor`), single-task PTY worker (`runner/pty_worker.rs`), `cage doctor`, and `--no-tui` single-task `cage run` + PTY ANSI/input/exit-code unit & integration tests.
+- **M3:** Event bus (`event.rs`), concurrent `TaskManager` (`runner/mod.rs`), `ratatui` + `crossterm` + `tui-term` split-pane TUI dashboard (`ui/*`) with Normal/Attach modes, panic/RAII terminal restoration, PTY resize sync, wiring `cage run` (TUI default) & `cage ui`, plus concurrent script tests.
