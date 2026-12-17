@@ -30,6 +30,10 @@ use std::{
 pub enum DashboardAction {
     LoadDiff(TaskId),
     OpenTask(TaskId),
+    CleanTask {
+        task_id: TaskId,
+        force: bool,
+    },
     ResumeTask {
         task_id: TaskId,
         rows: u16,
@@ -44,6 +48,7 @@ pub enum DashboardAction {
 
 pub enum ActionOutcome {
     TaskResumed(Box<ResumedTask>),
+    TaskCleaned { task_id: TaskId, message: String },
     DiffLoaded { task_id: TaskId, diff: TaskDiffView },
     Message(String),
     Exit(String),
@@ -211,6 +216,14 @@ fn handle_event(state: &mut AppState, manager: &mut TaskManager, event: AppEvent
             state.dirty = true;
         }
         AppEvent::ConflictSnapshot(snapshot) => {
+            // A final scan can be queued before stop() but arrive after the clean reply.
+            if snapshot
+                .changed_counts
+                .keys()
+                .any(|id| manager.get(id).is_none())
+            {
+                return UiEffect::None;
+            }
             manager.apply_conflict_snapshot(&snapshot);
             state.apply_conflict_snapshot(&snapshot);
         }
@@ -293,6 +306,18 @@ impl Actions {
                 self.pending_resume = Some((task_id.clone(), None));
                 Some("Resuming task...")
             }
+            DashboardAction::CleanTask { task_id, .. } => {
+                if manager
+                    .get(task_id)
+                    .is_some_and(|task| task.is_running() || task.is_verifying())
+                {
+                    state.status_message = Some(format!(
+                        "Task '{task_id}' is still running or verifying. Wait for it to finish before cleaning."
+                    ));
+                    return Ok(());
+                }
+                Some("Cleaning task...")
+            }
             DashboardAction::AcceptTask {
                 task_id,
                 prune_others,
@@ -361,6 +386,10 @@ impl Actions {
                         state.diff_view = Some((task_id, diff));
                         None
                     }
+                    Ok(ActionOutcome::TaskCleaned { task_id, message }) => {
+                        task_cleaned(state, manager, &task_id);
+                        Some(message)
+                    }
                     Ok(ActionOutcome::TaskResumed(resumed)) => {
                         let id = resumed.task_id.clone();
                         manager.attach_resumed_task(*resumed)?;
@@ -384,6 +413,32 @@ impl Actions {
             Err(mpsc::TryRecvError::Disconnected) => bail!("Dashboard action handler stopped"),
         }
         Ok(None)
+    }
+}
+
+fn task_cleaned(state: &mut AppState, manager: &mut TaskManager, task_id: &str) {
+    manager.remove_task(task_id);
+    state.clamp_selection(manager.tasks().len());
+    if manager.tasks().is_empty()
+        || state
+            .diff_view
+            .as_ref()
+            .is_some_and(|(id, _)| id == task_id)
+    {
+        state.diff_view = None;
+        state.diff_loading = false;
+        state.right_pane = RightPaneMode::Terminal;
+    }
+    state.conflicting_files.retain_mut(|(_, owners)| {
+        owners.retain(|id| id != task_id);
+        owners.len() >= 2
+    });
+    state.conflict_count = state.conflicting_files.len();
+    for task in manager.tasks_mut() {
+        task.has_conflict = state
+            .conflicting_files
+            .iter()
+            .any(|(_, owners)| owners.contains(&task.id));
     }
 }
 
@@ -495,6 +550,9 @@ fn dashboard_loop(
                         }
                         UiEffect::LoadDiff(id) => DashboardAction::LoadDiff(id),
                         UiEffect::OpenTask(id) => DashboardAction::OpenTask(id),
+                        UiEffect::CleanTask { task_id, force } => {
+                            DashboardAction::CleanTask { task_id, force }
+                        }
                         UiEffect::ResumeTask(task_id) => {
                             let (rows, cols) = match state.last_pty_size {
                                 (0, _) | (_, 0) => (24, 80),
@@ -534,6 +592,107 @@ mod tests {
     use crate::{
         event::VerifyOutcome, git::tests::TempRepo, runner::test_support::dashboard_tasks,
     };
+
+    #[test]
+    fn clean_rejects_running_and_verifying_tasks_even_with_force() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        manager.get_mut("idle").unwrap().verify = Some(VerifyOutcome::Running);
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let (requests, incoming) = mpsc::channel();
+        let (_outgoing, replies) = mpsc::channel();
+        let mut actions = Actions::new(requests, replies);
+        for id in ["live", "idle"] {
+            actions.start(
+                DashboardAction::CleanTask {
+                    task_id: id.into(),
+                    force: true,
+                },
+                &manager,
+                &mut state,
+            )?;
+            assert!(!actions.executing());
+            assert!(incoming.try_recv().is_err());
+            let expected = format!(
+                "Task '{id}' is still running or verifying. Wait for it to finish before cleaning."
+            );
+            assert_eq!(state.status_message.take(), Some(expected));
+            assert!(!manager.remove_task(id));
+        }
+        assert_eq!(manager.tasks().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn clean_reply_updates_selection_diff_and_badges_without_exiting() -> Result<()> {
+        use crate::event::ConflictSnapshot;
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, replies) = mpsc::channel();
+        let mut actions = Actions::new(requests, replies);
+        let snapshot = ConflictSnapshot {
+            conflicts: [("shared".into(), vec!["live".into(), "idle".into()])].into(),
+            changed_counts: [("live".into(), 3), ("idle".into(), 1)].into(),
+        };
+        handle_event(
+            &mut state,
+            &mut manager,
+            AppEvent::ConflictSnapshot(snapshot.clone()),
+        );
+        assert!(manager.tasks()[0].has_conflict);
+        state.selected = 1;
+        for (id, remaining) in [("idle", 1), ("live", 0)] {
+            state.right_pane = RightPaneMode::Diff;
+            state.diff_view = Some(("idle".into(), TaskDiffView::default()));
+            state.diff_loading = true;
+            let action = DashboardAction::CleanTask {
+                task_id: id.into(),
+                force: false,
+            };
+            actions.start(action.clone(), &manager, &mut state)?;
+            assert!(actions.executing());
+            assert_eq!(state.status_message.as_deref(), Some("Cleaning task..."));
+            let sent = incoming.try_recv()?;
+            assert_eq!(sent.action, action);
+            state.dirty = false;
+            outgoing
+                .send(ActionReply {
+                    id: sent.id,
+                    outcome: Ok(ActionOutcome::TaskCleaned {
+                        task_id: id.into(),
+                        message: format!("Cleaned {id}"),
+                    }),
+                })
+                .unwrap();
+            assert_eq!(actions.poll(&mut state, &mut manager)?, None);
+            assert!(!actions.executing());
+            assert_eq!(manager.tasks().len(), remaining);
+            assert!(manager.get(id).is_none());
+            assert_eq!(state.selected, 0);
+            assert!(state.diff_view.is_none() && !state.diff_loading);
+            assert_eq!(state.right_pane, RightPaneMode::Terminal);
+            assert_eq!(state.status_message.take(), Some(format!("Cleaned {id}")));
+            assert!(state.dirty);
+            assert!(state.conflicting_files.is_empty());
+            assert_eq!(state.conflict_count, 0);
+            if remaining == 1 {
+                assert!(!manager.tasks()[0].has_conflict);
+                assert_eq!(manager.tasks()[0].changed_files, 3);
+                // A snapshot from the stopped radar may still be queued.
+                handle_event(
+                    &mut state,
+                    &mut manager,
+                    AppEvent::ConflictSnapshot(snapshot.clone()),
+                );
+                assert!(!manager.tasks()[0].has_conflict);
+                assert_eq!(state.conflict_count, 0);
+                manager.apply_process_exited("live", 0);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn resume_rejects_running_and_verifying_tasks() -> Result<()> {

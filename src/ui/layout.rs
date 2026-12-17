@@ -279,6 +279,24 @@ fn verify_log(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     );
 }
 
+fn task_confirmation(frame: &mut Frame, title: &str, warning: &str, body: String) {
+    let popup = frame
+        .area()
+        .centered(Constraint::Length(64), Constraint::Length(9));
+    let block = Block::bordered()
+        .title(title)
+        .title_bottom(warning)
+        .border_style(Color::Yellow);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(body)
+            .centered()
+            .wrap(Wrap { trim: true })
+            .block(block),
+        popup,
+    );
+}
+
 pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     let [top, left, right, bottom] = panes(frame.area());
     frame.render_widget(header(state, tasks.len()), top);
@@ -313,7 +331,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     }
     if state.mode == InputMode::Normal && state.right_pane == RightPaneMode::Terminal {
         footer.push_span(
-            " j/k select  i attach  r resume  v verify  d diff  PgUp/PgDn scroll  o open  m accept  q quit",
+            " j/k select  i attach  r resume  v verify  d diff  c clean  PgUp/PgDn scroll  o open m accept q quit",
         );
     }
     frame.render_widget(footer, bottom);
@@ -331,18 +349,30 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
         } else {
             " Merges finished task and removes only this worktree "
         };
-        let popup = frame
-            .area()
-            .centered(Constraint::Length(64), Constraint::Length(9));
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(format!(
+        task_confirmation(
+            frame,
+            " Accept ",
+            warning,
+            format!(
                 "Accept task {task_id} into main branch?\n\n[p] Prune other tasks: {prune}\n\nm / Enter  Merge     s  Squash merge     n / Esc  Cancel"
-            ))
-            .centered()
-            .wrap(Wrap { trim: true })
-            .block(Block::bordered().title(" Accept ").title_bottom(warning).border_style(Color::Yellow)),
-            popup,
+            ),
+        );
+    } else if let ModalState::ConfirmClean { task_id, force } = &state.modal {
+        let (discard, warning) = if *force {
+            (
+                "yes",
+                " Removes worktree, branch, and discards unmerged/dirty changes ",
+            )
+        } else {
+            ("no", " Removes merged clean worktree and branch ")
+        };
+        task_confirmation(
+            frame,
+            " Clean ",
+            warning,
+            format!(
+                "Clean task {task_id}?\n\n[f] Force discard unmerged/dirty: {discard}\n\nc / Enter  Clean     n / Esc  Cancel"
+            ),
         );
     } else if state.modal == ModalState::ConfirmQuit {
         let popup = frame
@@ -644,6 +674,41 @@ mod tests {
         assert_eq!(state.verify_scroll, 24);
         state.handle_key(key(KeyCode::Char('k')), tasks);
         assert_eq!(state.verify_scroll, 23);
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_clean_shows_force_setting_and_removal_scope() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        for (force, label, warning) in [
+            (false, "no", "Removes merged clean worktree and branch"),
+            (
+                true,
+                "yes",
+                "Removes worktree, branch, and discards unmerged/dirty changes",
+            ),
+        ] {
+            state.modal = ModalState::ConfirmClean {
+                task_id: "idle".into(),
+                force,
+            };
+            terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains("c clean"));
+            assert!(screen.contains("Clean task idle?"));
+            assert!(screen.contains(&format!("[f] Force discard unmerged/dirty: {label}")));
+            assert!(screen.contains("c / Enter  Clean     n / Esc  Cancel"));
+            assert!(screen.contains(warning));
+        }
         Ok(())
     }
 

@@ -5,6 +5,25 @@ All notable changes to `git-cage` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- Start a task at a specific revision with `cage run --base <ref>`. Built-in adapters now include `dsh`, `gemini`, and `opencode`.
+- Inspect saved tasks with `cage list [--json]`, `cage diff <id> [--stat]`, and `cage logs <id> [--tail N]`. Cage saves exit codes, verification results, and size-limited local terminal logs. `cage ui` replays ANSI output and restores result badges.
+- Continue work in the same checkout with `cage resume <id>` or dashboard `r`. Custom adapters can supply `resume_args`.
+- Press `c` to clean a finished task without leaving the dashboard. Press `f` to opt into discarding dirty or unmerged work. Conflict Radar refreshes its targets and clears obsolete badges immediately.
+
+### Changed
+
+- Split the CLI into argument dispatch, execution, and inspection modules.
+
+### Fixed
+
+- `accept --prune-others` checks task leases before taking a snapshot or merging. The sensitive-file check allows the exact template names `.env.example`, `.env.sample`, and `.env.template`.
+- Dashboard actions use request IDs so late diff replies cannot overwrite newer selections or unblock pending operations.
+- Codex auto-approval now uses `--dangerously-bypass-approvals-and-sandbox` under Cage's existing sandbox-tier policy.
+
 ## [0.1.0] - 2026-12-17
 
 Initial open-source release of `git-cage` (`cage`) — a zero-config, Docker-free Git worktree sandbox and TUI orchestrator for running coding agents in parallel.
@@ -35,4 +54,5 @@ Initial open-source release of `git-cage` (`cage`) — a zero-config, Docker-fre
   - Cross-platform CI (Linux, macOS, Windows + MSRV Rust 1.89) and 4-target GitHub Release workflow with SHA-256 checksums.
   - Bilingual documentation (`README.md` / `README_ZH.md`) with live TUI demo assets.
 
+[0.2.0]: https://github.com/xiaopaLLL/git-cage/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xiaopaLLL/git-cage/releases/tag/v0.1.0

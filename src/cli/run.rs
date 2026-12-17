@@ -9,7 +9,7 @@ use crate::{
         RepoContext,
     },
     observer::{
-        conflict::ConflictRadar,
+        conflict::{ConflictRadar, ConflictTarget},
         verifier::{run_verify_with_options, DEFAULT_VERIFY_TIMEOUT},
     },
     runner::{
@@ -255,9 +255,11 @@ pub(super) fn dashboard(
     manager
         .start_dashboard_persistence()
         .context(ui::DashboardStartup)?;
-    let targets = manager.worktree_targets();
-    let start_radar = || ConflictRadar::start(targets.clone(), Duration::from_secs(2), tx.clone());
-    let mut radar = start_radar().context(ui::DashboardStartup)?;
+    let mut targets = manager.worktree_targets();
+    let start_radar = |targets: &[ConflictTarget]| {
+        ConflictRadar::start(targets.to_vec(), Duration::from_secs(2), tx.clone())
+    };
+    let mut radar = start_radar(&targets).context(ui::DashboardStartup)?;
     let mut on_action = |action| match action {
         DashboardAction::LoadDiff(task_id) => {
             let target = targets
@@ -286,6 +288,18 @@ pub(super) fn dashboard(
             Ok(ActionOutcome::TaskResumed(Box::new(resumed)))
         }
         DashboardAction::OpenTask(id) => open_task(ctx, &id, None).map(ActionOutcome::Message),
+        DashboardAction::CleanTask { task_id, force } => {
+            radar.stop();
+            let result = worktree::remove_worktree(ctx, &task_id, force);
+            if result.is_ok() {
+                targets.retain(|target| target.id != task_id);
+            }
+            radar = start_radar(&targets)?;
+            result.map(|()| ActionOutcome::TaskCleaned {
+                message: format!("Cleaned {task_id}"),
+                task_id,
+            })
+        }
         DashboardAction::AcceptTask {
             task_id,
             squash,
@@ -294,7 +308,7 @@ pub(super) fn dashboard(
             radar.stop();
             let result = accept_task(ctx, &task_id, squash, false, prune_others);
             if result.is_err() {
-                radar = start_radar()?;
+                radar = start_radar(&targets)?;
             }
             result.map(ActionOutcome::Exit)
         }

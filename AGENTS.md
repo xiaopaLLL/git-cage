@@ -7,9 +7,9 @@
 - **核心架构：** 纯同步多线程 Rust 单二进制 CLI/TUI，零配置复用宿主 Agent CLI，基于原生 `git worktree` + OS 级轻量沙箱实现并发隔离。
 - **目录职责（禁止跨层耦合）：**
   - `src/main.rs`：入口，优先分流隐藏子命令 `__sandbox-exec`，再解析正常 CLI。
-  - `src/cli.rs` / `src/config.rs`：`clap` 参数定义与 `.cage.toml` 解析。
+  - `src/cli/{mod,run,inspect}.rs`：分别负责 `clap` 参数定义与分发、任务启动与恢复、任务检查与管理。由 `src/config.rs` 解析 `.cage.toml`。
   - `src/git/`：封装原生 `git` 命令（worktree 生命周期、status/diff 解析、`.git/info/exclude` 写入）。
-  - `src/adapter/`：宿主 CLI 探针与适配器（`codex` / `claude` / `aider` / `--` 透传）。
+  - `src/adapter/`：宿主 CLI 探针、内置与自定义适配器、`--` 命令透传。
   - `src/sandbox/`：环境水合（`hydrate.rs`）与三端隔离驱动（`linux.rs` / `macos.rs` / `windows.rs`）。
   - `src/runner/`：多任务调度（`TaskManager`）与 `portable-pty` + `vt100` 工作线程。
   - `src/observer/`：跨 worktree 冲突雷达（轮询 `git status --porcelain`）与 `--verify` 自动验收。
@@ -20,15 +20,15 @@
 2. **严禁引入 `libgit2` / `git2`：** 所有 Git 操作必须通过 `std::process::Command::new("git")` 调用系统原生 `git`，以继承用户完整的 SSH/GPG/全局配置。
 3. **严禁修改用户仓库的 `.gitignore`：** 临时目录 `.cage/` 只能幂等追加写入主仓库的 `.git/info/exclude`。
 4. **严禁阻塞主 UI 线程：** PTY 字节流必须在各自独立后台线程内写入 `Arc<Mutex<vt100::Parser>>` 就地解析，仅向主循环发送轻量 `AppEvent::TerminalDirty(TaskId)`；禁止把原始输出字节直接通过 `mpsc` 灌给 UI 线程解析。
-5. **严禁接触或持久化凭证：** 不得读取、记录、打印或上传用户的 API Key 与对话历史；零遥测。
+5. **严禁接触或持久化凭证。** 不得读取、记录、打印或上传用户的 API Key、其他凭证或 Agent 对话历史。保持零遥测。仅允许将受控的临时终端输出日志保存在本地 `.cage/logs/<id>.log`，Unix 权限为 `0600`，按 `max_log_bytes` 限制大小，可用 `persist_logs = false` 关闭。`clean` / `accept` 清理任务时须自动删除对应日志。
 6. **严禁在非测试代码中使用 `.unwrap()` / `.expect()`：** 所有可恢复路径必须返回 `anyhow::Result`，并用 `.context("...")` 附加可读错误信息。
 7. **严禁越界修改：** 只修改当前任务明确指定的模块与关联测试；未获许可不要引入新的第三方 crate。
 
 ## 3. 核心接口契约（修改需同步更新所有实现）
 - **适配器抽象（`src/adapter/mod.rs`）：**
   - `CommandSpec { program, args, extra_env, rw_config_dirs }`
-  - `trait AgentAdapter: Send + Sync` 提供 `id()`、`binary_name()`、`build_command(prompt, auto_approve, passthrough_args)`、`config_rw_paths()`。
-  - 必须始终保留 `--` 通用透传逃生舱（`GenericAdapter`）。
+  - `trait AgentAdapter: Send + Sync` 提供 `id()`、`binary_name()`、`build_command(prompt, auto_approve, passthrough_args)`、`resume_command(prompt, auto_approve, passthrough_args)`、`config_rw_paths()`。
+  - 内置适配器包括 `codex`、`claude`、`aider`、`dsh`、`gemini`、`opencode`。必须始终保留 `--` 通用命令透传（`GenericAdapter`）。
 - **沙箱抽象（`src/sandbox/mod.rs`）：**
   - `enum SandboxTier { OsFilesystem, ProcessTreeOnly, Disabled }`
   - `trait SandboxGuard: Send` 实现 `terminate(&mut self) -> Result<()>`，且必须在 `Drop` 中幂等触发清场。

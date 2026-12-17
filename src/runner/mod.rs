@@ -667,6 +667,18 @@ impl TaskManager {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
+    pub fn remove_task(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .tasks
+            .iter()
+            .position(|task| task.id == id && !task.is_running() && !task.is_verifying())
+        else {
+            return false;
+        };
+        self.tasks.remove(index);
+        true
+    }
+
     pub fn worktree_targets(&self) -> Vec<ConflictTarget> {
         self.tasks
             .iter()

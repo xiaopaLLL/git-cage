@@ -26,6 +26,7 @@ pub enum ModalState {
     None,
     ConfirmQuit,
     ConfirmAccept { task_id: TaskId, prune_others: bool },
+    ConfirmClean { task_id: TaskId, force: bool },
     VerifyLog,
 }
 
@@ -45,6 +46,10 @@ pub enum UiEffect {
     LoadDiff(TaskId),
     OpenTask(TaskId),
     ResumeTask(TaskId),
+    CleanTask {
+        task_id: TaskId,
+        force: bool,
+    },
     AcceptTask {
         task_id: TaskId,
         squash: bool,
@@ -166,6 +171,25 @@ impl AppState {
                 _ => {}
             }
             return UiEffect::None;
+        }
+        if let ModalState::ConfirmClean { task_id, force } = &mut self.modal {
+            let effect = match key.code {
+                KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    UiEffect::Quit
+                }
+                KeyCode::Char('f') => {
+                    *force = !*force;
+                    return UiEffect::None;
+                }
+                KeyCode::Char('c') | KeyCode::Enter => UiEffect::CleanTask {
+                    task_id: task_id.clone(),
+                    force: *force,
+                },
+                KeyCode::Char('n') | KeyCode::Esc => UiEffect::None,
+                _ => return UiEffect::None,
+            };
+            self.modal = ModalState::None;
+            return effect;
         }
         if let ModalState::ConfirmAccept {
             task_id,
@@ -293,6 +317,14 @@ impl AppState {
                     return UiEffect::OpenTask(task.id.clone());
                 }
             }
+            KeyCode::Char('c') => {
+                if let Some(task) = selected {
+                    self.modal = ModalState::ConfirmClean {
+                        task_id: task.id.clone(),
+                        force: false,
+                    };
+                }
+            }
             KeyCode::Char('m') => {
                 if let Some(task) = selected {
                     self.modal = ModalState::ConfirmAccept {
@@ -374,6 +406,59 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn clean_requires_a_selected_terminal_and_explicit_confirmation() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let clean = press(KeyCode::Char('c'));
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(state.handle_key(quit, tasks), UiEffect::Quit);
+        assert_eq!(state.handle_key(clean, &[]), UiEffect::None);
+        assert_eq!(state.modal, ModalState::None);
+        state.handle_key(press(KeyCode::Char('d')), tasks);
+        assert_eq!(state.handle_key(clean, tasks), UiEffect::None);
+        assert_eq!(state.modal, ModalState::None);
+        state.handle_key(press(KeyCode::Esc), tasks);
+        state.handle_key(press(KeyCode::Down), tasks);
+        for (code, force) in [
+            (KeyCode::Char('n'), None),
+            (KeyCode::Esc, None),
+            (KeyCode::Char('c'), Some(false)),
+            (KeyCode::Enter, Some(true)),
+        ] {
+            assert_eq!(state.handle_key(clean, tasks), UiEffect::None);
+            let modal = |force| ModalState::ConfirmClean {
+                task_id: "idle".into(),
+                force,
+            };
+            assert_eq!(state.modal, modal(false));
+            assert_eq!(
+                state.handle_key(press(KeyCode::Char('q')), tasks),
+                UiEffect::None
+            );
+            assert_eq!(state.modal, modal(false));
+            let toggle = press(KeyCode::Char('f'));
+            assert_eq!(state.handle_key(toggle, tasks), UiEffect::None);
+            assert_eq!(state.modal, modal(true));
+            if force == Some(false) {
+                assert_eq!(state.handle_key(toggle, tasks), UiEffect::None);
+            }
+            assert_eq!(
+                state.handle_key(press(code), tasks),
+                force.map_or(UiEffect::None, |force| UiEffect::CleanTask {
+                    task_id: "idle".into(),
+                    force
+                })
+            );
+            assert_eq!(state.modal, ModalState::None);
+        }
+        state.handle_key(clean, tasks);
+        assert_eq!(state.handle_key(quit, tasks), UiEffect::Quit);
+        Ok(())
     }
 
     #[test]

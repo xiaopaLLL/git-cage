@@ -1,15 +1,22 @@
 use anyhow::{ensure, Result};
 use git_cage::{
+    adapter::CommandSpec,
     config::CageConfig,
     event::VerifyOutcome,
     git::{current_branch, diff::*, discover, init_cage_dir, run_git, worktree::*, RepoContext},
+    runner::pty_worker::{PtySpawnConfig, PtyWorker},
     sandbox::hydrate::hydrate_worktree,
 };
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 struct TempRepo(PathBuf);
@@ -343,8 +350,6 @@ fn inspect_headless_run_and_clean_saved_output() -> Result<()> {
 
 #[test]
 fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result<()> {
-    use std::io::Write;
-
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let tree = create_task(&ctx, "demo")?;
@@ -753,7 +758,6 @@ fn saving_metadata_replaces_the_file_and_preserves_legacy_reads() -> Result<()> 
 
 #[test]
 fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
-    use std::io::Write;
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let tree = create_task(&ctx, "again")?;
@@ -895,18 +899,120 @@ fn resume_without_logs_persists_failed_check_and_nonzero_exit() -> Result<()> {
     Ok(())
 }
 
+struct Dashboard {
+    worker: PtyWorker,
+    rx: mpsc::Receiver<()>,
+}
+
+impl Dashboard {
+    fn spawn(repo: &TempRepo, args: Vec<String>) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let worker = PtyWorker::spawn(
+            PtySpawnConfig {
+                command: CommandSpec {
+                    program: env!("CARGO_BIN_EXE_cage").into(),
+                    args,
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                cwd: repo.0.clone(),
+                env: vec![],
+                rows: 30,
+                cols: 120,
+                scrollback: 100,
+                initial_output: vec![],
+            },
+            move || {
+                let _ = tx.send(());
+            },
+            |_| {},
+        )?;
+        Ok(Self { worker, rx })
+    }
+
+    fn wait_for(&self, markers: &[&str]) -> Result<()> {
+        let screen = self.worker.parser();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen.lock().unwrap().screen().contents();
+            if markers.iter().all(|marker| text.contains(marker)) {
+                return Ok(());
+            }
+            ensure!(
+                self.rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok(),
+                "Missing {markers:?} in {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dashboard_clean_retries_dirty_task_with_force_and_stays_open() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "quick")?;
+    fs::write(tree.join("tracked"), "dirty")?;
+    let log = log_path(&ctx, "quick")?;
+    open_log_writer(&ctx, "quick", 4096, false)?.write_all(b"saved output")?;
+
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["Tasks: 1", "saved output"])?;
+    dashboard.worker.write_input(b"c")?;
+    dashboard.wait_for(&["Clean task quick?", "unmerged/dirty: no"])?;
+    dashboard.worker.write_input(b"c")?;
+    dashboard.wait_for(&["Cannot remove", "Tasks: 1", "IDLE quick"])?;
+    assert_eq!(fs::read_to_string(tree.join("tracked"))?, "dirty");
+    assert!(load_metadata(&ctx, "quick")?.is_some() && log.is_file());
+    assert_eq!(current_branch(&tree)?, "cage/quick");
+
+    dashboard.worker.write_input(b"cf")?;
+    dashboard.wait_for(&["Clean task quick?", "unmerged/dirty: yes"])?;
+    dashboard.worker.write_input(b"c")?;
+    dashboard.wait_for(&["Cleaned quick", "Tasks: 0", "No tasks."])?;
+    assert!(!tree.exists() && !log.exists());
+    assert_clean(&ctx)?;
+    dashboard.worker.write_input(b"q")?;
+    assert_eq!(
+        dashboard.worker.wait_timeout(Duration::from_secs(10))?,
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn dashboard_radar_rescans_after_rejected_and_successful_clean() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let alpha = create_task(&ctx, "alpha")?;
+    let beta = create_task(&ctx, "beta")?;
+    let gamma = create_task(&ctx, "gamma")?;
+    fs::write(alpha.join("tracked"), "alpha")?;
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["Tasks: 3", "Conflicts: 0", "IDLE alpha"])?;
+
+    dashboard.worker.write_input(b"c")?;
+    dashboard.wait_for(&["Clean task alpha?"])?;
+    dashboard.worker.write_input(b"c")?;
+    dashboard.wait_for(&["Cannot remove"])?;
+    fs::write(beta.join("tracked"), "beta")?;
+    dashboard.wait_for(&["Conflicts: 1"])?;
+
+    dashboard.worker.write_input(b"cfc")?;
+    dashboard.wait_for(&["Cleaned alpha", "Tasks: 2", "Conflicts: 0"])?;
+    fs::write(gamma.join("tracked"), "gamma")?;
+    dashboard.wait_for(&["Conflicts: 1", "Conflict: tracked"])?;
+    dashboard.worker.write_input(b"q")?;
+    assert_eq!(
+        dashboard.worker.wait_timeout(Duration::from_secs(10))?,
+        Some(0)
+    );
+    Ok(())
+}
+
 #[test]
 fn resume_from_idle_dashboard_replays_log_and_persists_fast_exit() -> Result<()> {
-    use git_cage::{
-        adapter::CommandSpec,
-        runner::pty_worker::{PtySpawnConfig, PtyWorker},
-    };
-    use std::{
-        io::Write,
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
-
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     create_task(&ctx, "quick")?;
@@ -928,52 +1034,20 @@ fn resume_from_idle_dashboard_replays_log_and_persists_fast_exit() -> Result<()>
 
     for args in [vec!["ui".into()], vec!["resume".into(), "quick".into()]] {
         let press_resume = args.len() == 1;
-        let (tx, rx) = mpsc::channel();
-        let mut dashboard = PtyWorker::spawn(
-            PtySpawnConfig {
-                command: CommandSpec {
-                    program: env!("CARGO_BIN_EXE_cage").into(),
-                    args,
-                    extra_env: vec![],
-                    rw_config_dirs: vec![],
-                },
-                cwd: repo.0.clone(),
-                env: vec![],
-                rows: 30,
-                cols: 120,
-                scrollback: 100,
-                initial_output: vec![],
-            },
-            move || {
-                let _ = tx.send(());
-            },
-            |_| {},
-        )?;
-        let screen = dashboard.parser();
-        let wait_for = |markers: &[&str]| -> Result<String> {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let text = screen.lock().unwrap().screen().contents();
-                if markers.iter().all(|marker| text.contains(marker)) {
-                    return Ok(text);
-                }
-                ensure!(
-                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .is_ok(),
-                    "Missing {markers:?} in {text}"
-                );
-            }
-        };
+        let mut dashboard = Dashboard::spawn(&repo, args)?;
         if press_resume {
-            wait_for(&["r resume", "previous run"])?;
-            dashboard.write_input(b"r")?;
+            dashboard.wait_for(&["r resume", "previous run"])?;
+            dashboard.worker.write_input(b"r")?;
         }
-        wait_for(&["Verify PASSED", "git version"])?;
+        dashboard.wait_for(&["Verify PASSED", "git version"])?;
         // ConPTY can clear the viewport on startup.
         #[cfg(unix)]
-        wait_for(&["previous run", "--- cage resume ---"])?;
-        dashboard.write_input(b"q")?;
-        assert_eq!(dashboard.wait_timeout(Duration::from_secs(10))?, Some(0));
+        dashboard.wait_for(&["previous run", "--- cage resume ---"])?;
+        dashboard.worker.write_input(b"q")?;
+        assert_eq!(
+            dashboard.worker.wait_timeout(Duration::from_secs(10))?,
+            Some(0)
+        );
         let finished = load_metadata(&ctx, "quick")?.unwrap();
         assert_eq!(finished.last_exit_code, Some(0));
         assert_eq!(
