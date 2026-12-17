@@ -98,6 +98,45 @@ args = ["-c", "exit 7", "_"]
     }
 }
 
+#[test]
+fn race_checks_every_executable_before_creating_worktrees() -> Result<()> {
+    let repo = TempRepo::new()?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        r#"
+[adapters.local]
+program = "git"
+args = ["--version"]
+[adapters.missing]
+program = "nonexistent-race-agent-xyz"
+"#,
+    )?;
+    run_git(&repo.0, &["commit", "-am", "configure race"])?;
+    let mut args = vec![
+        "race",
+        "--agents",
+        "local,missing",
+        "--prompt",
+        "hi",
+        "--no-tui",
+    ];
+    for disabled in [false, true] {
+        if disabled {
+            args.push("--no-sandbox");
+        }
+        let output = repo.output(&args)?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("Cannot find executable nonexistent-race-agent-xyz"),
+            "{error}"
+        );
+        assert!(!repo.0.join(".cage").exists());
+        repo.assert_clean()?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn race_verify_accept_and_clean_full_flow() -> Result<()> {

@@ -7,7 +7,7 @@ pub mod macos;
 pub mod windows;
 
 use crate::adapter::CommandSpec;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -93,7 +93,37 @@ fn protected_home(path: &Path) -> bool {
         .any(|home| path == home || (path.starts_with(&home) && !home.is_dir()))
 }
 
+pub fn resolve_config_rw_dir(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        if rest.as_os_str().is_empty() {
+            bail!("Adapter rw_config_dirs cannot grant access to the entire home directory (~)");
+        }
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .with_context(|| {
+                format!(
+                    "Expanding rw_config_dirs entry '{}': {key} must be set to an absolute path",
+                    path.display()
+                )
+            })?;
+        return Ok(home.join(rest));
+    }
+    bail!(
+        "Adapter rw_config_dirs entry '{}' must be an absolute path or start with ~/",
+        path.display()
+    )
+}
+
 pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]) -> Result<()> {
+    let dirs = adapter_rw_dirs
+        .iter()
+        .map(|dir| resolve_config_rw_dir(dir))
+        .collect::<Result<Vec<_>>>()?;
     if policy.disabled {
         return Ok(());
     }
@@ -101,8 +131,7 @@ pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]
         fs::create_dir_all(&path)
             .with_context(|| format!("Creating Git namespace {}", path.display()))?;
     }
-    for dir in adapter_rw_dirs {
-        let path = policy.repo_root.join(dir);
+    for path in dirs {
         if covers_repo(&path, policy)
             || protected_home(&resolved(&path))
             || path
@@ -320,6 +349,37 @@ mod tests {
         assert_eq!(paths, expected);
         assert!(!paths.contains(&git.join("refs")));
         assert!(!paths.contains(&git.join("logs")));
+        Ok(())
+    }
+
+    #[test]
+    fn config_dirs_require_absolute_or_home_paths() -> Result<()> {
+        let repo = TempRepo::new()?;
+        assert_eq!(resolve_config_rw_dir(&repo.0)?, repo.0);
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = PathBuf::from(std::env::var_os(key).context("Missing test home")?);
+        assert_eq!(
+            resolve_config_rw_dir(Path::new("~/subdir"))?,
+            home.join("subdir")
+        );
+        for invalid in ["~", "settings", "./foo", "../bar", "~other"] {
+            assert!(resolve_config_rw_dir(Path::new(invalid)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_rejects_relative_config_before_creating_directories() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut policy = policy(&repo)?;
+        for disabled in [false, true] {
+            policy.disabled = disabled;
+            let error = prepare_sandbox_paths(&policy, &[PathBuf::from("settings")]).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("'settings' must be an absolute path or start with ~/"));
+            assert!(!policy.repo_root.join("settings").exists());
+        }
         Ok(())
     }
 

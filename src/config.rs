@@ -111,7 +111,14 @@ impl CageConfig {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             result => result.with_context(|| format!("Reading {}", path.display()))?,
         };
-        toml::from_str(&contents).with_context(|| format!("Parsing {}", path.display()))
+        let mut config: Self =
+            toml::from_str(&contents).with_context(|| format!("Parsing {}", path.display()))?;
+        for adapter in config.adapters.values_mut() {
+            for dir in &mut adapter.rw_config_dirs {
+                *dir = crate::sandbox::resolve_config_rw_dir(dir)?;
+            }
+        }
+        Ok(config)
     }
 
     pub fn write_default_template(repo_root: &Path) -> Result<PathBuf> {
@@ -165,6 +172,25 @@ symlink = []
 mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
+
+    #[test]
+    fn load_rejects_relative_adapter_config_dirs() -> Result<()> {
+        let repo = TempRepo::new()?;
+        fs::write(
+            repo.0.join(".cage.toml"),
+            r#"
+[adapters.local]
+program = "git"
+rw_config_dirs = ["settings"]
+"#,
+        )?;
+        let error = CageConfig::load(&repo.0).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("rw_config_dirs entry 'settings' must be an absolute path or start with ~/"));
+        assert!(!repo.0.join("settings").exists());
+        Ok(())
+    }
 
     #[test]
     fn verify_accepts_legacy_strings_and_tables() -> Result<()> {

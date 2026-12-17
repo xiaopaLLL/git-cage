@@ -1,7 +1,11 @@
 use super::{AgentAdapter, CommandSpec};
 use crate::config::CustomAdapterConfig;
 use anyhow::{bail, Context, Result};
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 pub struct CodexAdapter;
 pub struct ClaudeAdapter;
@@ -79,6 +83,33 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
+impl ClaudeAdapter {
+    fn config_dirs(&self, env_dir: Option<&OsStr>) -> Vec<PathBuf> {
+        let Some(dir) = env_dir.filter(|dir| !dir.is_empty()) else {
+            return config_paths(".claude", self.id());
+        };
+        let path = Path::new(dir);
+        // Keep invalid entries for sandbox validation instead of granting the defaults.
+        vec![crate::sandbox::resolve_config_rw_dir(path).unwrap_or_else(|_| path.to_owned())]
+    }
+
+    fn configured_command(&self, args: Vec<String>, env_dir: Option<&OsStr>) -> CommandSpec {
+        let rw_config_dirs = self.config_dirs(env_dir);
+        let mut extra_env = Vec::new();
+        if env_dir.is_none_or(OsStr::is_empty) {
+            if let Some(dir) = rw_config_dirs.first().and_then(|path| path.to_str()) {
+                extra_env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+            }
+        }
+        CommandSpec {
+            program: self.binary_name().into(),
+            args,
+            extra_env,
+            rw_config_dirs,
+        }
+    }
+}
+
 impl AgentAdapter for ClaudeAdapter {
     fn id(&self) -> &str {
         "claude"
@@ -87,7 +118,7 @@ impl AgentAdapter for ClaudeAdapter {
         self.id()
     }
     fn config_rw_paths(&self) -> Vec<PathBuf> {
-        config_paths(".claude", self.id())
+        self.config_dirs(env::var_os("CLAUDE_CONFIG_DIR").as_deref())
     }
     fn build_command(
         &self,
@@ -102,14 +133,9 @@ impl AgentAdapter for ClaudeAdapter {
         if prompt.is_some() {
             args.push("-p".into());
         }
-        let mut spec = command(self, args, prompt, tail);
-        if env::var_os("CLAUDE_CONFIG_DIR").is_none() {
-            if let Some(dir) = spec.rw_config_dirs.first().and_then(|path| path.to_str()) {
-                spec.extra_env
-                    .push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
-            }
-        }
-        Ok(spec)
+        args.extend(prompt.map(str::to_owned));
+        args.extend_from_slice(tail);
+        Ok(self.configured_command(args, env::var_os("CLAUDE_CONFIG_DIR").as_deref()))
     }
 }
 
@@ -278,13 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn claude_honors_custom_config_without_overriding_env() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let custom = repo.0.join("custom-claude-cfg");
+        let spec = ClaudeAdapter.configured_command(vec![], Some(custom.as_os_str()));
+        assert_eq!(spec.rw_config_dirs, [custom]);
+        assert!(spec.extra_env.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn claude_defaults_to_its_config_directory() -> Result<()> {
         let _repo = TempRepo::new()?;
-        let spec = ClaudeAdapter.build_command(None, false, &[])?;
-        if env::var_os("CLAUDE_CONFIG_DIR").is_some() {
-            assert!(spec.extra_env.is_empty());
-        } else if let Some(dir) = spec.rw_config_dirs.first().and_then(|p| p.to_str()) {
-            assert_eq!(spec.extra_env, [("CLAUDE_CONFIG_DIR".into(), dir.into())]);
+        for value in [None, Some(OsStr::new(""))] {
+            let spec = ClaudeAdapter.configured_command(vec![], value);
+            assert_eq!(spec.rw_config_dirs, config_paths(".claude", "claude"));
+            if let Some(dir) = spec.rw_config_dirs.first().and_then(|p| p.to_str()) {
+                assert_eq!(spec.extra_env, [("CLAUDE_CONFIG_DIR".into(), dir.into())]);
+            }
         }
         Ok(())
     }
@@ -342,7 +379,7 @@ mod tests {
 program="local-tool"
 args=["start"]
 auto_approve_args=["--yes"]
-rw_config_dirs=["settings"]
+rw_config_dirs=["~/settings"]
 "#,
         )?;
         let config = CageConfig::load(&repo.0)?;
@@ -350,7 +387,12 @@ rw_config_dirs=["settings"]
         let spec = adapter.build_command(Some("p"), true, &["tail".into()])?;
         assert_eq!(spec.program, "local-tool");
         assert_eq!(spec.args, ["start", "--yes", "p", "tail"]);
-        assert_eq!(spec.rw_config_dirs, [PathBuf::from("settings")]);
+        assert_eq!(
+            spec.rw_config_dirs,
+            [crate::sandbox::resolve_config_rw_dir(Path::new(
+                "~/settings"
+            ))?]
+        );
         assert_eq!(adapter.build_command(None, false, &[])?.args, ["start"]);
         let probes = probe_adapters(&config);
         assert_eq!(probes.len(), 3);

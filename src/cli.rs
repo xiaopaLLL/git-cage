@@ -409,18 +409,26 @@ fn race(
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
     manager.watch_signals()?;
+    let mut commands = Vec::with_capacity(agents.len());
+    for name in agents {
+        if manager.interrupted() {
+            bail!("Interrupted by signal");
+        }
+        let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
+        let command = adapter.build_command(Some(prompt), auto_approve, &[])?;
+        check_executable(&command, &ctx.repo_root)?;
+        commands.push((name, command));
+    }
     let mut created = Vec::new();
     let setup = (|| -> Result<()> {
-        let mut contenders = Vec::with_capacity(agents.len());
-        for (idx, name) in agents.into_iter().enumerate() {
+        let mut contenders = Vec::with_capacity(commands.len());
+        for (idx, (name, command)) in commands.into_iter().enumerate() {
             if manager.interrupted() {
                 bail!("Interrupted by signal");
             }
             let id = worktree::sanitize_id(&format!("race-{name}-{}", idx + 1));
-            let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
             let (task, _, lease) = spawn(&ctx, &config, &id, None, Some(&name))?;
             created.push(id);
-            let command = adapter.build_command(Some(prompt), auto_approve, &[])?;
             let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
             let mut spec = task_spec(task, command, verify.clone());
             spec.extra_env.push(("CAGE_RACE_AGENT".into(), name));
@@ -610,13 +618,15 @@ fn sandbox_policy(
         .file_name()
         .and_then(|id| id.to_str())
         .context("Resolving Git worktree id")?;
-    let extra_rw_paths = config
+    let mut extra_rw_paths: Vec<_> = config
         .sandbox
         .extra_rw_paths
         .iter()
-        .chain(&command.rw_config_dirs)
         .map(|path| ctx.repo_root.join(path))
         .collect();
+    for dir in &command.rw_config_dirs {
+        extra_rw_paths.push(sandbox::resolve_config_rw_dir(dir)?);
+    }
     let policy = SandboxPolicy {
         worktree_path: task.path.clone(),
         repo_root: ctx.repo_root.clone(),

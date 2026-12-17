@@ -88,3 +88,12 @@
   - `src/sandbox/mod.rs`, `src/sandbox/windows.rs`, `src/runner/mod.rs`, `src/observer/verifier.rs`: Added cross-platform `is_windows_process_gone()` classification (`ERROR_INVALID_PARAMETER` / exited `GetExitCodeProcess`) and graceful no-op guard fallback on Windows fast-exit races without masking live permission/handle errors.
   - Added 12 new unit & integration tests across `src/` and `tests/{worktree_flow,race_accept_open}.rs`.
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (113 passed, 0 failed).
+
+### M14: Practical TUI, Race, Claude & Sandbox Config Bug Fixes (DONE)
+- **Implemented:**
+  - `src/ui/app.rs`: Required `ManagedTask::is_running()` before entering `InputMode::Attach` so exited tasks retaining PTY scrollback stay in `Normal` mode with a clear status hint.
+  - `src/cli.rs`: Prechecked every race contender executable via `check_executable()` before creating any worktree, branch, or metadata.
+  - `src/adapter/presets.rs`: Honored custom `CLAUDE_CONFIG_DIR` in `ClaudeAdapter::config_rw_paths()` without overwriting it in `extra_env`.
+  - `src/sandbox/mod.rs`, `src/config.rs`, `src/cli.rs`: Added `resolve_config_rw_dir()` requiring absolute or `~/` paths and rejecting relative `rw_config_dirs` at both config load and sandbox preparation (preventing main-checkout pollution).
+  - Added 6 new unit & integration tests across `src/` and `tests/race_accept_open.rs`.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (119 passed, 0 failed).

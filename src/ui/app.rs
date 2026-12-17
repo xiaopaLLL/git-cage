@@ -261,12 +261,15 @@ impl AppState {
                 self.clamp_selection(tasks.len());
             }
             KeyCode::Char('i') | KeyCode::Enter => {
-                if selected.is_some_and(ManagedTask::has_pty) {
+                if selected.is_some_and(ManagedTask::is_running) {
                     self.mode = InputMode::Attach;
                     return scroll(0);
-                } else {
-                    self.status_message = Some("Selected task has no active PTY".into());
                 }
+                self.status_message = Some(if selected.is_some() {
+                    "Task is not running; press d for diff or scroll output in Normal mode.".into()
+                } else {
+                    "No task selected.".into()
+                });
             }
             KeyCode::Char('v') => {
                 if selected.is_some_and(|task| task.verify.is_some()) {
@@ -388,7 +391,7 @@ mod tests {
         assert_eq!(state.mode, InputMode::Normal);
         assert_eq!(
             state.status_message.as_deref(),
-            Some("Selected task has no active PTY")
+            Some("Task is not running; press d for diff or scroll output in Normal mode.")
         );
         assert_eq!(
             state.handle_key(press(KeyCode::Char('o')), tasks),
@@ -432,6 +435,38 @@ mod tests {
         state.clamp_selection(0);
         assert_eq!(state.selected, 0);
         assert!(state.selected_task(&[]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn exited_task_keeps_scrollback_without_allowing_attach() -> Result<()> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        manager.apply_process_exited("live", 0);
+        let tasks = manager.tasks();
+        assert_eq!(tasks[0].status, crate::runner::TaskStatus::Exited(0));
+        assert!(tasks[0].has_pty());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let message = "Task is not running; press d for diff or scroll output in Normal mode.";
+        for code in [KeyCode::Char('i'), KeyCode::Enter] {
+            let mut state = AppState::new(SandboxTier::Disabled);
+            assert_eq!(state.handle_key(press(code), tasks), UiEffect::None);
+            assert_eq!(state.mode, InputMode::Normal);
+            assert_eq!(state.status_message.as_deref(), Some(message));
+            terminal.draw(|frame| crate::ui::layout::render(frame, &state, tasks))?;
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains(" NORMAL ") && screen.contains(message));
+            state.handle_key(press(code), &[]);
+            assert_eq!(state.mode, InputMode::Normal);
+            assert_eq!(state.status_message.as_deref(), Some("No task selected."));
+        }
         Ok(())
     }
 
