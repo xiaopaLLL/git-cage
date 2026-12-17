@@ -73,7 +73,7 @@ fn task_item(task: &ManagedTask) -> ListItem<'_> {
         Line::from(vec![
             status.bold(),
             format!(" {} ", task.id).bold(),
-            if task.status == TaskStatus::Idle {
+            if task.status == TaskStatus::Idle || !task.has_run_timing() {
                 "-".gray()
             } else {
                 format!("{}s", task.elapsed().as_secs()).into()
@@ -375,6 +375,98 @@ mod tests {
     };
     use anyhow::Result;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn registered_record_replays_ansi_and_verify_without_attach() -> Result<()> {
+        use crate::{
+            git::{
+                discover,
+                worktree::{open_log_writer, WorktreeMetadata, WorktreeRecord},
+            },
+            runner::TaskManager,
+            ui::app::UiEffect,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::{io::Write, sync::mpsc};
+
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let mut writer = open_log_writer(&ctx, "saved", 4096, false)?;
+        for i in 0..30 {
+            write!(writer, "line {i}\r\n")?;
+        }
+        writer.write_all(b"\x1b[31mreplayed\x1b[0m")?;
+        drop(writer);
+        let mut manager = TaskManager::new(mpsc::channel().0).with_repo_context(ctx);
+        let outcome = VerifyOutcome::Failed {
+            exit_code: 3,
+            output: "saved failure".into(),
+        };
+        manager.register_record(WorktreeRecord {
+            task: WorktreeMetadata {
+                id: "saved".into(),
+                branch: "cage/saved".into(),
+                agent: None,
+                base_commit: None,
+                path: repo.0.clone(),
+                port: 4000,
+                hydrated_copies: vec![],
+            },
+            hydrated_symlinks: vec![],
+            last_exit_code: Some(0),
+            last_verify: Some(outcome.clone()),
+        });
+        let tasks = manager.tasks();
+        let task = &tasks[0];
+        assert_eq!(task.status, TaskStatus::Exited(0));
+        assert_eq!(task.verify, Some(outcome));
+        assert!(task.has_pty() && !task.is_running());
+        assert!(task.write_input(b"x").is_err());
+        task.resize(26, 68)?;
+        let parser = task.parser().unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            assert_eq!(parser.screen().size(), (26, 68));
+            assert!(parser.screen().contents().contains("replayed"));
+            assert_eq!(
+                parser.screen().cell(23, 0).unwrap().fgcolor(),
+                vt100::Color::Idx(1)
+            );
+            parser.screen_mut().set_scrollback(5);
+            assert_eq!(parser.screen().scrollback(), 5);
+            parser.screen_mut().set_scrollback(0);
+        }
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        state.handle_key(key(KeyCode::Char('i')), tasks);
+        assert_eq!(state.mode, InputMode::Normal);
+        assert!(matches!(
+            state.handle_key(key(KeyCode::PageUp), tasks),
+            UiEffect::ScrollTerminal { .. }
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|frame| render(frame, &mut state, tasks))?;
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for text in ["OK saved -", "[FAIL]", "replayed"] {
+            assert!(screen.contains(text), "missing {text}");
+        }
+        state.handle_key(key(KeyCode::Char('v')), tasks);
+        assert_eq!(state.modal, ModalState::VerifyLog);
+        task.resize(12, 60)?;
+        assert!(parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("replayed"));
+        Ok(())
+    }
 
     #[test]
     fn dashboard_renders_tasks_and_parsed_output() -> Result<()> {

@@ -1,14 +1,164 @@
 use crate::{
     adapter::probe::{open_in_editor, probe_adapters, probe_binary, probe_editors, ProbeResult},
     config::CageConfig,
+    event::VerifyOutcome,
     git::{self, worktree, RepoContext},
     sandbox::detect_host_tier,
 };
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
 use std::{
     env::consts::{ARCH, OS},
+    io::{self, Write},
     path::Path,
 };
+
+#[derive(Serialize)]
+struct TaskRow<'a> {
+    id: &'a str,
+    agent: Option<&'a str>,
+    state: String,
+    last_exit_code: Option<i32>,
+    branch: &'a str,
+    port: u16,
+    path: &'a Path,
+    verify: String,
+    changes: usize,
+}
+
+fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Result<TaskRow<'a>> {
+    let state = if worktree::is_task_active(ctx, &record.id)? {
+        "ACTIVE".into()
+    } else if let Some(code) = record.last_exit_code {
+        format!("EXITED({code})")
+    } else {
+        "IDLE".into()
+    };
+    let verify = match &record.last_verify {
+        Some(VerifyOutcome::Passed { .. }) => "PASS".into(),
+        Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
+        Some(VerifyOutcome::Running) => "RUNNING".into(),
+        Some(VerifyOutcome::Pending) => "PENDING".into(),
+        None => "-".into(),
+    };
+    let changes = if record.path.try_exists().context("Checking task worktree")? {
+        git::diff::changed_files_since(&record.path, record.base_commit.as_deref())?
+            .iter()
+            .filter(|path| {
+                !record
+                    .hydrated_copies
+                    .iter()
+                    .chain(&record.hydrated_symlinks)
+                    .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+            })
+            .count()
+    } else {
+        0
+    };
+    Ok(TaskRow {
+        id: &record.id,
+        agent: record.agent.as_deref(),
+        state,
+        last_exit_code: record.last_exit_code,
+        branch: &record.branch,
+        port: record.port,
+        path: &record.path,
+        verify,
+        changes,
+    })
+}
+
+pub(super) fn list(json: bool) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let records = worktree::list_metadata(&ctx)?;
+    let rows = records
+        .iter()
+        .map(|record| task_row(&ctx, record))
+        .collect::<Result<Vec<_>>>()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).context("Encoding task list")?
+        );
+    } else {
+        println!(
+            "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} CHANGES",
+            "ID", "AGENT", "STATE", "BRANCH", "PORT", "VERIFY"
+        );
+        for row in rows {
+            println!(
+                "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} {}",
+                row.id,
+                row.agent.unwrap_or("-"),
+                row.state,
+                row.branch,
+                row.port,
+                row.verify,
+                row.changes
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn diff(id: &str, stat: bool) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let id = worktree::sanitize_id(id);
+    let record = worktree::load_metadata(&ctx, &id)?;
+    let fallback = ctx.worktrees_dir.join(&id);
+    let path = record.as_ref().map_or(&fallback, |task| &task.path);
+    ensure!(
+        path.is_dir(),
+        "Worktree for task '{id}' not found at {}",
+        path.display()
+    );
+    let base = record.as_ref().and_then(|task| task.base_commit.as_deref());
+    let view = git::diff::task_diff(path, base)?;
+    if view.stat_text.is_empty() && view.untracked.is_empty() && view.diff_text.is_empty() {
+        println!("No changes");
+    }
+    if !view.stat_text.is_empty() {
+        println!("{}", view.stat_text);
+    }
+    for path in view.untracked {
+        println!("?? {}", path.display());
+    }
+    if !stat && !view.diff_text.is_empty() {
+        print!("{}", view.diff_text);
+    }
+    Ok(())
+}
+
+fn tail_lines(bytes: &[u8], lines: usize) -> &[u8] {
+    if lines == 0 {
+        return &[];
+    }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let start = body
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(lines - 1)
+        .map_or(0, |(index, _)| index + 1);
+    &bytes[start..]
+}
+
+pub(super) fn logs(id: &str, tail: Option<usize>) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let id = worktree::sanitize_id(id);
+    if let Some(bytes) = worktree::read_log(&ctx, &id)? {
+        let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
+        io::stdout().write_all(output).context("Writing task log")?;
+    } else {
+        ensure!(
+            worktree::load_metadata(&ctx, &id)?.is_some() || ctx.worktrees_dir.join(&id).is_dir(),
+            "Unknown task '{id}'"
+        );
+        println!("No logs recorded for task '{id}'.");
+    }
+    Ok(())
+}
 
 pub(super) fn clean(id: Option<&str>, force: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;

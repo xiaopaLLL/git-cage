@@ -104,6 +104,26 @@ pub enum Commands {
     },
     /// Show the dashboard for existing worktrees.
     Ui,
+    /// List task status, verification results and change counts.
+    List {
+        /// Print the task list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show changes since the task's starting commit.
+    Diff {
+        id: String,
+        /// Omit the patch and show only statistics and untracked paths.
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Write saved task terminal output to stdout.
+    Logs {
+        id: String,
+        /// Show only the last N lines.
+        #[arg(long, value_name = "LINES")]
+        tail: Option<usize>,
+    },
     /// Open a task worktree.
     Open {
         /// Task ID to open in an editor.
@@ -212,11 +232,16 @@ pub fn run_cli() -> Result<()> {
                 unsafe_auto_approve,
             )?;
         }
+        Commands::List { json } => inspect::list(json)?,
+        Commands::Diff { id, stat } => inspect::diff(&id, stat)?,
+        Commands::Logs { id, tail } => inspect::logs(&id, tail)?,
         Commands::Ui => {
             let ctx = git::discover(Path::new("."))?;
             let (tx, rx) = mpsc::channel();
             let config = CageConfig::load(&ctx.repo_root)?;
-            let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
+            let mut manager = TaskManager::new(tx.clone())
+                .with_scrollback(config.scrollback)
+                .with_repo_context(ctx.clone());
             for record in worktree::list_metadata(&ctx)? {
                 manager.register_record(record);
             }

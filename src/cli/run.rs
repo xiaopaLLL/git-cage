@@ -57,10 +57,9 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
         &options.passthrough,
     )?;
     let verify = VerifyOptions::resolve(&config, options.verify.take(), options.verify_timeout);
-    let scrollback = config.scrollback;
     let (spec, policy, lease, hydration) = prepare_task(
         &ctx,
-        config,
+        &config,
         adapter.id(),
         command,
         &options,
@@ -68,10 +67,10 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
         verify,
     )?;
     if options.no_tui {
-        run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback, lease)?;
+        run_headless(&ctx, spec, driver.as_ref(), &policy, &config, lease)?;
     } else {
         let (tx, rx) = mpsc::channel();
-        let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
+        let mut manager = task_manager(tx.clone(), &ctx, &config);
         let id = spec.id.clone();
         let error = match manager.watch_signals().and_then(|()| {
             manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)
@@ -88,6 +87,13 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
     Ok(())
 }
 
+fn task_manager(tx: mpsc::Sender<AppEvent>, ctx: &RepoContext, config: &CageConfig) -> TaskManager {
+    TaskManager::new(tx)
+        .with_scrollback(config.scrollback)
+        .with_repo_context(ctx.clone())
+        .with_log_config(config.persist_logs, config.max_log_bytes)
+}
+
 pub(super) fn dashboard(
     ctx: &RepoContext,
     manager: &mut TaskManager,
@@ -95,6 +101,9 @@ pub(super) fn dashboard(
     tx: mpsc::Sender<AppEvent>,
     tier: SandboxTier,
 ) -> Result<()> {
+    manager
+        .start_dashboard_persistence()
+        .context(ui::DashboardStartup)?;
     let targets = manager.worktree_targets();
     let start_radar = || ConflictRadar::start(targets.clone(), Duration::from_secs(2), tx.clone());
     let mut radar = start_radar().context(ui::DashboardStartup)?;
@@ -179,7 +188,7 @@ pub(super) fn race(
     let disabled = no_sandbox || config.sandbox.disable;
     let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
     let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
+    let mut manager = task_manager(tx.clone(), &ctx, &config);
     manager.watch_signals()?;
     let mut commands = Vec::with_capacity(agents.len());
     for name in agents {
@@ -285,7 +294,7 @@ fn finish_race(manager: &mut TaskManager, rx: mpsc::Receiver<AppEvent>) -> Resul
 
 fn prepare_task(
     ctx: &RepoContext,
-    config: CageConfig,
+    config: &CageConfig,
     agent: &str,
     command: adapter::CommandSpec,
     options: &RunOptions,
@@ -308,12 +317,12 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, hydration, lease) = spawn(ctx, &config, &id, options.base.as_deref(), Some(agent))?;
+    let (task, hydration, lease) = spawn(ctx, config, &id, options.base.as_deref(), Some(agent))?;
     let result = (|| {
         if !absolute {
             check_executable(&command, &task.path)?;
         }
-        let policy = sandbox_policy(ctx, &task, &config, &command, disabled)?;
+        let policy = sandbox_policy(ctx, &task, config, &command, disabled)?;
         Ok((task_spec(task, command, verify), policy, lease, hydration))
     })();
     result.map_err(|error| rollback_startup(ctx, &id, error))
@@ -384,12 +393,30 @@ fn sandbox_policy(
     Ok(policy)
 }
 
+struct TeeWriter {
+    stdout: io::Stdout,
+    log: worktree::TaskLogWriter,
+}
+
+impl Write for TeeWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stdout.write_all(bytes)?;
+        self.log.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdout.flush()?;
+        self.log.flush()
+    }
+}
+
 fn run_headless(
     ctx: &RepoContext,
     spec: TaskSpec,
     driver: &dyn SandboxDriver,
     policy: &SandboxPolicy,
-    scrollback: usize,
+    config: &CageConfig,
     lease: TaskLease,
 ) -> Result<()> {
     let extra_env = spec.verify_env();
@@ -399,19 +426,21 @@ fn run_headless(
         env: spec.extra_env,
         rows: spec.rows,
         cols: spec.cols,
-        scrollback,
+        scrollback: config.scrollback,
     };
     // Keep the lease through verification, but release it before startup rollback.
     let startup = (|| {
         let shutdown = SignalShutdown::new()?;
-        let (worker, guard) = spawn_sandboxed_worker(
-            cfg,
-            driver,
-            policy,
-            Some(Box::new(io::stdout())),
-            || {},
-            |_| {},
-        )?;
+        let sink: Box<dyn Write + Send> = if config.persist_logs {
+            Box::new(TeeWriter {
+                stdout: io::stdout(),
+                log: worktree::open_log_writer(ctx, &spec.id, config.max_log_bytes, false)?,
+            })
+        } else {
+            Box::new(io::stdout())
+        };
+        let (worker, guard) =
+            spawn_sandboxed_worker(cfg, driver, policy, Some(sink), || {}, |_| {})?;
         Ok((shutdown, worker, guard, lease))
     })();
     let (shutdown, mut worker, mut guard, _lease) =
@@ -428,6 +457,7 @@ fn run_headless(
         }
     };
     drop(guard);
+    worktree::record_task_exit(ctx, &spec.id, code)?;
     if worker.last_output_byte().is_some_and(|byte| byte != b'\n') {
         writeln!(io::stdout()).context("Finishing PTY output line")?;
     }
@@ -445,6 +475,7 @@ fn run_headless(
             spec.verify_timeout,
             &shutdown.flag,
         );
+        worktree::record_task_verify(ctx, &spec.id, outcome.clone())?;
         if shutdown.interrupted() {
             bail!("Interrupted by signal");
         }
@@ -491,6 +522,8 @@ pub(super) fn spawn(
         let record = worktree::WorktreeRecord {
             task,
             hydrated_symlinks: report.symlinked.clone(),
+            last_exit_code: None,
+            last_verify: None,
         };
         worktree::save_metadata(ctx, &record)?;
         Ok((record.task, report, lease))
@@ -503,6 +536,74 @@ fn rollback_startup(ctx: &RepoContext, id: &str, error: anyhow::Error) -> anyhow
         Ok(()) => error,
         Err(cleanup) => error.context(format!("Could not roll back {id}: {cleanup:#}")),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_runs_persist_results_with_and_without_logs() -> Result<()> {
+    use crate::{git::tests::TempRepo, sandbox::DisabledSandboxDriver};
+
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    for (id, persist_logs) in [("headless", true), ("dashboard", true), ("race", false)] {
+        let config = CageConfig {
+            persist_logs,
+            ..CageConfig::default()
+        };
+        let task = WorktreeMetadata {
+            id: id.into(),
+            agent: Some("generic".into()),
+            branch: worktree::branch_name(id),
+            path: ctx.repo_root.clone(),
+            port: 4000,
+            base_commit: None,
+            hydrated_copies: vec![],
+        };
+        let lease = worktree::acquire_task_lease(&ctx, id)?;
+        worktree::save_metadata(&ctx, &task)?;
+        let command = adapter::CommandSpec {
+            program: "git".into(),
+            args: vec!["--version".into()],
+            extra_env: vec![],
+            rw_config_dirs: vec![],
+        };
+        let policy = sandbox_policy(&ctx, &task, &config, &command, true)?;
+        let verify = VerifyOptions::resolve(&config, Some("echo checked".into()), None);
+        let spec = task_spec(task, command, verify);
+        if id == "headless" {
+            run_headless(&ctx, spec, &DisabledSandboxDriver, &policy, &config, lease)?;
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let mut manager = task_manager(tx, &ctx, &config);
+            manager.spawn_leased_task(
+                spec,
+                &DisabledSandboxDriver,
+                &policy,
+                lease,
+                HydrationReport::default(),
+            )?;
+            if id == "dashboard" {
+                manager.start_dashboard_persistence()?;
+            }
+            finish_race(&mut manager, rx)?;
+        }
+        assert!(!worktree::is_task_active(&ctx, id)?);
+        let record = worktree::load_metadata(&ctx, id)?.unwrap();
+        assert_eq!(record.last_exit_code, Some(0));
+        assert_eq!(
+            record.last_verify,
+            Some(VerifyOutcome::Passed {
+                summary: "checked".into()
+            })
+        );
+        let log = worktree::read_log(&ctx, id)?;
+        if persist_logs {
+            assert!(String::from_utf8_lossy(&log.unwrap()).contains("git version"));
+        } else {
+            assert!(log.is_none());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -567,7 +668,7 @@ mod tests {
             spec,
             &DisabledSandboxDriver,
             &policy,
-            crate::config::DEFAULT_SCROLLBACK,
+            &CageConfig::default(),
             lease,
         )
     }
@@ -600,7 +701,7 @@ mod tests {
             spec,
             &DisabledSandboxDriver,
             &policy,
-            crate::config::DEFAULT_SCROLLBACK,
+            &CageConfig::default(),
             lease,
         )?;
         assert_eq!(std::fs::read(ctx.cage_dir.join("probes"))?, b"xx");
@@ -736,12 +837,36 @@ mod tests {
     #[test]
     fn headless_verifies_only_successful_tasks() -> Result<()> {
         let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
+        worktree::save_metadata(
+            &ctx,
+            &WorktreeMetadata {
+                id: "local".into(),
+                agent: None,
+                branch: worktree::branch_name("local"),
+                path: ctx.repo_root.clone(),
+                port: 4000,
+                base_commit: None,
+                hydrated_copies: vec![],
+            },
+        )?;
+        let record = || worktree::load_metadata(&ctx, "local")?.context("Missing task");
         let run = |agent: &str, check: &str| run_local(&repo, agent, check);
         run("exit 0", r#"test "$CAGE_TASK_ID" = local && test -d .git"#)?;
         let err = run("exit 0", "echo bad-verify >&2; exit 5").unwrap_err();
         assert_eq!(err.to_string(), "Verify failed with exit code 5");
+        assert_eq!(record()?.last_exit_code, Some(0));
+        assert_eq!(
+            record()?.last_verify,
+            Some(VerifyOutcome::Failed {
+                exit_code: 5,
+                output: "bad-verify".into(),
+            })
+        );
         let err = run("exit 2", "echo unexpected > marker").unwrap_err();
         assert_eq!(err.to_string(), "Task local exited with code 2");
+        assert_eq!(record()?.last_exit_code, Some(2));
+        assert!(record()?.last_verify.is_none());
         assert!(!repo.0.join("marker").exists());
         Ok(())
     }

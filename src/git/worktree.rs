@@ -2,13 +2,14 @@ use super::{
     attached_branch, canonicalize_path, check_directory, current_branch, diff::status_porcelain,
     git_output, init_cage_dir, resolve_git_dir, run_git, RepoContext,
 };
+use crate::event::VerifyOutcome;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Borrow,
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -33,6 +34,10 @@ pub struct WorktreeRecord {
     pub task: WorktreeMetadata,
     #[serde(default)]
     pub hydrated_symlinks: Vec<PathBuf>,
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub last_verify: Option<VerifyOutcome>,
 }
 
 impl std::ops::Deref for WorktreeRecord {
@@ -147,12 +152,16 @@ fn lock_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn try_lock_task(file: &File, id: &str) -> Result<()> {
+fn try_lock_task(file: &File, id: &str) -> Result<bool> {
     match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => bail!("Task '{id}' is currently active (running or verifying) in another cage process; stop it first"),
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(err)) => Err(err).with_context(|| format!("Locking task '{id}'")),
     }
+}
+
+fn active_task_error(id: &str) -> anyhow::Error {
+    anyhow::anyhow!("Task '{id}' is currently active (running or verifying) in another cage process; stop it first")
 }
 
 pub fn acquire_task_lease(ctx: &RepoContext, id: &str) -> Result<TaskLease> {
@@ -166,7 +175,7 @@ pub fn acquire_task_lease(ctx: &RepoContext, id: &str) -> Result<TaskLease> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("Opening task lock {}", path.display()))?;
-    try_lock_task(&file, id)?;
+    ensure!(try_lock_task(&file, id)?, active_task_error(id));
     Ok(TaskLease {
         _file: file,
         id: id.to_owned(),
@@ -174,14 +183,22 @@ pub fn acquire_task_lease(ctx: &RepoContext, id: &str) -> Result<TaskLease> {
 }
 
 pub fn ensure_task_idle(ctx: &RepoContext, id: &str) -> Result<()> {
+    ensure!(!is_task_active(ctx, id)?, active_task_error(id));
+    Ok(())
+}
+
+pub fn is_task_active(ctx: &RepoContext, id: &str) -> Result<bool> {
     let path = lock_path(ctx, id)?;
     let file = match OpenOptions::new().read(true).write(true).open(&path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         result => result.with_context(|| format!("Opening task lock {}", path.display()))?,
     };
-    try_lock_task(&file, id)?;
+    if !try_lock_task(&file, id)? {
+        return Ok(true);
+    }
     file.unlock()
-        .with_context(|| format!("Unlocking task '{id}'"))
+        .with_context(|| format!("Unlocking task '{id}'"))?;
+    Ok(false)
 }
 
 pub fn branch_name(id: &str) -> String {
@@ -567,10 +584,11 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
 
 fn remove_task_files<'a>(ctx: &RepoContext, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
     for id in ids {
-        let path = metadata_path(ctx, id)?;
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            result => result.with_context(|| format!("Removing {}", path.display()))?,
+        for path in [log_path(ctx, id)?, metadata_path(ctx, id)?] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                result => result.with_context(|| format!("Removing {}", path.display()))?,
+            }
         }
         // An unlocked file left behind is harmless and can be reused.
         let _ = fs::remove_file(lock_path(ctx, id)?);
@@ -757,6 +775,159 @@ pub fn load_metadata(ctx: &RepoContext, id: &str) -> Result<Option<WorktreeRecor
     read_metadata(&metadata_path(ctx, id)?)
 }
 
+fn update_record(
+    ctx: &RepoContext,
+    id: &str,
+    update: impl FnOnce(&mut WorktreeRecord),
+) -> Result<()> {
+    if let Some(mut record) = load_metadata(ctx, id)? {
+        ensure!(record.id == id, "Mismatched metadata for task '{id}'");
+        update(&mut record);
+        save_metadata(ctx, &record)?;
+    }
+    Ok(())
+}
+
+pub fn record_task_exit(ctx: &RepoContext, id: &str, exit_code: i32) -> Result<()> {
+    update_record(ctx, id, |record| {
+        record.last_exit_code = Some(exit_code);
+        if exit_code != 0 {
+            record.last_verify = None;
+        }
+    })
+}
+
+pub fn record_task_verify(ctx: &RepoContext, id: &str, outcome: VerifyOutcome) -> Result<()> {
+    update_record(ctx, id, |record| record.last_verify = Some(outcome))
+}
+
+pub fn log_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    validate_id(id)?;
+    check_directory(&ctx.cage_dir)?;
+    let dir = ctx.cage_dir.join("logs");
+    check_directory(&dir)?;
+    let path = dir.join(format!("{id}.log"));
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        result => {
+            let meta = result.with_context(|| format!("Checking log {}", path.display()))?;
+            ensure!(
+                !meta.is_symlink(),
+                "Refusing log symlink {}",
+                path.display()
+            );
+            ensure!(
+                meta.is_file(),
+                "Expected a regular log file {}",
+                path.display()
+            );
+        }
+    }
+    Ok(path)
+}
+
+pub fn read_log(ctx: &RepoContext, id: &str) -> Result<Option<Vec<u8>>> {
+    let path = log_path(ctx, id)?;
+    match fs::read(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        result => result
+            .map(Some)
+            .with_context(|| format!("Reading log {}", path.display())),
+    }
+}
+
+pub struct TaskLogWriter {
+    file: File,
+    size: u64,
+    max_bytes: u64,
+}
+
+pub fn open_log_writer(
+    ctx: &RepoContext,
+    id: &str,
+    max_bytes: u64,
+    append: bool,
+) -> Result<TaskLogWriter> {
+    let path = log_path(ctx, id)?;
+    fs::create_dir_all(path.parent().context("Missing logs directory")?)
+        .context("Creating task logs directory")?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(!append);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("Opening log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // OpenOptions::mode only applies when creating a file.
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .context("Restricting task log permissions")?;
+    }
+    let size = file
+        .seek(SeekFrom::End(0))
+        .context("Seeking to end of task log")?;
+    let mut writer = TaskLogWriter {
+        file,
+        size,
+        max_bytes,
+    };
+    if size > max_bytes {
+        writer
+            .replace_tail(max_bytes, &[])
+            .context("Trimming existing task log")?;
+    }
+    Ok(writer)
+}
+
+impl TaskLogWriter {
+    fn replace_tail(&mut self, keep: u64, bytes: &[u8]) -> io::Result<()> {
+        // Copy forward in bounded chunks so overlapping ranges and large caps are safe.
+        let skip = self.size - keep;
+        let mut copied = 0;
+        let mut buf = [0; 64 * 1024];
+        while copied < keep {
+            let n = (keep - copied).min(buf.len() as u64) as usize;
+            self.file.seek(SeekFrom::Start(skip + copied))?;
+            self.file.read_exact(&mut buf[..n])?;
+            self.file.seek(SeekFrom::Start(copied))?;
+            self.file.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        self.file.seek(SeekFrom::Start(keep))?;
+        self.file.write_all(bytes)?;
+        self.size = keep + bytes.len() as u64;
+        self.file.set_len(self.size)?;
+        Ok(())
+    }
+}
+
+impl Write for TaskLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len() as u64;
+        if len <= self.max_bytes - self.size {
+            self.file.write_all(bytes)?;
+            self.size += len;
+        } else if self.max_bytes > 0 {
+            let take = self.max_bytes.min(len);
+            self.replace_tail(self.max_bytes - take, &bytes[bytes.len() - take as usize..])?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeRecord>> {
     let mut entries = Vec::new();
     for path in metadata_files(ctx)? {
@@ -771,6 +942,107 @@ pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeRecord>> {
 mod tests {
     use super::*;
     use crate::git::{discover, tests::TempRepo};
+
+    #[test]
+    fn legacy_metadata_records_results_and_clears_stale_checks() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        record_task_exit(&ctx, "task", 1)?;
+        record_task_verify(&ctx, "task", VerifyOutcome::Pending)?;
+        assert!(load_metadata(&ctx, "task")?.is_none());
+        fs::create_dir_all(metadata_dir(&ctx)?)?;
+        fs::write(
+            metadata_path(&ctx, "task")?,
+            br#"{
+            "id":"task","branch":"cage/task","path":"task","port":4000,
+            "agent":null,"base_commit":null,"hydrated_copies":[],"hydrated_symlinks":["assets"]
+        }"#,
+        )?;
+        let record = || load_metadata(&ctx, "task")?.context("Missing record");
+        assert_eq!(record()?.last_exit_code, None);
+        assert_eq!(record()?.last_verify, None);
+        let failed = VerifyOutcome::Failed {
+            exit_code: 5,
+            output: "check".into(),
+        };
+        record_task_exit(&ctx, "task", 0)?;
+        record_task_verify(&ctx, "task", failed.clone())?;
+        assert_eq!(record()?.last_exit_code, Some(0));
+        assert_eq!(record()?.last_verify, Some(failed));
+        record_task_exit(&ctx, "task", 7)?;
+        assert_eq!(record()?.last_exit_code, Some(7));
+        assert_eq!(record()?.last_verify, None);
+        assert_eq!(record()?.hydrated_symlinks, [PathBuf::from("assets")]);
+        Ok(())
+    }
+
+    #[test]
+    fn activity_probe_neither_creates_nor_holds_a_lock() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        assert!(!is_task_active(&ctx, "task")?);
+        assert!(!lock_path(&ctx, "task")?.exists());
+        let lease = acquire_task_lease(&ctx, "task")?;
+        assert!(is_task_active(&ctx, "task")?);
+        drop(lease);
+        assert!(!is_task_active(&ctx, "task")?);
+        acquire_task_lease(&ctx, "task")?;
+        Ok(())
+    }
+
+    #[test]
+    fn logs_append_trim_and_truncate_in_place() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        assert!(read_log(&ctx, "task")?.is_none());
+        assert!(open_log_writer(&ctx, "../task", 10, false).is_err());
+        let open = |cap, append| open_log_writer(&ctx, "task", cap, append);
+        let log = || read_log(&ctx, "task")?.context("Missing log");
+        open(10, false)?.write_all(b"abc")?;
+        open(10, true)?.write_all(b"def")?;
+        assert_eq!(log()?, b"abcdef");
+        let mut writer = open(5, true)?;
+        assert_eq!(log()?, b"bcdef");
+        writer.write_all(b"gh")?;
+        assert_eq!(log()?, b"defgh");
+        writer.write_all(b"12345\xff")?;
+        assert_eq!(log()?, b"2345\xff");
+        drop(writer);
+        open(10, false)?.write_all(b"x")?;
+        assert_eq!(log()?, b"x");
+        open(0, true)?.write_all(b"discard")?;
+        assert!(log()?.is_empty());
+        let mut writer = open(100_000, false)?;
+        let data: Vec<_> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&data)?;
+        writer.write_all(b"!")?;
+        assert_eq!(log()?, [&data[1..], b"!"].concat());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_logs_refuse_symlinks_at_every_level() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let logs = ctx.cage_dir.join("logs");
+        let path = log_path(&ctx, "task")?;
+        let target = repo.0.join("target");
+        fs::create_dir(&target)?;
+        for link in [&ctx.cage_dir, &logs, &path] {
+            symlink(&target, link)?;
+            assert!(open_log_writer(&ctx, "task", 10, false).is_err());
+            assert!(read_log(&ctx, "task").is_err());
+            fs::remove_file(link)?;
+            if link != &path {
+                fs::create_dir(link)?;
+            }
+        }
+        open_log_writer(&ctx, "task", 10, false)?;
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
 
     #[test]
     fn sensitive_file_blocks_credentials_but_allows_exact_env_templates() -> Result<()> {
@@ -810,12 +1082,16 @@ mod tests {
         fs::create_dir_all(&locks)?;
         fs::write(metadata.join("old.json"), "old")?;
         fs::write(locks.join("old.lock"), "")?;
+        open_log_writer(&ctx, "old", 10, false)?.write_all(b"old")?;
         let cleaned = BTreeSet::from(["old".to_owned()]);
         fs::write(metadata.join("new.json"), "new")?;
         fs::write(locks.join("new.lock"), "")?;
+        open_log_writer(&ctx, "new", 10, false)?.write_all(b"new")?;
         remove_task_files(&ctx, cleaned.iter().map(String::as_str))?;
         assert!(!metadata.join("old.json").exists());
         assert!(!locks.join("old.lock").exists());
+        assert!(read_log(&ctx, "old")?.is_none());
+        assert_eq!(read_log(&ctx, "new")?.unwrap(), b"new");
         assert_eq!(fs::read(metadata.join("new.json"))?, b"new");
         assert!(locks.join("new.lock").exists());
         Ok(())

@@ -77,6 +77,8 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
         #[cfg(not(unix))]
         fs::write(path.join("linked"), "link placeholder")?;
         manager.register_record(WorktreeRecord {
+            last_exit_code: None,
+            last_verify: None,
             hydrated_symlinks: vec!["linked".into()],
             task: WorktreeMetadata {
                 id: id.into(),

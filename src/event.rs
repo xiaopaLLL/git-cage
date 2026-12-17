@@ -1,10 +1,11 @@
 //! Lightweight event bus definitions for the TUI and background workers.
 
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub type TaskId = String;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerifyOutcome {
     Pending,
     Running,

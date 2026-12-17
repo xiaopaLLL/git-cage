@@ -3,7 +3,10 @@ pub mod pty_worker;
 use crate::{
     adapter::CommandSpec,
     event::{AppEvent, ConflictSnapshot, TaskId, VerifyOutcome},
-    git::worktree::{TaskLease, WorktreeMetadata, WorktreeRecord},
+    git::{
+        worktree::{self, TaskLease, WorktreeMetadata, WorktreeRecord},
+        RepoContext,
+    },
     observer::{
         conflict::ConflictTarget,
         verifier::{spawn_verify, VerifyHandle, DEFAULT_VERIFY_TIMEOUT},
@@ -122,8 +125,9 @@ pub struct ManagedTask {
     pub changed_files: usize,
     pub has_conflict: bool,
     worker: Option<PtyWorker>,
+    replay_parser: Option<Arc<Mutex<vt100::Parser>>>,
     guard: Option<Box<dyn SandboxGuard>>,
-    lease: Option<TaskLease>,
+    lease: Option<Arc<TaskLease>>,
 }
 
 impl ManagedTask {
@@ -148,12 +152,17 @@ impl ManagedTask {
             changed_files: 0,
             has_conflict: false,
             worker: None,
+            replay_parser: None,
             guard: None,
             lease: None,
         }
     }
 
     pub fn has_pty(&self) -> bool {
+        self.worker.is_some() || self.replay_parser.is_some()
+    }
+
+    pub(crate) fn has_run_timing(&self) -> bool {
         self.worker.is_some()
     }
 
@@ -166,7 +175,10 @@ impl ManagedTask {
     }
 
     pub fn parser(&self) -> Option<Arc<Mutex<vt100::Parser>>> {
-        self.worker.as_ref().map(PtyWorker::parser)
+        self.worker
+            .as_ref()
+            .map(PtyWorker::parser)
+            .or_else(|| self.replay_parser.clone())
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -190,6 +202,18 @@ impl ManagedTask {
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
         if let Some(worker) = &self.worker {
             worker.resize(rows, cols)?;
+        } else if let Some(parser) = &self.replay_parser {
+            ensure!(rows > 0 && cols > 0, "Terminal dimensions must be positive");
+            let mut parser = parser
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Replay parser lock poisoned"))?;
+            // vt100 truncates the bottom on shrink. Scroll those rows into view first.
+            let (row, _) = parser.screen().cursor_position();
+            if row >= rows {
+                let shift = row + 1 - rows;
+                parser.process(format!("\x1b[{shift}S").as_bytes());
+            }
+            parser.screen_mut().set_size(rows, cols);
         }
         Ok(())
     }
@@ -315,9 +339,32 @@ enum TaskSandbox<'a> {
     Launch(&'a dyn SandboxDriver, &'a SandboxPolicy),
 }
 
+struct MetadataUpdate {
+    id: TaskId,
+    exit_code: Option<i32>,
+    verify: Option<VerifyOutcome>,
+    // Keep cleanup from racing the final metadata write.
+    _lease: Option<Arc<TaskLease>>,
+}
+
+impl MetadataUpdate {
+    fn save(self, ctx: &RepoContext) {
+        if let Some(code) = self.exit_code {
+            let _ = worktree::record_task_exit(ctx, &self.id, code);
+        }
+        if let Some(outcome) = self.verify {
+            let _ = worktree::record_task_verify(ctx, &self.id, outcome);
+        }
+    }
+}
+
 pub struct TaskManager {
     tasks: Vec<ManagedTask>,
     scrollback: usize,
+    repo_ctx: Option<RepoContext>,
+    persist_logs: bool,
+    max_log_bytes: u64,
+    metadata_worker: Option<(mpsc::Sender<MetadataUpdate>, std::thread::JoinHandle<()>)>,
     event_tx: mpsc::Sender<AppEvent>,
     shutdown: Option<SignalShutdown>,
 }
@@ -327,6 +374,10 @@ impl TaskManager {
         Self {
             tasks: Vec::new(),
             scrollback: crate::config::DEFAULT_SCROLLBACK,
+            repo_ctx: None,
+            persist_logs: crate::config::DEFAULT_PERSIST_LOGS,
+            max_log_bytes: crate::config::DEFAULT_MAX_LOG_BYTES,
+            metadata_worker: None,
             event_tx,
             shutdown: None,
         }
@@ -335,6 +386,61 @@ impl TaskManager {
     pub fn with_scrollback(mut self, scrollback: usize) -> Self {
         self.scrollback = scrollback;
         self
+    }
+
+    pub fn with_repo_context(mut self, ctx: RepoContext) -> Self {
+        self.repo_ctx = Some(ctx);
+        self
+    }
+
+    pub fn with_log_config(mut self, persist_logs: bool, max_log_bytes: u64) -> Self {
+        self.persist_logs = persist_logs;
+        self.max_log_bytes = max_log_bytes;
+        self
+    }
+
+    pub(crate) fn start_dashboard_persistence(&mut self) -> Result<()> {
+        let Some(ctx) = self.repo_ctx.clone().filter(|_| self.any_running()) else {
+            return Ok(());
+        };
+        // Serialize exit and verify updates off the dashboard thread, including fsync.
+        let (tx, rx) = mpsc::channel::<MetadataUpdate>();
+        let handle = std::thread::Builder::new()
+            .name("task-metadata".into())
+            .spawn(move || {
+                for update in rx {
+                    update.save(&ctx);
+                }
+            })
+            .context("Starting metadata writer")?;
+        self.metadata_worker = Some((tx, handle));
+        Ok(())
+    }
+
+    fn persist_result(&mut self, task_id: &str, exit_code: Option<i32>) {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        let finished = !task.is_running() && !task.is_verifying();
+        if let Some(ctx) = &self.repo_ctx {
+            let update = MetadataUpdate {
+                id: task.id.clone(),
+                exit_code,
+                verify: task
+                    .verify
+                    .clone()
+                    .filter(|_| exit_code.is_none() || finished),
+                _lease: task.lease.clone(),
+            };
+            if let Some((tx, _)) = &self.metadata_worker {
+                let _ = tx.send(update);
+            } else {
+                update.save(ctx);
+            }
+        }
+        if finished {
+            task.lease = None;
+        }
     }
 
     pub(crate) fn watch_signals(&mut self) -> Result<()> {
@@ -401,6 +507,15 @@ impl TaskManager {
             spec.id
         );
         let extra_env = spec.verify_env();
+        let sink: Option<Box<dyn std::io::Write + Send>> = match &self.repo_ctx {
+            Some(ctx) if self.persist_logs => Some(Box::new(worktree::open_log_writer(
+                ctx,
+                &spec.id,
+                self.max_log_bytes,
+                false,
+            )?)),
+            _ => None,
+        };
         let config = PtySpawnConfig {
             command: spec.command,
             cwd: spec.worktree_path.clone(),
@@ -425,10 +540,11 @@ impl TaskManager {
         };
         let (worker, guard) = match sandbox {
             TaskSandbox::Existing(guard) => {
-                PtyWorker::spawn(config, on_dirty, on_exit).map(|worker| (worker, guard))
+                PtyWorker::spawn_with_sink(config, on_dirty, on_exit, sink)
+                    .map(|worker| (worker, guard))
             }
             TaskSandbox::Launch(driver, policy) => {
-                spawn_sandboxed_worker(config, driver, policy, None, on_dirty, on_exit)
+                spawn_sandboxed_worker(config, driver, policy, sink, on_dirty, on_exit)
                     .map(|(worker, guard)| (worker, Some(guard)))
             }
         }
@@ -452,8 +568,9 @@ impl TaskManager {
             changed_files: 0,
             has_conflict: false,
             worker: Some(worker),
+            replay_parser: None,
             guard,
-            lease,
+            lease: lease.map(Arc::new),
         });
         Ok(())
     }
@@ -461,6 +578,19 @@ impl TaskManager {
     pub fn register_record(&mut self, record: WorktreeRecord) {
         let mut task = ManagedTask::from_metadata(record.task);
         task.excluded_paths.extend(record.hydrated_symlinks);
+        if let Some(code) = record.last_exit_code {
+            task.status = TaskStatus::Exited(code);
+        }
+        task.verify = record.last_verify;
+        let log = self
+            .repo_ctx
+            .as_ref()
+            .and_then(|ctx| worktree::read_log(ctx, &task.id).ok().flatten());
+        if let Some(bytes) = log.filter(|bytes| !bytes.is_empty()) {
+            let mut parser = vt100::Parser::new(24, 80, self.scrollback);
+            parser.process(&bytes);
+            task.replay_parser = Some(Arc::new(Mutex::new(parser)));
+        }
         self.tasks.push(task);
     }
 
@@ -525,9 +655,7 @@ impl TaskManager {
                 }
             }
         }
-        if !task.is_verifying() {
-            task.lease = None;
-        }
+        self.persist_result(task_id, Some(exit_code));
     }
 
     pub fn apply_verify_finished(&mut self, task_id: &str, outcome: VerifyOutcome) {
@@ -537,9 +665,7 @@ impl TaskManager {
         {
             drop(task.verify_handle.take());
             task.verify = Some(outcome);
-            if !task.is_running() && !task.is_verifying() {
-                task.lease = None;
-            }
+            self.persist_result(task_id, None);
         }
     }
 
@@ -577,6 +703,10 @@ impl TaskManager {
 impl Drop for TaskManager {
     fn drop(&mut self) {
         self.terminate_all();
+        if let Some((tx, handle)) = self.metadata_worker.take() {
+            drop(tx);
+            let _ = handle.join();
+        }
     }
 }
 

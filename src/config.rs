@@ -9,23 +9,19 @@ use std::{
 };
 
 pub const DEFAULT_SCROLLBACK: usize = 4000;
-
-fn default_scrollback() -> usize {
-    DEFAULT_SCROLLBACK
-}
+pub const DEFAULT_PERSIST_LOGS: bool = true;
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct CageConfig {
-    #[serde(default)]
     pub hydrate: HydrateConfig,
     pub verify: Option<VerifyConfig>,
-    #[serde(default = "default_port")]
     pub base_port: u16,
-    #[serde(default = "default_scrollback")]
     pub scrollback: usize,
-    #[serde(default)]
+    pub persist_logs: bool,
+    pub max_log_bytes: u64,
     pub sandbox: SandboxConfig,
-    #[serde(default)]
     pub adapters: BTreeMap<String, CustomAdapterConfig>,
 }
 
@@ -60,17 +56,15 @@ impl VerifyConfig {
     }
 }
 
-fn default_port() -> u16 {
-    4000
-}
-
 impl Default for CageConfig {
     fn default() -> Self {
         Self {
             hydrate: HydrateConfig::default(),
             verify: None,
-            base_port: default_port(),
-            scrollback: default_scrollback(),
+            base_port: 4000,
+            scrollback: DEFAULT_SCROLLBACK,
+            persist_logs: DEFAULT_PERSIST_LOGS,
+            max_log_bytes: DEFAULT_MAX_LOG_BYTES,
             sandbox: SandboxConfig::default(),
             adapters: BTreeMap::new(),
         }
@@ -129,6 +123,10 @@ base_port = 4000
 # Terminal history lines per task. Set to zero to disable scrollback.
 # scrollback = 4000
 
+# Save raw terminal output for cage logs and cage ui. Keep the newest 4 MiB per task.
+# persist_logs = true
+# max_log_bytes = 4194304
+
 # Run this check after a task succeeds. Override it with --verify.
 # verify = "cargo test"
 
@@ -172,6 +170,24 @@ symlink = []
 mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
+
+    #[test]
+    fn log_defaults_and_overrides() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let path = repo.0.join(".cage.toml");
+        let defaults = CageConfig::load(&repo.0)?;
+        assert!(defaults.persist_logs);
+        assert_eq!(defaults.max_log_bytes, 4_194_304);
+        fs::write(&path, "scrollback = 50")?;
+        let legacy = CageConfig::load(&repo.0)?;
+        assert!(legacy.persist_logs);
+        assert_eq!(legacy.max_log_bytes, DEFAULT_MAX_LOG_BYTES);
+        fs::write(path, "persist_logs = false\nmax_log_bytes = 0")?;
+        let config = CageConfig::load(&repo.0)?;
+        assert!(!config.persist_logs);
+        assert_eq!(config.max_log_bytes, 0);
+        Ok(())
+    }
 
     #[test]
     fn load_rejects_relative_adapter_config_dirs() -> Result<()> {

@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use git_cage::{
     config::CageConfig,
+    event::VerifyOutcome,
     git::{current_branch, diff::*, discover, init_cage_dir, run_git, worktree::*, RepoContext},
     sandbox::hydrate::hydrate_worktree,
 };
@@ -305,6 +306,180 @@ fn missing_relative_program_rolls_back_after_hydration() -> Result<()> {
     assert_clean(&ctx)
 }
 
+#[test]
+fn inspect_headless_run_and_clean_saved_output() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let stdout = repo.cage(&[
+        "run",
+        "--no-tui",
+        "--no-sandbox",
+        "--name",
+        "demo",
+        "--verify",
+        "echo checked",
+        "--",
+        "git",
+        "--version",
+    ])?;
+    let task = load_metadata(&ctx, "demo")?.unwrap();
+    assert_eq!(task.last_exit_code, Some(0));
+    assert_eq!(
+        task.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "checked".into()
+        })
+    );
+    let logs = repo.cage(&["logs", "Demo"])?;
+    assert!(logs.contains("git version") && stdout.starts_with(&logs));
+    assert_eq!(logs.as_bytes(), fs::read(log_path(&ctx, "demo")?)?);
+    assert!(stdout.contains("checked") && !logs.contains("checked"));
+    assert_eq!(repo.cage(&["logs", "demo", "--tail", "100"])?, logs);
+    assert!(repo.cage(&["list"])?.contains("PASS"));
+    repo.cage(&["clean", "--id", "demo"])?;
+    assert!(!log_path(&ctx, "demo")?.exists());
+    Ok(())
+}
+
+#[test]
+fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result<()> {
+    use std::io::Write;
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "demo")?;
+    assert_eq!(
+        repo.cage(&["logs", "demo"])?.trim(),
+        "No logs recorded for task 'demo'."
+    );
+    let mut task = load_metadata(&ctx, "demo")?.unwrap();
+    task.agent = Some("generic".into());
+    task.base_commit = Some(run_git(&tree, &["rev-parse", "HEAD"])?);
+    save_metadata(&ctx, &task)?;
+    record_task_exit(&ctx, "demo", 0)?;
+    record_task_verify(
+        &ctx,
+        "demo",
+        VerifyOutcome::Passed {
+            summary: "checked".into(),
+        },
+    )?;
+    open_log_writer(&ctx, "demo", 4096, false)?.write_all(b"\x1b[6nfirst\r\nsecond\r\n")?;
+    assert_eq!(repo.cage(&["logs", "demo", "--tail", "1"])?, "second\r\n");
+    assert_eq!(repo.cage(&["logs", "demo", "--tail", "0"])?, "");
+    open_log_writer(&ctx, "demo", 4096, true)?.write_all(b"third")?;
+    assert_eq!(
+        repo.cage(&["logs", "demo", "--tail", "2"])?,
+        "second\r\nthird"
+    );
+    open_log_writer(&ctx, "demo", 4096, true)?.write_all(b"\n\xff\x1b[0m")?;
+    let bytes = Command::new(env!("CARGO_BIN_EXE_cage"))
+        .current_dir(&repo.0)
+        .args(["logs", "demo", "--tail", "1"])
+        .output()?;
+    assert!(bytes.status.success());
+    assert_eq!(bytes.stdout, b"\xff\x1b[0m");
+
+    assert_eq!(repo.cage(&["diff", "demo"])?.trim(), "No changes");
+    fs::write(task.path.join("tracked"), "updated\n")?;
+    run_git(
+        &task.path,
+        &["commit", "--no-gpg-sign", "-am", "change tracked"],
+    )?;
+    fs::write(task.path.join("extra"), "new\n")?;
+    let diff = repo.cage(&["diff", "Demo"])?;
+    let stat = repo.cage(&["diff", "demo", "--stat"])?;
+    assert!(stat.contains("tracked") && stat.contains("?? extra"));
+    assert!(!stat.contains("diff --git") && !stat.contains("+updated"));
+    assert!(diff.starts_with(&stat) && diff.contains("diff --git") && diff.contains("+updated"));
+    let table = repo.cage(&["list"])?;
+    let row: Vec<_> = table.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(
+        row,
+        [
+            "demo",
+            "generic",
+            "EXITED(0)",
+            "cage/demo",
+            &task.port.to_string(),
+            "PASS",
+            "2"
+        ]
+    );
+    let rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
+    assert_eq!(
+        rows,
+        serde_json::json!([{
+            "id": "demo", "agent": "generic", "state": "EXITED(0)", "last_exit_code": 0,
+            "branch": "cage/demo", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2
+        }])
+    );
+    let lease = acquire_task_lease(&ctx, "demo")?;
+    assert!(repo.cage(&["list"])?.contains("ACTIVE"));
+    drop(lease);
+    repo.cage(&["clean", "--id", "demo", "--force"])?;
+    assert!(!log_path(&ctx, "demo")?.exists());
+    assert!(repo
+        .cage(&["logs", "demo"])
+        .unwrap_err()
+        .to_string()
+        .contains("Unknown task 'demo'"));
+    Ok(())
+}
+
+#[test]
+fn disabling_logs_keeps_stdout_and_exit_status() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    fs::write(repo.0.join(".cage.toml"), "persist_logs = false")?;
+    let stdout = repo.cage(&[
+        "run",
+        "--no-tui",
+        "--no-sandbox",
+        "--name",
+        "quiet",
+        "--",
+        "git",
+        "--version",
+    ])?;
+    assert!(stdout.contains("git version"));
+    assert_eq!(
+        load_metadata(&ctx, "quiet")?.unwrap().last_exit_code,
+        Some(0)
+    );
+    assert!(!log_path(&ctx, "quiet")?.exists());
+    assert_eq!(
+        repo.cage(&["logs", "quiet"])?.trim(),
+        "No logs recorded for task 'quiet'."
+    );
+    Ok(())
+}
+
+#[test]
+fn list_excludes_hydration_and_handles_missing_worktrees() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "alpha")?;
+    let mut task = load_metadata(&ctx, "alpha")?.unwrap();
+    task.hydrated_copies.push(Path::new(".").join("copied"));
+    task.hydrated_symlinks.push("linked".into());
+    save_metadata(&ctx, &task)?;
+    fs::create_dir(tree.join("copied"))?;
+    fs::write(tree.join("copied").join("example"), "copy")?;
+    fs::write(tree.join("linked"), "link placeholder")?;
+    fs::write(tree.join("visible"), "change")?;
+    let row = || -> Result<serde_json::Value> {
+        let rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
+        Ok(rows[0].clone())
+    };
+    assert_eq!(row()?["changes"], 1);
+    assert_eq!(row()?["state"], "IDLE");
+    fs::remove_dir_all(tree)?;
+    assert_eq!(row()?["changes"], 0);
+    assert!(repo.cage(&["diff", "alpha"]).is_err());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
@@ -322,6 +497,17 @@ fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
         };
         assert!(message.contains(expected), "{message}");
         let task = load_metadata(&ctx, name)?.unwrap();
+        if name == "verify" {
+            assert_eq!(task.last_exit_code, Some(0));
+            assert!(matches!(
+                task.last_verify,
+                Some(VerifyOutcome::Failed { exit_code: 5, .. })
+            ));
+            assert!(repo.cage(&["list"])?.contains("FAIL(5)"));
+        } else {
+            assert_eq!(task.last_exit_code, Some(7));
+            assert!(task.last_verify.is_none());
+        }
         assert_eq!(current_branch(&task.path)?, branch_name(name));
     }
     Ok(())

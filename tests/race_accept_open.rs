@@ -142,6 +142,7 @@ program = "nonexistent-race-agent-xyz"
 #[test]
 fn race_verify_accept_and_clean_full_flow() -> Result<()> {
     let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
     let table = repo.cage(&[
         "race",
         "--agents",
@@ -165,6 +166,17 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         assert_eq!(fields.get(2).copied(), Some(format!("cage/{id}").as_str()));
         assert_eq!(fields.get(3), Some(&"Exited(0)"), "{table}");
         assert_eq!(fields.last(), Some(&verdict), "{table}");
+        let record = worktree::load_metadata(&ctx, id)?.unwrap();
+        assert_eq!(record.last_exit_code, Some(0));
+        assert!(record.last_verify.is_some());
+        assert_eq!(
+            matches!(
+                record.last_verify,
+                Some(git_cage::event::VerifyOutcome::Passed { .. })
+            ),
+            verdict == "PASS"
+        );
+        assert!(repo.cage(&["logs", id])?.contains("prompt:build feature"));
     }
     let summary = repo.cage(&["accept", "race-mock-win-1"])?;
     assert!(
@@ -179,7 +191,8 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         run_git(&repo.0, &["log", "-1", "--format=%s"])?,
         "cage: snapshot changes from race-mock-win-1"
     );
-    let ctx = discover(&repo.0)?;
+    assert!(worktree::read_log(&ctx, "race-mock-win-1")?.is_none());
+    assert!(worktree::read_log(&ctx, "race-mock-lose-2")?.is_some());
     let remaining = worktree::list_metadata(&ctx)?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "race-mock-lose-2");
@@ -188,6 +201,7 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         "broken-impl\n"
     );
     repo.cage(&["clean", "--force"])?;
+    assert!(worktree::read_log(&ctx, "race-mock-lose-2")?.is_none());
     repo.assert_clean()
 }
 
