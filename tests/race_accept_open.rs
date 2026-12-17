@@ -27,6 +27,7 @@ impl TempRepo {
         let repo = Self(path);
         let root = &repo.0;
         run_git(root, &["init", "-q", "-b", "main"])?;
+        run_git(root, &["config", "core.autocrlf", "false"])?;
         run_git(root, &["config", "user.name", "Cage Test"])?;
         run_git(root, &["config", "user.email", "test@example.invalid"])?;
         run_git(root, &["config", "commit.gpgsign", "false"])?;

@@ -175,6 +175,7 @@ pub(crate) mod tests {
             fs::create_dir(&path)?;
             let repo = Self(path);
             run_git(&repo.0, &["init", "-q"])?;
+            run_git(&repo.0, &["config", "core.autocrlf", "false"])?;
             Ok(repo)
         }
     }

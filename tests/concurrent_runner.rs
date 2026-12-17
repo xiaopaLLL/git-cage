@@ -9,19 +9,27 @@ use std::{
     collections::BTreeSet,
     fs,
     path::PathBuf,
-    sync::mpsc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 struct TempRepo(PathBuf);
 
 impl TempRepo {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("cage-runner-{}-{stamp}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cage-runner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&path)?;
         let repo = Self(path);
         run_git(&repo.0, &["init", "-q"])?;
+        run_git(&repo.0, &["config", "core.autocrlf", "false"])?;
         Ok(repo)
     }
 

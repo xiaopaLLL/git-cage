@@ -7,7 +7,7 @@ use std::{
     fs,
     path::PathBuf,
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const CAGE: &str = env!("CARGO_BIN_EXE_cage");
@@ -16,13 +16,17 @@ struct TempRepo(PathBuf);
 
 impl TempRepo {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("cage sandbox {} {stamp}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cage sandbox {} {}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&path)?;
         let repo = Self(path);
         run_git(&repo.0, &["init", "-q"])?;
         for (key, value) in [
+            ("core.autocrlf", "false"),
             ("user.name", "Cage Test"),
             ("user.email", "test@example.invalid"),
             ("commit.gpgsign", "false"),

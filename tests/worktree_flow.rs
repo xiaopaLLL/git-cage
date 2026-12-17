@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 struct TempRepo(PathBuf);
@@ -21,12 +21,17 @@ impl Drop for TempRepo {
 
 impl TempRepo {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("cage flow {} {stamp}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cage flow {} {}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&path)?;
         let repo = Self(path);
         let root = &repo.0;
         run_git(root, &["init", "-q"])?;
+        run_git(root, &["config", "core.autocrlf", "false"])?;
         run_git(root, &["config", "user.name", "Cage Test"])?;
         run_git(root, &["config", "user.email", "test@example.invalid"])?;
         fs::write(root.join("tracked"), "original\n")?;
