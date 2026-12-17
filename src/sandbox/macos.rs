@@ -1,19 +1,26 @@
 //! macOS Seatbelt (`sandbox-exec`) sandbox driver.
 
 use super::{
-    compute_rw_paths, covers_repo, terminate_process_group, SandboxDriver, SandboxGuard,
-    SandboxPolicy, SandboxTier,
+    compute_rw_paths, covers_repo, seatbelt_profile_filename, terminate_process_group,
+    SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
 };
 use crate::adapter::CommandSpec;
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+static PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
@@ -38,20 +45,61 @@ pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> String {
     profile
 }
 
-fn profile_path(policy: &SandboxPolicy) -> PathBuf {
-    policy.git_common_dir.join(format!(
-        "cage-seatbelt-{}-{}.sb",
-        policy.worktree_id,
-        std::process::id()
-    ))
-}
-
 #[derive(Default)]
-pub struct MacOsSandboxDriver;
+pub struct MacOsSandboxDriver {
+    profiles: Mutex<HashMap<String, VecDeque<PathBuf>>>,
+}
 
 impl MacOsSandboxDriver {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    fn create_profile(&self, policy: &SandboxPolicy) -> Result<String> {
+        let profile = render_seatbelt_profile(policy);
+        loop {
+            let seq = PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = policy.git_common_dir.join(seatbelt_profile_filename(
+                &policy.worktree_id,
+                std::process::id(),
+                seq,
+            ));
+            let name = path
+                .to_str()
+                .context("Seatbelt profile path is not UTF-8")?
+                .to_owned();
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                // A stale profile can outlive a previous process with this PID.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                result => result.context("Creating Seatbelt profile")?,
+            };
+            file.write_all(profile.as_bytes())
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&path);
+                })
+                .context("Writing Seatbelt profile")?;
+            self.profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(policy.worktree_id.clone())
+                .or_default()
+                .push_back(path);
+            return Ok(name);
+        }
+    }
+}
+
+impl Drop for MacOsSandboxDriver {
+    fn drop(&mut self) {
+        let pending = self.profiles.get_mut().unwrap_or_else(|e| e.into_inner());
+        for path in pending.values().flatten() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -75,22 +123,11 @@ impl SandboxDriver for MacOsSandboxDriver {
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
             "Invalid worktree id for Seatbelt profile"
         );
-        let path = profile_path(policy);
-        let name = path
-            .to_str()
-            .context("Seatbelt profile path is not UTF-8")?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .context("Creating Seatbelt profile")?;
-        file.write_all(render_seatbelt_profile(policy).as_bytes())
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
-            })
-            .context("Writing Seatbelt profile")?;
-        let mut args = vec!["-f".into(), name.into(), cmd.program.clone()];
+        let mut args = vec![
+            "-f".into(),
+            self.create_profile(policy)?,
+            cmd.program.clone(),
+        ];
         args.extend_from_slice(&cmd.args);
         let mut extra_env = cmd.extra_env.clone();
         if covers_repo(&std::env::temp_dir(), policy) {
@@ -112,11 +149,14 @@ impl SandboxDriver for MacOsSandboxDriver {
         pid: Option<u32>,
         policy: &SandboxPolicy,
     ) -> Result<Box<dyn SandboxGuard>> {
-        Ok(Box::new(MacOsSandboxGuard {
-            pid,
-            profile: (!policy.disabled && self.tier() == SandboxTier::OsFilesystem)
-                .then(|| profile_path(policy)),
-        }))
+        let profile = if policy.disabled {
+            None
+        } else {
+            let mut pending = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = pending.get_mut(&policy.worktree_id);
+            queue.and_then(VecDeque::pop_front)
+        };
+        Ok(Box::new(MacOsSandboxGuard { pid, profile }))
     }
 }
 
@@ -125,12 +165,43 @@ struct MacOsSandboxGuard {
     profile: Option<PathBuf>,
 }
 
+fn collect_descendants(root_pid: u32) -> Vec<u32> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+    else {
+        return vec![];
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) {
+            if pid > 1 && pid != root_pid {
+                children.entry(parent).or_default().push(pid);
+            }
+        }
+    }
+    let mut pending = vec![root_pid];
+    let mut descendants = Vec::new();
+    while let Some(parent) = pending.pop() {
+        if let Some(pids) = children.remove(&parent) {
+            pending.extend_from_slice(&pids);
+            descendants.extend(pids);
+        }
+    }
+    descendants.reverse();
+    descendants
+}
+
 impl SandboxGuard for MacOsSandboxGuard {
     fn terminate(&mut self) -> Result<()> {
         let stopped = self
             .pid
             .take()
-            .map(|pid| terminate_process_group(pid, vec![]))
+            .map(|pid| terminate_process_group(pid, collect_descendants(pid)))
             .transpose();
         if let Some(path) = &self.profile {
             match fs::remove_file(path) {

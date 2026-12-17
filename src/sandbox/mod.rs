@@ -6,12 +6,14 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-use anyhow::Result;
-use std::ffi::OsString;
-
 use crate::adapter::CommandSpec;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fmt, fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxTier {
@@ -28,6 +30,15 @@ impl fmt::Display for SandboxTier {
             Self::Disabled => "Disabled",
         })
     }
+}
+
+pub fn should_auto_approve(tier: SandboxTier, unsafe_auto_approve: bool) -> bool {
+    tier == SandboxTier::OsFilesystem || unsafe_auto_approve
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seatbelt_profile_filename(worktree_id: &str, pid: u32, seq: u64) -> String {
+    format!("cage-seatbelt-{worktree_id}-{pid}-{seq}.sb")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +66,54 @@ pub trait SandboxDriver: Send + Sync {
     ) -> Result<Box<dyn SandboxGuard>>;
 }
 
+fn cage_namespaces(git: &Path) -> [PathBuf; 2] {
+    [
+        git.join("refs").join("heads").join("cage"),
+        git.join("logs").join("refs").join("heads").join("cage"),
+    ]
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn protected_home(path: &Path) -> bool {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|home| !home.is_empty())
+        .map(|home| resolved(Path::new(&home)))
+        // Creating a nested config directory must not create a missing home.
+        .any(|home| path == home || (path.starts_with(&home) && !home.is_dir()))
+}
+
+pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]) -> Result<()> {
+    if policy.disabled {
+        return Ok(());
+    }
+    for path in cage_namespaces(&policy.git_common_dir) {
+        fs::create_dir_all(&path)
+            .with_context(|| format!("Creating Git namespace {}", path.display()))?;
+    }
+    for dir in adapter_rw_dirs {
+        let path = policy.repo_root.join(dir);
+        if covers_repo(&path, policy)
+            || protected_home(&resolved(&path))
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || path
+                .try_exists()
+                .with_context(|| format!("Checking adapter path {}", path.display()))?
+        {
+            continue;
+        }
+        fs::create_dir_all(&path)
+            .with_context(|| format!("Creating adapter directory {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn compute_rw_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let git = &policy.git_common_dir;
     let mut paths = vec![
@@ -64,24 +123,33 @@ pub fn compute_rw_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
         PathBuf::from("/tmp"),
         git.join("worktrees").join(&policy.worktree_id),
         git.join("objects"),
-        git.join("refs"),
-        git.join("logs"),
     ];
+    paths.extend(cage_namespaces(git));
     paths.extend_from_slice(&policy.extra_rw_paths);
     let mut seen = std::collections::HashSet::new();
-    paths.retain(|path| path != &policy.repo_root && seen.insert(path.clone()));
+    // Extra paths and aliases must not reopen the shared refs or reflogs.
+    let git = resolved(git);
+    let namespaces = cage_namespaces(&git);
+    let refs = git.join("refs");
+    let logs = git.join("logs");
+    paths.retain(|path| {
+        let target = resolved(path);
+        path != &policy.repo_root
+            && target != git
+            && !protected_home(&target)
+            && (!(target.starts_with(&refs) || target.starts_with(&logs))
+                || namespaces.iter().any(|dir| target.starts_with(dir)))
+            && seen.insert(path.clone())
+    });
     paths
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn covers_repo(path: &std::path::Path, policy: &SandboxPolicy) -> bool {
+fn covers_repo(path: &Path, policy: &SandboxPolicy) -> bool {
     // A recursive grant on a temp directory containing the repository would
     // also make the main checkout writable. Check aliases such as /private/tmp.
-    let root = policy
-        .repo_root
-        .canonicalize()
-        .unwrap_or_else(|_| policy.repo_root.clone());
-    root.starts_with(path.canonicalize().as_deref().unwrap_or(path))
+    let target = resolved(path);
+    resolved(&policy.repo_root).starts_with(&target)
+        || resolved(&policy.git_common_dir).starts_with(&target)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -206,6 +274,10 @@ mod tests {
         policy.extra_rw_paths = vec![
             policy.repo_root.clone(),
             policy.worktree_path.clone(),
+            policy.git_common_dir.clone(),
+            policy.git_common_dir.join("refs"),
+            policy.git_common_dir.join("refs").join("heads"),
+            policy.git_common_dir.join("logs"),
             extra.clone(),
             extra.clone(),
         ];
@@ -218,11 +290,62 @@ mod tests {
         expected.extend([
             git.join("worktrees").join("one"),
             git.join("objects"),
-            git.join("refs"),
-            git.join("logs"),
+            git.join("refs").join("heads").join("cage"),
+            git.join("logs").join("refs").join("heads").join("cage"),
             extra,
         ]);
-        assert_eq!(compute_rw_paths(&policy), expected);
+        let paths = compute_rw_paths(&policy);
+        assert_eq!(paths, expected);
+        assert!(!paths.contains(&git.join("refs")));
+        assert!(!paths.contains(&git.join("logs")));
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_creates_only_git_namespaces_and_selected_config_dirs() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut policy = policy(&repo)?;
+        let git = &policy.git_common_dir;
+        let refs = git.join("refs").join("heads").join("cage");
+        let logs = git.join("logs").join("refs").join("heads").join("cage");
+        let config = repo.0.join(".config").join("codex");
+        let file = repo.0.join(".claude.json");
+        let existing = repo.0.join("single-file");
+        std::fs::write(&existing, "file")?;
+        let dirs = [config.clone(), file.clone(), existing.clone()];
+        policy.extra_rw_paths.push(repo.0.join("unselected"));
+        policy.disabled = true;
+        prepare_sandbox_paths(&policy, &dirs)?;
+        assert!(!refs.exists() && !logs.exists() && !config.exists());
+        policy.disabled = false;
+        prepare_sandbox_paths(&policy, &dirs)?;
+        prepare_sandbox_paths(&policy, &dirs)?;
+        assert!(refs.is_dir() && logs.is_dir() && config.is_dir());
+        assert!(existing.is_file());
+        assert!(!file.exists() && !repo.0.join("unselected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_approval_requires_filesystem_isolation_or_opt_in() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        for flag in [false, true] {
+            assert!(should_auto_approve(SandboxTier::OsFilesystem, flag));
+            assert_eq!(
+                should_auto_approve(SandboxTier::ProcessTreeOnly, flag),
+                flag
+            );
+            assert_eq!(should_auto_approve(SandboxTier::Disabled, flag), flag);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profiles_are_unique_for_repeated_launches() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let first = seatbelt_profile_filename("one", 42, 1);
+        assert_eq!(first, "cage-seatbelt-one-42-1.sb");
+        assert_ne!(first, seatbelt_profile_filename("one", 42, 2));
         Ok(())
     }
 
@@ -263,10 +386,16 @@ mod tests {
             };
             let wrapped = driver.wrap_command(&command, &policy)?;
             let profile_path = PathBuf::from(&wrapped.args[1]);
+            let next = driver.wrap_command(&command, &policy)?;
+            let pending = PathBuf::from(&next.args[1]);
+            assert_ne!(profile_path, pending);
             let guard = driver.attach_guard(None, &policy)?;
             assert_eq!(std::fs::read_to_string(&profile_path)?, profile);
             drop(guard);
             assert!(!profile_path.exists());
+            assert!(pending.exists());
+            drop(driver);
+            assert!(!pending.exists());
         }
         Ok(())
     }

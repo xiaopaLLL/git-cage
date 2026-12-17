@@ -39,14 +39,35 @@ pub struct AcceptReport {
     pub cleaned: Vec<String>,
 }
 
-pub fn sanitize_id(raw: &str) -> String {
-    let id: String = raw
-        .chars()
+fn filtered_id(raw: &str) -> String {
+    raw.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .map(|c| c.to_ascii_lowercase())
-        .collect();
+        .collect()
+}
+
+fn reserved_device_name(id: &str) -> bool {
+    matches!(
+        id.as_bytes(),
+        b"con"
+            | b"prn"
+            | b"aux"
+            | b"nul"
+            | [b'c', b'o', b'm', b'1'..=b'9']
+            | [b'l', b'p', b't', b'1'..=b'9']
+    )
+}
+
+pub fn sanitize_id(raw: &str) -> String {
+    let id = filtered_id(raw);
     if id.is_empty() {
         "task".into()
+    } else if reserved_device_name(&id)
+        || raw
+            .split_once('.')
+            .is_some_and(|(stem, _)| reserved_device_name(&filtered_id(stem)))
+    {
+        format!("task-{id}")
     } else {
         id
     }
@@ -507,4 +528,35 @@ pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeMetadata>> {
         }
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::tests::TempRepo;
+
+    #[test]
+    fn reserved_device_names_and_stems_are_safe_task_ids() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        for (raw, expected) in [
+            ("CON", "task-con"),
+            ("nul", "task-nul"),
+            ("aux", "task-aux"),
+            ("prn", "task-prn"),
+            ("com1", "task-com1"),
+            ("COM9", "task-com9"),
+            ("lpt1", "task-lpt1"),
+            ("com1.txt", "task-com1txt"),
+            ("NUL.env", "task-nulenv"),
+            ("LPT9.backup.txt", "task-lpt9backuptxt"),
+            ("co!n", "task-con"),
+            ("com10", "com10"),
+            ("lpt0", "lpt0"),
+        ] {
+            let id = sanitize_id(raw);
+            assert_eq!(id, expected, "{raw}");
+            validate_id(&id)?;
+        }
+        Ok(())
+    }
 }

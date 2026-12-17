@@ -1,6 +1,6 @@
 use super::{AgentAdapter, CommandSpec};
 use crate::config::CustomAdapterConfig;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::{env, path::PathBuf};
 
 pub struct CodexAdapter;
@@ -24,12 +24,16 @@ fn config_paths(dir: &str, name: &str) -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
-    let second = if name == "claude" {
-        home.join(".claude.json")
+    let mut paths = vec![home.join(dir)];
+    if name == "claude" {
+        let file = home.join(".claude.json");
+        if file.is_file() {
+            paths.push(file);
+        }
     } else {
-        home.join(".config").join(name)
-    };
-    vec![home.join(dir), second]
+        paths.push(home.join(".config").join(name));
+    }
+    paths
 }
 
 fn command(
@@ -98,7 +102,14 @@ impl AgentAdapter for ClaudeAdapter {
         if prompt.is_some() {
             args.push("-p".into());
         }
-        Ok(command(self, args, prompt, tail))
+        let mut spec = command(self, args, prompt, tail);
+        if env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+            if let Some(dir) = spec.rw_config_dirs.first().and_then(|path| path.to_str()) {
+                spec.extra_env
+                    .push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+            }
+        }
+        Ok(spec)
     }
 }
 
@@ -180,8 +191,27 @@ impl AgentAdapter for CustomAdapter {
         tail: &[String],
     ) -> Result<CommandSpec> {
         let mut args = self.cfg.args.clone();
+        let mut substituted = false;
+        for arg in &mut args {
+            if arg.contains("{prompt}") {
+                let Some(text) = prompt else {
+                    bail!(
+                        "Custom adapter '{}' requires --prompt for {{prompt}} placeholder",
+                        self.id
+                    );
+                };
+                *arg = arg.replace("{prompt}", text);
+                substituted = true;
+            }
+        }
         if auto_approve {
             args.extend_from_slice(&self.cfg.auto_approve_args);
+        }
+        if substituted {
+            return Ok(command(self, args, None, tail));
+        }
+        if prompt.is_some() {
+            args.extend(self.cfg.prompt_flag.iter().cloned());
         }
         Ok(command(self, args, prompt, tail))
     }
@@ -244,6 +274,62 @@ mod tests {
         assert_eq!(spec.program, "echo");
         assert_eq!(spec.args, ["two words"]);
         assert!(GenericAdapter.build_command(None, false, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_defaults_to_its_config_directory() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let spec = ClaudeAdapter.build_command(None, false, &[])?;
+        if env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+            assert!(spec.extra_env.is_empty());
+        } else if let Some(dir) = spec.rw_config_dirs.first().and_then(|p| p.to_str()) {
+            assert_eq!(spec.extra_env, [("CLAUDE_CONFIG_DIR".into(), dir.into())]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_prompt_placeholders_take_priority_and_require_a_prompt() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let cfg = toml::from_str(
+            r#"
+            program = "local-tool"
+            args = ["{prompt}", "prefix:{prompt}"]
+            prompt_flag = "-p"
+            auto_approve_args = ["--yes"]
+        "#,
+        )?;
+        let adapter = CustomAdapter::new("local".into(), cfg);
+        let spec = adapter.build_command(Some("two words"), true, &["tail".into()])?;
+        assert_eq!(
+            spec.args,
+            ["two words", "prefix:two words", "--yes", "tail"]
+        );
+        let error = adapter.build_command(None, false, &[]).unwrap_err();
+        assert!(error.to_string().contains("requires --prompt"));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_prompt_flag_only_appears_with_a_prompt() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let cfg = toml::from_str(
+            r#"
+            program = "local-tool"
+            args = ["start"]
+            prompt_flag = "-p"
+            auto_approve_args = ["--yes"]
+        "#,
+        )?;
+        let adapter = CustomAdapter::new("local".into(), cfg);
+        let tail = ["tail".into()];
+        let spec = adapter.build_command(Some("two words"), true, &tail)?;
+        assert_eq!(spec.args, ["start", "--yes", "-p", "two words", "tail"]);
+        assert_eq!(
+            adapter.build_command(None, false, &tail)?.args,
+            ["start", "tail"]
+        );
         Ok(())
     }
 

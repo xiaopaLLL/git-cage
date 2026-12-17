@@ -15,7 +15,7 @@ use crate::{
         pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec, TaskStatus,
     },
     sandbox::{
-        create_driver, detect_host_tier,
+        self, create_driver, detect_host_tier,
         hydrate::{hydrate_worktree, HydrationReport},
         SandboxDriver, SandboxPolicy, SandboxTier,
     },
@@ -61,8 +61,8 @@ pub enum Commands {
     },
     /// Run an agent or a command in a new worktree.
     ///
-    /// Uses the host sandbox tier reported by doctor. Pass --no-sandbox
-    /// to disable sandboxing and omit agent auto-approval flags.
+    /// Uses the host sandbox tier reported by doctor. Agent auto-approval
+    /// defaults to on only with OS filesystem sandboxing.
     Run {
         /// Use a built-in or configured agent adapter.
         #[arg(short, long)]
@@ -79,9 +79,12 @@ pub enum Commands {
         /// Print the final terminal screen without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags.
+        /// Disable sandboxing and omit agent auto-approval flags by default.
         #[arg(long)]
         no_sandbox: bool,
+        /// Enable agent auto-approval flags even without OS filesystem sandboxing
+        #[arg(long)]
+        unsafe_auto_approve: bool,
         /// Command to run after --, or extra arguments for the selected agent.
         #[arg(last = true)]
         passthrough: Vec<String>,
@@ -100,9 +103,12 @@ pub enum Commands {
         /// Print a results table without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags.
+        /// Disable sandboxing and omit agent auto-approval flags by default.
         #[arg(long)]
         no_sandbox: bool,
+        /// Enable agent auto-approval flags even without OS filesystem sandboxing
+        #[arg(long)]
+        unsafe_auto_approve: bool,
     },
     /// Show the dashboard for existing worktrees.
     Ui,
@@ -189,19 +195,24 @@ pub fn run_cli() -> Result<()> {
             verify,
             no_tui,
             no_sandbox,
+            unsafe_auto_approve,
             passthrough,
         } => {
             let ctx = git::discover(Path::new("."))?;
+            let config = CageConfig::load(&ctx.repo_root)?;
+            let adapter = adapter::resolve_adapter(agent.as_deref(), &passthrough, &config)?;
+            let disabled = no_sandbox || config.sandbox.disable;
+            let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
+            let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
             let (spec, policy) = prepare_task(
                 &ctx,
-                agent.as_deref(),
-                prompt.as_deref(),
+                config,
+                adapter.id(),
+                command,
                 name.as_deref(),
-                no_sandbox,
-                &passthrough,
+                disabled,
                 verify,
             )?;
-            let driver = create_driver(policy.disabled);
             if no_tui {
                 run_headless(&ctx, spec, driver.as_ref(), &policy)?;
             } else {
@@ -225,8 +236,16 @@ pub fn run_cli() -> Result<()> {
             verify,
             no_tui,
             no_sandbox,
+            unsafe_auto_approve,
         } => {
-            race(agents, &prompt, verify, no_tui, no_sandbox)?;
+            race(
+                agents,
+                &prompt,
+                verify,
+                no_tui,
+                no_sandbox,
+                unsafe_auto_approve,
+            )?;
         }
         Commands::Ui => {
             let ctx = git::discover(Path::new("."))?;
@@ -312,12 +331,23 @@ fn dashboard(
     Ok(())
 }
 
+fn launch_driver(disabled: bool, unsafe_auto_approve: bool) -> (Box<dyn SandboxDriver>, bool) {
+    let driver = create_driver(disabled);
+    let tier = driver.tier();
+    let auto_approve = sandbox::should_auto_approve(tier, unsafe_auto_approve);
+    if unsafe_auto_approve && tier != SandboxTier::OsFilesystem {
+        eprintln!("Warning: enabling agent auto-approval without OS filesystem sandboxing (sandbox tier: {tier})");
+    }
+    (driver, auto_approve)
+}
+
 fn race(
     agents: Vec<String>,
     prompt: &str,
     verify: Option<String>,
     no_tui: bool,
     no_sandbox: bool,
+    unsafe_auto_approve: bool,
 ) -> Result<()> {
     if agents.is_empty() || agents.iter().any(|name| name.trim().is_empty()) {
         bail!("Specify at least one agent via --agents a,b");
@@ -326,7 +356,7 @@ fn race(
     let config = CageConfig::load(&ctx.repo_root)?;
     let verify = verify.or_else(|| config.verify.clone());
     let disabled = no_sandbox || config.sandbox.disable;
-    let driver = create_driver(disabled);
+    let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx.clone());
     let existing = worktree::list_metadata(&ctx)?.len();
@@ -338,7 +368,7 @@ fn race(
             let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
             let (task, _) = spawn(&ctx, &config, &id, None, Some(&name), existing + idx)?;
             created.push(id);
-            let command = adapter.build_command(Some(prompt), !disabled, &[])?;
+            let command = adapter.build_command(Some(prompt), auto_approve, &[])?;
             let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
             let mut spec = task_spec(task, command, verify.clone());
             spec.extra_env.push(("CAGE_RACE_AGENT".into(), name));
@@ -440,17 +470,13 @@ fn doctor() -> Result<()> {
 
 fn prepare_task(
     ctx: &RepoContext,
-    agent: Option<&str>,
-    prompt: Option<&str>,
+    config: CageConfig,
+    agent: &str,
+    command: adapter::CommandSpec,
     name: Option<&str>,
-    no_sandbox: bool,
-    passthrough: &[String],
+    disabled: bool,
     verify: Option<String>,
 ) -> Result<(TaskSpec, SandboxPolicy)> {
-    let config = CageConfig::load(&ctx.repo_root)?;
-    let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
-    let disabled = no_sandbox || config.sandbox.disable;
-    let command = adapter.build_command(prompt, !disabled, passthrough)?;
     // Check absolute programs before creating anything. Relative paths can
     // depend on files that only exist in the hydrated task checkout.
     let absolute = Path::new(&command.program).is_absolute();
@@ -472,7 +498,7 @@ fn prepare_task(
         &config,
         &id,
         None,
-        Some(adapter.id()),
+        Some(agent),
         worktree::list_metadata(ctx)?.len(),
     )?;
     let rollback = |error| rollback_startup(ctx, &id, error);
@@ -532,14 +558,16 @@ fn sandbox_policy(
         .chain(&command.rw_config_dirs)
         .map(|path| ctx.repo_root.join(path))
         .collect();
-    Ok(SandboxPolicy {
+    let policy = SandboxPolicy {
         worktree_path: task.path.clone(),
         repo_root: ctx.repo_root.clone(),
         git_common_dir: ctx.git_common_dir.clone(),
         worktree_id: worktree_id.to_owned(),
         extra_rw_paths,
         disabled,
-    })
+    };
+    sandbox::prepare_sandbox_paths(&policy, &command.rw_config_dirs)?;
+    Ok(policy)
 }
 
 fn run_headless(

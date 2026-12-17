@@ -38,3 +38,14 @@
   - `src/cli.rs` & `src/ui/*`: Added `--prune-others` CLI flag and TUI `p` toggle in `ConfirmAccept`; added startup failure rollback for `cage run` (while keeping failed runs/verifications for inspection).
   - Updated & expanded `tests/worktree_flow.rs` (12 tests) and `tests/race_accept_open.rs` (15 tests).
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (66 passed, 0 failed).
+
+### M9: Sandbox Boundary Tightening, Auto-Approve Policy & Cross-Platform/Adapter Fixes (DONE)
+- **Implemented:**
+  - `src/sandbox/mod.rs`: Narrowed shared `.git` write permissions from `refs`/`logs` to `refs/heads/cage` and `logs/refs/heads/cage`; added host-side `prepare_sandbox_paths()` pre-creating only controlled Git namespaces and selected adapter config dirs (never `$HOME`); added `should_auto_approve()` requiring `SandboxTier::OsFilesystem` or explicit `--unsafe-auto-approve`; added cross-platform `seatbelt_profile_filename()`.
+  - `src/sandbox/linux.rs`: Byte-safe `WirePolicy` serialization/deserialization preserving non-UTF-8 Unix paths; `/proc/self/exe` fallback for non-UTF-8 trampoline paths; raw `OsString` program/args dispatch.
+  - `src/sandbox/macos.rs`: Atomic sequence-numbered unique Seatbelt profile paths with driver-side queue/Drop cleanup and recursive `ps`-based descendant PID collection for `setsid()` children.
+  - `src/git/worktree.rs`: Defended `sanitize_id()` against Windows reserved device names and dotted stems (`CON`, `nul`, `com1.txt`, etc.).
+  - `src/config.rs` & `src/adapter/presets.rs`: Added `CLAUDE_CONFIG_DIR` default in `ClaudeAdapter`; added `{prompt}` placeholder and `prompt_flag` support in `CustomAdapter`.
+  - `src/cli.rs`: Added `--unsafe-auto-approve` to `run` and `race` with stderr warning outside `OsFilesystem`.
+  - Expanded unit tests & `tests/sandbox_isolation.rs` (including real Landlock enforcement verifying `cage/` commits pass while `main`/tags fail with permission denied).
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (76 passed, 0 failed).

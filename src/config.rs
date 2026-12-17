@@ -49,6 +49,8 @@ pub struct CustomAdapterConfig {
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
+    pub prompt_flag: Option<String>,
+    #[serde(default)]
     pub auto_approve_args: Vec<String>,
     #[serde(default)]
     pub rw_config_dirs: Vec<PathBuf>,
@@ -98,6 +100,9 @@ symlink = []
 # [adapters.local]
 # program = "my-agent"
 # args = ["run"]
+# By default the prompt is positional. Set prompt_flag to pass it after a flag,
+# or put {prompt} in args to control its placement (takes priority).
+# prompt_flag = "-p"
 # auto_approve_args = []
 # rw_config_dirs = []
 "#;

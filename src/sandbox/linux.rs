@@ -9,14 +9,64 @@ use landlock::{
     Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus, ABI,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     ffi::OsString,
     fs,
-    os::unix::process::CommandExt,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
+
+// JSON strings cannot represent arbitrary Unix path bytes.
+#[derive(Serialize, Deserialize)]
+struct WirePolicy {
+    worktree_path: Vec<u8>,
+    repo_root: Vec<u8>,
+    git_common_dir: Vec<u8>,
+    worktree_id: String,
+    extra_rw_paths: Vec<Vec<u8>>,
+    disabled: bool,
+}
+
+impl From<&SandboxPolicy> for WirePolicy {
+    fn from(policy: &SandboxPolicy) -> Self {
+        let bytes = |path: &PathBuf| path.as_os_str().as_bytes().to_vec();
+        Self {
+            worktree_path: bytes(&policy.worktree_path),
+            repo_root: bytes(&policy.repo_root),
+            git_common_dir: bytes(&policy.git_common_dir),
+            worktree_id: policy.worktree_id.clone(),
+            extra_rw_paths: policy.extra_rw_paths.iter().map(bytes).collect(),
+            disabled: policy.disabled,
+        }
+    }
+}
+
+impl From<WirePolicy> for SandboxPolicy {
+    fn from(policy: WirePolicy) -> Self {
+        let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
+        Self {
+            worktree_path: path(policy.worktree_path),
+            repo_root: path(policy.repo_root),
+            git_common_dir: path(policy.git_common_dir),
+            worktree_id: policy.worktree_id,
+            extra_rw_paths: policy.extra_rw_paths.into_iter().map(path).collect(),
+            disabled: policy.disabled,
+        }
+    }
+}
+
+fn decode_policy(json: &[u8]) -> Result<SandboxPolicy> {
+    serde_json::from_slice::<WirePolicy>(json)
+        .map(SandboxPolicy::from)
+        .or_else(|_| serde_json::from_slice(json))
+        .context("Decoding sandbox policy")
+}
 
 pub fn probe_landlock_supported() -> bool {
     Ruleset::default()
@@ -74,13 +124,13 @@ impl SandboxDriver for LinuxSandboxDriver {
         let mut args = vec![
             "__sandbox-exec".into(),
             "--policy-json".into(),
-            serde_json::to_string(policy).context("Encoding sandbox policy")?,
+            serde_json::to_string(&WirePolicy::from(policy)).context("Encoding sandbox policy")?,
             "--".into(),
             cmd.program.clone(),
         ];
         args.extend_from_slice(&cmd.args);
         Ok(CommandSpec {
-            program: exe.to_str().context("Trampoline path is not UTF-8")?.into(),
+            program: exe.to_str().unwrap_or("/proc/self/exe").into(),
             args,
             extra_env: cmd.extra_env.clone(),
             rw_config_dirs: cmd.rw_config_dirs.clone(),
@@ -155,8 +205,7 @@ pub fn run_trampoline(args: &[OsString]) -> Result<()> {
         flag == "--policy-json" && separator == "--" && !program.is_empty(),
         "Expected --policy-json <json> -- <program> [args...]"
     );
-    let policy: SandboxPolicy = serde_json::from_str(json.to_str().context("Policy is not UTF-8")?)
-        .context("Decoding sandbox policy")?;
+    let policy = decode_policy(json.as_bytes())?;
     let mut cmd = Command::new(program);
     cmd.args(program_args);
     if !policy.disabled {
@@ -218,5 +267,45 @@ impl SandboxGuard for UnixProcessTreeGuard {
 impl Drop for UnixProcessTreeGuard {
     fn drop(&mut self) {
         let _ = self.terminate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::tests::TempRepo;
+
+    #[test]
+    fn wire_policy_preserves_non_utf8_paths() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let bad = PathBuf::from(OsString::from_vec(b"/tmp/bad-\xff-path".to_vec()));
+        let policy = SandboxPolicy {
+            worktree_path: bad.join("task"),
+            repo_root: bad.clone(),
+            git_common_dir: bad.join(".git"),
+            worktree_id: "task".into(),
+            extra_rw_paths: vec![bad.join("config")],
+            disabled: false,
+        };
+        let driver = LinuxSandboxDriver {
+            landlock_supported: true,
+            trampoline_exe: Some(bad.join("cage")),
+        };
+        let command = CommandSpec {
+            program: "git".into(),
+            args: vec!["status".into()],
+            extra_env: vec![],
+            rw_config_dirs: vec![],
+        };
+        let wrapped = driver.wrap_command(&command, &policy)?;
+        assert_eq!(wrapped.program, "/proc/self/exe");
+        let decoded = decode_policy(wrapped.args[2].as_bytes())?;
+        assert_eq!(decoded.worktree_path, policy.worktree_path);
+        assert_eq!(decoded.repo_root, policy.repo_root);
+        assert_eq!(decoded.git_common_dir, policy.git_common_dir);
+        assert_eq!(decoded.worktree_id, policy.worktree_id);
+        assert_eq!(decoded.extra_rw_paths, policy.extra_rw_paths);
+        assert_eq!(decoded.disabled, policy.disabled);
+        Ok(())
     }
 }

@@ -152,6 +152,111 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn landlock_allows_cage_commits_but_denies_main_and_tags() -> Result<()> {
+        use git_cage::sandbox::{linux::LinuxSandboxDriver, prepare_sandbox_paths, SandboxDriver};
+
+        if detect_host_tier() != SandboxTier::OsFilesystem {
+            eprintln!("Landlock unavailable, skipping Git namespace checks");
+            return Ok(());
+        }
+        let repo = TempRepo::new()?;
+        run_git(&repo.0, &["branch", "-M", "main"])?;
+        let original = run_git(&repo.0, &["rev-parse", "main"])?;
+        let policy = policy(&repo, "namespace")?;
+        prepare_sandbox_paths(&policy, &[])?;
+        let driver = LinuxSandboxDriver::with_trampoline_exe(CAGE);
+        let run = |args: &[&str]| -> Result<Output> {
+            let git = CommandSpec {
+                program: "git".into(),
+                args: args.iter().map(|arg| (*arg).into()).collect(),
+                extra_env: vec![],
+                rw_config_dirs: vec![],
+            };
+            let wrapped = driver.wrap_command(&git, &policy)?;
+            Ok(Command::new(wrapped.program)
+                .current_dir(&policy.worktree_path)
+                .env("LC_ALL", "C")
+                .args(wrapped.args)
+                .output()?)
+        };
+        let commit = run(&["commit", "--allow-empty", "-m", "allowed"])?;
+        ensure!(commit.status.success(), "{commit:?}");
+        assert_ne!(
+            run_git(&repo.0, &["rev-parse", "cage/namespace"])?,
+            original
+        );
+        for args in [
+            &["update-ref", "refs/heads/main", "HEAD"][..],
+            &["tag", "should-fail"],
+        ] {
+            let denied = run(args)?;
+            ensure!(!denied.status.success(), "{args:?} unexpectedly succeeded");
+            ensure!(
+                String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+                "{denied:?}"
+            );
+        }
+        assert_eq!(run_git(&repo.0, &["rev-parse", "main"])?, original);
+        assert!(run_git(&repo.0, &["tag", "--list", "should-fail"])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn run_and_race_require_explicit_approval_without_sandbox() -> Result<()> {
+        for subcommand in ["run", "race"] {
+            for unsafe_approval in [false, true] {
+                let repo = TempRepo::new()?;
+                fs::write(
+                    repo.0.join(".cage.toml"),
+                    r#"
+[adapters.local]
+program = "sh"
+args = ["-c", 'echo "$@" > received', "local"]
+auto_approve_args = ["--yes"]
+"#,
+                )?;
+                let mut command = Command::new(CAGE);
+                command.current_dir(&repo.0).args([
+                    subcommand,
+                    "--no-tui",
+                    "--no-sandbox",
+                    "--prompt",
+                    "hello",
+                ]);
+                if subcommand == "race" {
+                    command.args(["--agents", "local"]);
+                } else {
+                    command.args(["--agent", "local"]);
+                }
+                if unsafe_approval {
+                    command.arg("--unsafe-auto-approve");
+                }
+                let output = command.output()?;
+                ensure!(output.status.success(), "{output:?}");
+                let warning = String::from_utf8(output.stderr)?;
+                assert_eq!(
+                    warning.contains(
+                        "auto-approval without OS filesystem sandboxing (sandbox tier: Disabled)"
+                    ),
+                    unsafe_approval
+                );
+                let tasks = worktree::list_metadata(&git::discover(&repo.0)?)?;
+                let received = fs::read_to_string(tasks[0].path.join("received"))?;
+                assert_eq!(
+                    received.trim(),
+                    if unsafe_approval {
+                        "--yes hello"
+                    } else {
+                        "hello"
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn trampoline_enforces_file_grants_and_supports_git() -> Result<()> {
         if detect_host_tier() != SandboxTier::OsFilesystem {
             eprintln!("Landlock unavailable, skipping direct filesystem checks");
@@ -161,10 +266,13 @@ mod unix {
         let mut policy = policy(&repo, "direct")?;
         let file = repo.0.join("permitted file");
         fs::write(&file, "")?;
-        policy.extra_rw_paths = vec![file.clone(), repo.0.join("absent")];
+        let home = repo.0.join("home");
+        fs::create_dir(&home)?;
+        policy.extra_rw_paths = vec![file.clone(), repo.0.join("absent"), home.clone()];
         let run = |policy: &SandboxPolicy, script: &str| -> Result<Output> {
             Ok(Command::new(CAGE)
                 .current_dir(&policy.worktree_path)
+                .env("HOME", &home)
                 .args(["__sandbox-exec", "--policy-json"])
                 .arg(serde_json::to_string(policy)?)
                 .args(["--", "sh", "-c", script, "test"])
@@ -175,6 +283,9 @@ mod unix {
         let denied = run(&policy, r#"touch "$1""#)?;
         ensure!(!denied.status.success(), "{denied:?}");
         assert!(!repo.0.join("escape.txt").exists());
+        let denied = run(&policy, r#"touch "$HOME/escape""#)?;
+        ensure!(!denied.status.success(), "{denied:?}");
+        assert!(!home.join("escape").exists());
         let committed = run(
             &policy,
             r#"echo yes > "$2" && echo ok > inside.txt && git add inside.txt && git commit -m "sandbox commit""#,
