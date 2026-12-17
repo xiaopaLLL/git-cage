@@ -2,10 +2,10 @@ use crate::adapter::CommandSpec;
 use anyhow::{anyhow, ensure, Context, Result};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::{
-    cell::OnceCell,
+    collections::VecDeque,
     io::{ErrorKind, Read, Write},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -20,9 +20,161 @@ pub struct PtySpawnConfig {
     pub scrollback: usize,
 }
 
+struct WriteQueue {
+    dsr: VecDeque<Vec<u8>>,
+    user: VecDeque<Vec<u8>>,
+    dsr_answered: bool,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct InputChannel {
+    state: Arc<(Mutex<WriteQueue>, Condvar)>,
+}
+
+impl InputChannel {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(WriteQueue {
+                    dsr: VecDeque::new(),
+                    user: VecDeque::new(),
+                    dsr_answered: false,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn send_dsr(&self, bytes: Vec<u8>) {
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue.closed {
+            queue.dsr.push_back(bytes);
+            queue.dsr_answered = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn send_user(&self, bytes: Vec<u8>) -> Result<()> {
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(!queue.closed, "PTY input writer stopped");
+        queue.user.push_back(bytes);
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.closed = true;
+        cvar.notify_all();
+    }
+}
+
+fn run_writer(mut writer: impl Write, input: InputChannel, dsr_grace: Duration) {
+    let dsr_deadline = Instant::now() + dsr_grace;
+    let (lock, cvar) = &*input.state;
+    loop {
+        let bytes = {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(reply) = queue.dsr.pop_front() {
+                    break Some(reply);
+                }
+                if queue.closed {
+                    break None;
+                }
+                if !queue.user.is_empty() {
+                    // On Windows, portable-pty 0.9 enables PSEUDOCONSOLE_INHERIT_CURSOR;
+                    // let the initial ESC[6n reply reach ConPTY before early user input.
+                    if !queue.dsr_answered {
+                        let remaining = dsr_deadline.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            let (next, _) = cvar
+                                .wait_timeout(queue, remaining)
+                                .unwrap_or_else(|e| e.into_inner());
+                            queue = next;
+                            continue;
+                        }
+                    }
+                    break queue.user.pop_front();
+                }
+                queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(bytes) = bytes else {
+            break;
+        };
+        if writer
+            .write_all(&bytes)
+            .and_then(|_| writer.flush())
+            .is_err()
+        {
+            input.close();
+            break;
+        }
+    }
+}
+
+/// Tracks `ESC [ 6 n` (DSR cursor-position query) across read chunk boundaries.
+#[derive(Default)]
+struct DsrScanner {
+    matched: usize,
+}
+
+impl DsrScanner {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+
+    fn advance(&mut self, byte: u8) -> bool {
+        if byte == Self::QUERY[self.matched] {
+            self.matched += 1;
+            if self.matched == Self::QUERY.len() {
+                self.matched = 0;
+                return true;
+            }
+        } else {
+            self.matched = usize::from(byte == Self::QUERY[0]);
+        }
+        false
+    }
+}
+
+fn process_chunk(
+    chunk: &[u8],
+    parser: &Arc<Mutex<vt100::Parser>>,
+    scanner: &mut DsrScanner,
+    on_dsr: &impl Fn(Vec<u8>),
+) -> Result<()> {
+    let mut start = 0;
+    for (idx, &byte) in chunk.iter().enumerate() {
+        if scanner.advance(byte) {
+            let end = idx + 1;
+            let (row, col) = {
+                let mut guard = parser
+                    .lock()
+                    .map_err(|_| anyhow!("PTY parser lock poisoned"))?;
+                guard.process(&chunk[start..end]);
+                guard.screen().cursor_position()
+            };
+            on_dsr(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+            start = end;
+        }
+    }
+    if start < chunk.len() {
+        parser
+            .lock()
+            .map_err(|_| anyhow!("PTY parser lock poisoned"))?
+            .process(&chunk[start..]);
+    }
+    Ok(())
+}
+
 pub struct PtyWorker {
     master: Option<Box<dyn MasterPty + Send>>,
-    input: OnceCell<Result<mpsc::Sender<Vec<u8>>>>,
+    input: Option<InputChannel>,
     parser: Arc<Mutex<vt100::Parser>>,
     pid: Option<u32>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -44,10 +196,12 @@ fn size(rows: u16, cols: u16) -> Result<PtySize> {
 fn read_output(
     mut reader: impl Read,
     parser: Arc<Mutex<vt100::Parser>>,
+    on_dsr: impl Fn(Vec<u8>),
     on_dirty: impl Fn(),
     mut sink: Option<Box<dyn Write + Send>>,
 ) -> Result<Option<u8>> {
     let mut last_byte = None;
+    let mut scanner = DsrScanner::default();
     let mut buf = [0u8; 4096];
     loop {
         let n = match reader.read(&mut buf) {
@@ -56,10 +210,7 @@ fn read_output(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e).context("Reading PTY output"),
         };
-        parser
-            .lock()
-            .map_err(|_| anyhow!("PTY parser lock poisoned"))?
-            .process(&buf[..n]);
+        process_chunk(&buf[..n], &parser, &mut scanner, &on_dsr)?;
         if let Some(sink) = &mut sink {
             sink.write_all(&buf[..n]).context("Streaming PTY output")?;
             sink.flush().context("Flushing PTY output")?;
@@ -91,6 +242,20 @@ impl PtyWorker {
             .master
             .try_clone_reader()
             .context("Opening PTY reader")?;
+        let writer = pair.master.take_writer().context("Opening PTY writer")?;
+        // A paste can exceed the kernel input buffer, and Windows ConPTY needs
+        // an active writer to answer ESC[6n cursor-position queries on startup.
+        let input = InputChannel::new();
+        let writer_input = input.clone();
+        let dsr_grace = if cfg!(windows) {
+            Duration::from_millis(200)
+        } else {
+            Duration::ZERO
+        };
+        thread::Builder::new()
+            .name("pty-write".into())
+            .spawn(move || run_writer(writer, writer_input, dsr_grace))
+            .context("Starting PTY writer")?;
         let mut cmd = CommandBuilder::new(&cfg.command.program);
         cmd.args(cfg.command.args);
         cmd.cwd(cfg.cwd);
@@ -100,6 +265,7 @@ impl PtyWorker {
         let mut child = pair
             .slave
             .spawn_command(cmd)
+            .inspect_err(|_| input.close())
             .with_context(|| format!("Starting {} in PTY", cfg.command.program))?;
         drop(pair.slave);
         let pid = child.process_id();
@@ -128,11 +294,13 @@ impl PtyWorker {
             })
             .inspect_err(|_| {
                 let _ = killer.kill();
+                input.close();
             })
             .context("Starting PTY waiter")?;
+        let dsr_input = input.clone();
         let mut worker = Self {
             master: Some(pair.master),
-            input: OnceCell::new(),
+            input: Some(input),
             parser,
             pid,
             killer,
@@ -144,7 +312,15 @@ impl PtyWorker {
         worker.reader = Some(
             thread::Builder::new()
                 .name("pty-read".into())
-                .spawn(move || read_output(reader, output, on_dirty, sink))
+                .spawn(move || {
+                    read_output(
+                        reader,
+                        output,
+                        move |reply| dsr_input.send_dsr(reply),
+                        on_dirty,
+                        sink,
+                    )
+                })
                 .context("Starting PTY reader")?,
         );
         Ok(worker)
@@ -154,39 +330,17 @@ impl PtyWorker {
         Arc::clone(&self.parser)
     }
 
-    fn start_writer(&self) -> Result<mpsc::Sender<Vec<u8>>> {
-        let mut writer = self
-            .master
-            .as_ref()
-            .context("PTY closed")?
-            .take_writer()
-            .context("Opening PTY writer")?;
-        // A paste can exceed the kernel input buffer. Keep writes ordered off the UI thread.
-        let (input, pending) = mpsc::channel::<Vec<u8>>();
-        thread::Builder::new()
-            .name("pty-write".into())
-            .spawn(move || {
-                for bytes in pending {
-                    if writer
-                        .write_all(&bytes)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .context("Starting PTY writer")?;
-        Ok(input)
+    fn close_input(&mut self) {
+        if let Some(input) = self.input.take() {
+            input.close();
+        }
     }
 
     pub fn write_input(&self, bytes: impl Into<Vec<u8>>) -> Result<()> {
         self.input
-            .get_or_init(|| self.start_writer())
             .as_ref()
-            .map_err(|error| anyhow!("{error:#}"))?
-            .send(bytes.into())
-            .map_err(|_| anyhow!("PTY input writer stopped"))
+            .context("PTY closed")?
+            .send_user(bytes.into())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -229,6 +383,7 @@ impl PtyWorker {
                 }
                 Err(error) => return Err(error).context("PTY waiter stopped"),
             };
+            self.close_input();
             // Closing ConPTY lets the reader drain the last output and see EOF.
             self.master.take();
         }
@@ -274,7 +429,13 @@ impl PtyWorker {
 
     pub fn kill(&mut self) -> Result<()> {
         if self.try_exit_code().is_none() {
-            self.killer.kill().context("Killing PTY child")?;
+            match self.killer.kill() {
+                Ok(()) => {}
+                // portable-pty 0.9.0 inverts TerminateProcess's non-zero success check on Windows.
+                #[cfg(windows)]
+                Err(err) if err.raw_os_error() == Some(0) => {}
+                Err(err) => return Err(err).context("Killing PTY child"),
+            }
         }
         Ok(())
     }
@@ -283,6 +444,8 @@ impl PtyWorker {
 impl Drop for PtyWorker {
     fn drop(&mut self) {
         let _ = self.kill();
+        self.close_input();
+        self.master.take();
     }
 }
 
@@ -358,10 +521,76 @@ mod tests {
             flushed: tx,
         };
         let data = b"\x1b[31mhello\x1b[0m\r\n".repeat(400);
-        read_output(data.as_slice(), parser, || {}, Some(Box::new(sink)))?;
+        read_output(data.as_slice(), parser, |_| {}, || {}, Some(Box::new(sink)))?;
         let flushes = rx.iter().collect::<Vec<_>>();
         assert!(flushes.len() > 1);
         assert_eq!(flushes.last(), Some(&data));
+        Ok(())
+    }
+
+    #[test]
+    fn dsr_queries_reply_with_cursor_position_across_chunks() -> Result<()> {
+        struct SplitReader<'a>(&'a [&'a [u8]]);
+        impl Read for SplitReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some((first, rest)) = self.0.split_first() else {
+                    return Ok(0);
+                };
+                self.0 = rest;
+                let n = first.len().min(buf.len());
+                buf[..n].copy_from_slice(&first[..n]);
+                Ok(n)
+            }
+        }
+        let _repo = TempRepo::new()?;
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(24, 80, 0)));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&replies);
+        let chunks: &[&[u8]] = &[b"\x1b[6n", b"abc\r\nxy\x1b", b"[6n\x1b\x1b[6n"];
+        read_output(
+            SplitReader(chunks),
+            parser,
+            move |reply| recorded.lock().unwrap().push(reply),
+            || {},
+            None,
+        )?;
+        assert_eq!(
+            *replies.lock().unwrap(),
+            vec![
+                b"\x1b[1;1R".to_vec(),
+                b"\x1b[2;3R".to_vec(),
+                b"\x1b[2;3R".to_vec()
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn writer_prioritizes_dsr_reply_before_early_user_input() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let input = InputChannel::new();
+        let writer_input = input.clone();
+        let (tx, rx) = mpsc::channel();
+        struct ChannelWriter(mpsc::Sender<Vec<u8>>);
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.send(buf.to_vec()).unwrap();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let handle = thread::spawn(move || {
+            run_writer(ChannelWriter(tx), writer_input, Duration::from_millis(200));
+        });
+        input.send_user(b"hello\r".to_vec())?;
+        thread::sleep(Duration::from_millis(10));
+        input.send_dsr(b"\x1b[1;1R".to_vec());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, b"\x1b[1;1R");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, b"hello\r");
+        input.close();
+        handle.join().unwrap();
         Ok(())
     }
 

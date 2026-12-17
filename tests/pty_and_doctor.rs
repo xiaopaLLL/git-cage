@@ -87,11 +87,9 @@ fn headless_port_and_cleanup() -> Result<()> {
     #[cfg(windows)]
     args.extend(["cmd", "/d", "/c", "echo CAGE_PORT=%CAGE_PORT%"]);
     let output = repo.cage(&args)?;
-    let port = output
-        .trim()
-        .strip_prefix("CAGE_PORT=")
-        .context("Missing port")?
-        .parse::<u16>()?;
+    let (_, rest) = output.split_once("CAGE_PORT=").context("Missing port")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let port = digits.parse::<u16>()?;
     assert!(port > 0);
     let ctx = discover(&repo.0)?;
     let tasks = list_metadata(&ctx)?;
