@@ -1,5 +1,5 @@
 use anyhow::{ensure, Result};
-use git_cage::git::{discover, run_git, worktree};
+use git_cage::git::{diff::status_porcelain, discover, run_git, worktree};
 use std::{
     fs,
     path::PathBuf,
@@ -121,6 +121,15 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         run_git(&repo.0, &["log", "-1", "--format=%s"])?,
         "cage: snapshot changes from race-mock-win-1"
     );
+    let ctx = discover(&repo.0)?;
+    let remaining = worktree::list_metadata(&ctx)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "race-mock-lose-2");
+    assert_eq!(
+        fs::read_to_string(remaining[0].path.join("solution.txt"))?,
+        "broken-impl\n"
+    );
+    repo.cage(&["clean", "--force"])?;
     repo.assert_clean()
 }
 
@@ -156,9 +165,11 @@ fn accept_squash_and_dirty_main_guard() -> Result<()> {
 fn empty_squash_preserves_tasks_and_keep_skips_cleanup() -> Result<()> {
     let repo = TempRepo::new()?;
     let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    let head = run_git(&repo.0, &["rev-parse", "HEAD"])?;
     let empty = repo.output(&["accept", "alpha", "--squash"])?;
     assert!(!empty.status.success());
     assert!(String::from_utf8(empty.stderr)?.contains("No changes"));
+    assert_rollback(&repo, &head)?;
     fs::write(tree.join("solution.txt"), "kept")?;
     repo.cage(&["accept", "alpha", "--keep"])?;
     assert_eq!(fs::read_to_string(repo.0.join("solution.txt"))?, "kept");
@@ -283,5 +294,221 @@ auto_approve_args = ["unexpected"]
             "{table}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn accept_only_prunes_other_tasks_when_requested() -> Result<()> {
+    for prune in [false, true] {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let winner = worktree::create_worktree(&ctx, "winner", None)?;
+        let other = worktree::create_worktree(&ctx, "other", None)?;
+        fs::write(winner.join("solution"), "result")?;
+        fs::write(other.join("draft"), "keep")?;
+        let conflict = repo.output(&["accept", "winner", "--keep", "--prune-others"])?;
+        assert!(!conflict.status.success());
+        assert!(winner.exists() && other.exists());
+        if prune {
+            repo.cage(&["accept", "winner", "--prune-others"])?;
+            assert!(!other.exists());
+            repo.assert_clean()?;
+        } else {
+            repo.cage(&["accept", "winner"])?;
+            assert_eq!(
+                run_git(&other, &["branch", "--show-current"])?,
+                "cage/other"
+            );
+            assert_eq!(fs::read(other.join("draft"))?, b"keep");
+        }
+        assert!(!winner.exists());
+        assert!(run_git(&repo.0, &["branch", "--list", "cage/winner"])?.is_empty());
+        assert_eq!(fs::read(repo.0.join("solution"))?, b"result");
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_head_refuses_accept_before_snapshot_or_cleanup() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = worktree::create_worktree(&ctx, "alpha", None)?;
+    worktree::create_worktree(&ctx, "other", None)?;
+    fs::write(tree.join("draft"), "unsaved")?;
+    run_git(&repo.0, &["checkout", "--detach"])?;
+    let refs = run_git(&repo.0, &["show-ref"])?;
+    let refused = repo.output(&["accept", "alpha"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("detached HEAD"));
+    assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
+    assert_eq!(worktree::list_worktrees(&ctx)?.len(), 3);
+    assert_eq!(run_git(&tree, &["status", "--porcelain"])?, "?? draft");
+    Ok(())
+}
+
+fn assert_rollback(repo: &TempRepo, head: &str) -> Result<()> {
+    let ctx = discover(&repo.0)?;
+    assert_eq!(run_git(&repo.0, &["rev-parse", "HEAD"])?, head);
+    assert!(status_porcelain(&repo.0)?.is_empty());
+    assert!(run_git(&repo.0, &["ls-files", "-u"])?.is_empty());
+    for name in ["MERGE_HEAD", "SQUASH_MSG"] {
+        assert!(!ctx.git_common_dir.join(name).exists(), "{name}");
+    }
+    assert_eq!(
+        run_git(
+            &ctx.worktrees_dir.join("alpha"),
+            &["branch", "--show-current"]
+        )?,
+        "cage/alpha"
+    );
+    Ok(())
+}
+
+fn conflicting_accept(squash: bool) -> Result<()> {
+    let repo = TempRepo::new()?;
+    let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    fs::write(tree.join("README.md"), "task edit")?;
+    fs::write(tree.join("new file"), "task addition")?;
+    fs::write(repo.0.join("README.md"), "main edit")?;
+    run_git(&repo.0, &["commit", "-am", "diverge"])?;
+    let head = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+    let mut args = vec!["accept", "alpha"];
+    if squash {
+        args.push("--squash");
+    }
+    let failed = repo.output(&args)?;
+    assert!(!failed.status.success());
+    assert_rollback(&repo, &head)?;
+    assert_eq!(fs::read(repo.0.join("README.md"))?, b"main edit");
+    assert_eq!(fs::read(tree.join("README.md"))?, b"task edit");
+    assert!(String::from_utf8(failed.stderr)?.contains("aborted"));
+    Ok(())
+}
+
+#[test]
+fn merge_conflict_restores_checkout() -> Result<()> {
+    conflicting_accept(false)
+}
+
+#[test]
+fn squash_conflict_restores_checkout() -> Result<()> {
+    conflicting_accept(true)
+}
+
+#[test]
+fn squash_commit_failure_restores_checkout() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    fs::write(tree.join("README.md"), "task edit")?;
+    run_git(&tree, &["commit", "-am", "ready"])?;
+    run_git(&repo.0, &["config", "user.name", ""])?;
+    let head = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+    let failed = repo.output(&["accept", "alpha", "--squash"])?;
+    assert!(!failed.status.success());
+    assert_rollback(&repo, &head)
+}
+
+#[test]
+fn sensitive_untracked_files_block_snapshot_before_staging() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
+    fs::create_dir(tree.join("local"))?;
+    fs::write(tree.join("draft"), "allowed")?;
+    for name in [
+        ".env",
+        "test.key",
+        ".ENV.Local",
+        "id_ed25519",
+        "CERT.PFX",
+        "credentials.json",
+    ] {
+        fs::write(tree.join("local").join(name), "fixture")?;
+    }
+    let failed = repo.output(&["accept", "alpha"])?;
+    assert!(!failed.status.success());
+    let error = String::from_utf8(failed.stderr)?;
+    for fragment in [
+        ".env",
+        "test.key",
+        ".ENV.Local",
+        "id_ed25519",
+        "CERT.PFX",
+        "credentials.json",
+        ".gitignore",
+    ] {
+        assert!(error.contains(fragment), "{error}");
+    }
+    assert!(run_git(&tree, &["diff", "--cached", "--name-only"])?.is_empty());
+    assert_eq!(
+        run_git(&tree, &["rev-parse", "HEAD"])?,
+        run_git(&repo.0, &["rev-parse", "HEAD"])?
+    );
+    Ok(())
+}
+
+#[test]
+fn hydrated_copies_are_excluded_even_when_staged() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        "[hydrate]\ncopy = ['.env', './local']\n",
+    )?;
+    run_git(&repo.0, &["commit", "-am", "opt in"])?;
+    fs::write(repo.0.join(".env"), "fixture")?;
+    fs::create_dir(repo.0.join("local"))?;
+    fs::write(repo.0.join("local").join("data"), "fixture")?;
+    repo.cage(&["spawn", "alpha"])?;
+    let meta = worktree::load_metadata(&ctx, "alpha")?.unwrap();
+    assert_eq!(
+        meta.hydrated_copies,
+        [PathBuf::from(".env"), PathBuf::from(".").join("local")]
+    );
+    let tree = meta.path;
+    fs::remove_file(repo.0.join(".env"))?;
+    fs::remove_dir_all(repo.0.join("local"))?;
+    assert!(tree.join(".env").is_file());
+    run_git(&tree, &["add", "local"])?;
+    fs::remove_file(tree.join("README.md"))?;
+    fs::write(tree.join("allowed file"), "keep")?;
+    repo.cage(&["accept", "alpha", "--keep"])?;
+    assert_eq!(run_git(&repo.0, &["ls-files"])?, ".cage.toml\nallowed file");
+    assert!(tree.join(".env").exists() && tree.join("local").join("data").exists());
+    Ok(())
+}
+
+#[test]
+fn snapshot_keeps_staged_copies_out_and_handles_literal_paths_and_deletions() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = worktree::create_worktree(&ctx, "alpha", None)?;
+    worktree::save_metadata(
+        &ctx,
+        &worktree::WorktreeMetadata {
+            id: "alpha".into(),
+            path: tree.clone(),
+            branch: "cage/alpha".into(),
+            port: 4000,
+            agent: None,
+            hydrated_copies: vec![PathBuf::from(".").join("local"), "b".into()],
+        },
+    )?;
+    fs::create_dir(tree.join("local"))?;
+    fs::write(tree.join("local").join(".env"), "fixture")?;
+    fs::write(tree.join("local").join("data"), "staged copy")?;
+    run_git(&tree, &["add", "local/data"])?;
+    fs::write(tree.join("b"), "copy")?;
+    fs::write(tree.join("[ab]"), "literal")?;
+    fs::remove_file(tree.join("README.md"))?;
+    run_git(&tree, &["rm", ".cage.toml"])?;
+    let report = worktree::accept_worktree(&ctx, "alpha", false, true, false)?;
+    assert!(report.auto_committed && report.cleaned.is_empty());
+    assert_eq!(run_git(&repo.0, &["ls-files"])?, "[ab]");
+    assert_eq!(
+        run_git(&tree, &["diff", "--cached", "--name-only"])?,
+        "local/data"
+    );
+    let repeat = worktree::accept_worktree(&ctx, "alpha", false, true, false)?;
+    assert!(!repeat.auto_committed);
     Ok(())
 }

@@ -49,11 +49,29 @@ impl TempRepo {
     }
 }
 
+fn create_task(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    let tree = create_worktree(ctx, id, None)?;
+    save_metadata(
+        ctx,
+        &WorktreeMetadata {
+            id: id.into(),
+            branch: branch_name(id),
+            path: tree.clone(),
+            port: 4000,
+            agent: None,
+            hydrated_copies: Vec::new(),
+        },
+    )?;
+    Ok(tree)
+}
+
 fn assert_clean(ctx: &RepoContext) -> Result<()> {
     assert_eq!(list_worktrees(ctx)?.len(), 1);
     assert!(run_git(&ctx.repo_root, &["branch", "--list", "cage/*"])?.is_empty());
     assert!(list_metadata(ctx)?.is_empty());
-    assert!(fs::read_dir(&ctx.worktrees_dir)?.next().is_none());
+    if ctx.worktrees_dir.try_exists()? {
+        assert!(fs::read_dir(&ctx.worktrees_dir)?.next().is_none());
+    }
     Ok(())
 }
 
@@ -83,8 +101,12 @@ fn hydration() -> Result<()> {
     fs::create_dir(root.join("node_modules"))?;
     let tree = create_worktree(&ctx, "alpha", Some("HEAD"))?;
     assert_eq!(current_branch(&tree)?, "cage/alpha");
-    assert_eq!(discover(&tree)?.git_common_dir, ctx.git_common_dir);
-    let config = CageConfig::default();
+    let mut config = CageConfig::default();
+    let empty = hydrate_worktree(root, &tree, &config, 0)?;
+    assert!(empty.copied.is_empty() && empty.symlinked.is_empty());
+    assert!(!tree.join(".env").exists() && !tree.join("node_modules").exists());
+    config.hydrate.copy.push(".env".into());
+    config.hydrate.symlink.push("node_modules".into());
     let report = hydrate_worktree(root, &tree, &config, 0)?;
     assert!(report.port >= config.base_port);
     assert_eq!(report.copied, [Path::new(".env")]);
@@ -106,17 +128,7 @@ fn changes_metadata_and_cleanup() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let root = &ctx.repo_root;
-    let tree = create_worktree(&ctx, "alpha", None)?;
-    save_metadata(
-        &ctx,
-        &WorktreeMetadata {
-            id: "alpha".into(),
-            branch: branch_name("alpha"),
-            path: tree.clone(),
-            port: 4000,
-            agent: None,
-        },
-    )?;
+    let tree = create_task(&ctx, "alpha")?;
     assert_eq!(list_metadata(&ctx)?.len(), 1);
     assert_eq!(load_metadata(&ctx, "alpha")?.unwrap().path, tree);
     fs::write(tree.join("tracked"), "updated\n")?;
@@ -138,7 +150,10 @@ fn changes_metadata_and_cleanup() -> Result<()> {
             deletions: 1
         }
     );
-    assert!(remove_worktree(&ctx, "alpha", false).is_err());
+    assert!(remove_worktree(&ctx, "alpha", false)
+        .unwrap_err()
+        .to_string()
+        .contains("--force"));
     assert!(tree.exists());
     create_worktree(&ctx, "beta", None)?;
     run_git(root, &["branch", "cage/orphan"])?;
@@ -196,4 +211,144 @@ copy = [".."]
     create_worktree(&ctx, "valid", None)?;
     assert!(repo.cage(&["clean", "--id", "valid"])?.contains("valid"));
     assert_clean(&ctx)
+}
+
+#[test]
+fn discovery_uses_main_root_and_rejects_nested_cage() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let linked = repo.0.join("linked checkout");
+    run_git(
+        &repo.0,
+        &["worktree", "add", "-b", "user", linked.to_str().unwrap()],
+    )?;
+    let from_linked = discover(&linked)?;
+    assert_eq!(from_linked.repo_root, ctx.repo_root);
+    assert_eq!(from_linked.git_common_dir, ctx.git_common_dir);
+    assert_eq!(from_linked.worktrees_dir, ctx.worktrees_dir);
+    let task = create_worktree(&ctx, "inside", None)?;
+    let sub = task.join("nested");
+    fs::create_dir(&sub)?;
+    for dir in [&task, &sub, &ctx.worktrees_dir] {
+        let message = discover(dir).unwrap_err().to_string();
+        assert!(
+            message.contains("main repository")
+                && message.contains(&ctx.repo_root.display().to_string()),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_refuses_unmerged_tasks_before_removing_checkout() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "unmerged")?;
+    fs::write(tree.join("tracked"), "valuable")?;
+    run_git(&tree, &["commit", "--no-gpg-sign", "-am", "task work"])?;
+    for args in [vec!["clean", "--id", "unmerged"], vec!["clean"]] {
+        let error = repo.cage(&args).unwrap_err().to_string();
+        assert!(error.contains("--force"), "{error}");
+        assert_eq!(current_branch(&tree)?, "cage/unmerged");
+        assert_eq!(fs::read(tree.join("tracked"))?, b"valuable");
+        assert!(load_metadata(&ctx, "unmerged")?.is_some());
+    }
+    repo.cage(&["clean", "--force"])?;
+    assert_clean(&ctx)
+}
+
+#[test]
+fn absolute_missing_binary_leaves_no_tasks() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_cage"))
+        .current_dir(&repo.0)
+        .args([
+            "run",
+            "--no-tui",
+            "--name",
+            "missing-bin",
+            "--",
+            "/nonexistent/cage-binary-xyz",
+        ])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("cage-binary-xyz"), "{stderr}");
+    assert_clean(&ctx)
+}
+
+#[test]
+fn missing_relative_program_rolls_back_after_hydration() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let program = Path::new(".").join("cage-missing-program");
+    let output = Command::new(env!("CARGO_BIN_EXE_cage"))
+        .current_dir(&repo.0)
+        .args(["run", "--no-tui", "--name", "relative", "--"])
+        .arg(program)
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("cage-missing-program"), "{stderr}");
+    assert_clean(&ctx)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    for (name, command) in [("nonzero", "exit 7"), ("verify", "exit 0")] {
+        let failed = repo.cage(&[
+            "run", "--no-tui", "--name", name, "--verify", "exit 5", "--", "sh", "-c", command,
+        ]);
+        let message = failed.unwrap_err().to_string();
+        let expected = if name == "verify" {
+            "Verify failed with exit code 5"
+        } else {
+            "exited with code 7"
+        };
+        assert!(message.contains(expected), "{message}");
+        let task = load_metadata(&ctx, name)?.unwrap();
+        assert_eq!(current_branch(&task.path)?, branch_name(name));
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_all_checks_for_dirty_tasks_before_removing_any() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let first = create_task(&ctx, "alpha")?;
+    let second = create_task(&ctx, "beta")?;
+    fs::write(second.join("draft"), "keep")?;
+    let error = repo.cage(&["clean"]).unwrap_err().to_string();
+    assert!(error.contains("--force"), "{error}");
+    assert_eq!(current_branch(&first)?, "cage/alpha");
+    assert_eq!(fs::read(second.join("draft"))?, b"keep");
+    repo.cage(&["clean", "--id", "beta", "--force"])?;
+    repo.cage(&["clean"])?;
+    assert_clean(&ctx)
+}
+
+#[test]
+fn clean_keeps_checkout_when_upstream_would_reject_branch_deletion() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    run_git(&repo.0, &["branch", "behind"])?;
+    run_git(
+        &repo.0,
+        &["commit", "--no-gpg-sign", "--allow-empty", "-m", "advance"],
+    )?;
+    let tree = create_task(&ctx, "alpha")?;
+    run_git(&tree, &["branch", "--set-upstream-to=behind"])?;
+    let error = repo
+        .cage(&["clean", "--id", "alpha"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--force"), "{error}");
+    assert_eq!(current_branch(&tree)?, "cage/alpha");
+    Ok(())
 }

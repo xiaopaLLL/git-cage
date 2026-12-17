@@ -28,7 +28,11 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
     OpenTask(TaskId),
-    AcceptTask { task_id: TaskId, squash: bool },
+    AcceptTask {
+        task_id: TaskId,
+        squash: bool,
+        prune_others: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,9 +439,15 @@ fn dashboard_loop(
                             continue;
                         }
                         UiEffect::OpenTask(id) => DashboardAction::OpenTask(id),
-                        UiEffect::AcceptTask { task_id, squash } => {
-                            DashboardAction::AcceptTask { task_id, squash }
-                        }
+                        UiEffect::AcceptTask {
+                            task_id,
+                            squash,
+                            prune_others,
+                        } => DashboardAction::AcceptTask {
+                            task_id,
+                            squash,
+                            prune_others,
+                        },
                     };
                     actions.start(action, session.manager, &event_tx, &mut state)?;
                     break;
@@ -469,6 +479,7 @@ mod tests {
         let action = DashboardAction::AcceptTask {
             task_id: "idle".into(),
             squash: true,
+            prune_others: true,
         };
         actions.start(action.clone(), &mut manager, &tx, &mut state)?;
         let stop = incoming.try_recv()?;

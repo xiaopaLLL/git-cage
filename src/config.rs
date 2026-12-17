@@ -54,20 +54,11 @@ pub struct CustomAdapterConfig {
     pub rw_config_dirs: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HydrateConfig {
     pub copy: Vec<PathBuf>,
     pub symlink: Vec<PathBuf>,
-}
-
-impl Default for HydrateConfig {
-    fn default() -> Self {
-        Self {
-            copy: vec![".env".into(), ".env.local".into()],
-            symlink: vec!["node_modules".into(), ".venv".into(), "target".into()],
-        }
-    }
 }
 
 impl CageConfig {
@@ -82,8 +73,34 @@ impl CageConfig {
 
     pub fn write_default_template(repo_root: &Path) -> Result<PathBuf> {
         let path = repo_root.join(".cage.toml");
-        let template =
-            toml::to_string_pretty(&Self::default()).context("Serializing default config")?;
+        let template = r#"# First port to try when assigning CAGE_PORT to a task.
+base_port = 4000
+
+# Run this check after a task succeeds. Override it with --verify.
+# verify = "cargo test"
+
+[hydrate]
+# To copy local files, replace the next line with copy = [".env"].
+# Ensure sensitive files such as .env are in .gitignore before opting in.
+copy = []
+
+# To share read-only assets, use symlink = ["assets"].
+# Landlock keeps targets outside the worktree read-only. Avoid linking
+# target or node_modules if your tools need to write into them.
+symlink = []
+
+[sandbox]
+# Grant additional write access only to directories the task needs.
+# extra_rw_paths = ["shared-cache"]
+# disable = false
+
+# Define a custom agent under [adapters.<name>] and run it with --agent local.
+# [adapters.local]
+# program = "my-agent"
+# args = ["run"]
+# auto_approve_args = []
+# rw_config_dirs = []
+"#;
         match fs::File::create_new(&path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists && path.is_file() => (),
             result => result
@@ -106,15 +123,14 @@ mod tests {
         assert_eq!(CageConfig::load(&repo.0)?.base_port, 4000);
         let path = CageConfig::write_default_template(&repo.0)?;
         let config = CageConfig::load(&repo.0)?;
-        assert_eq!(
-            config.hydrate.copy,
-            [PathBuf::from(".env"), ".env.local".into()]
-        );
+        assert!(config.hydrate.copy.is_empty());
+        assert!(config.hydrate.symlink.is_empty());
+        assert_eq!(config.base_port, 4000);
         fs::write(
             &path,
             r#"base_port = 8000
 [hydrate]
-copy = []
+copy = ["local"]
 [sandbox]
 disable = true
 [adapters.local]
@@ -124,8 +140,8 @@ program = "echo"
         CageConfig::write_default_template(&repo.0)?;
         let config = CageConfig::load(&repo.0)?;
         assert_eq!(config.base_port, 8000);
-        assert!(config.hydrate.copy.is_empty());
-        assert_eq!(config.hydrate.symlink, HydrateConfig::default().symlink);
+        assert_eq!(config.hydrate.copy, [PathBuf::from("local")]);
+        assert!(config.hydrate.symlink.is_empty());
         assert!(config.sandbox.disable);
         assert_eq!(config.adapters["local"].program, "echo");
         fs::write(path, "base_port = -1")?;

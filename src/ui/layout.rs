@@ -197,18 +197,28 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
 
     if state.modal == ModalState::VerifyLog {
         verify_log(frame, state, tasks);
-    } else if let ModalState::ConfirmAccept { task_id } = &state.modal {
+    } else if let ModalState::ConfirmAccept {
+        task_id,
+        prune_others,
+    } = &state.modal
+    {
+        let prune = if *prune_others { "yes" } else { "no" };
+        let warning = if *prune_others {
+            " Stops all tasks and removes all cage worktrees "
+        } else {
+            " Stops all tasks and removes only the accepted worktree "
+        };
         let popup = frame
             .area()
-            .centered(Constraint::Length(64), Constraint::Length(7));
+            .centered(Constraint::Length(64), Constraint::Length(9));
         frame.render_widget(Clear, popup);
         frame.render_widget(
             Paragraph::new(format!(
-                "Accept task {task_id} into main branch?\n\nm / Enter  Merge     s  Squash merge     n / Esc  Cancel"
+                "Accept task {task_id} into main branch?\n\n[p] Prune other tasks: {prune}\n\nm / Enter  Merge     s  Squash merge     n / Esc  Cancel"
             ))
             .centered()
             .wrap(Wrap { trim: true })
-            .block(Block::bordered().title(" Accept ").title_bottom(" Stops all tasks and cleans all cage worktrees ").border_style(Color::Yellow)),
+            .block(Block::bordered().title(" Accept ").title_bottom(warning).border_style(Color::Yellow)),
             popup,
         );
     } else if state.modal == ModalState::ConfirmQuit {
@@ -308,20 +318,24 @@ mod tests {
         let repo = TempRepo::new()?;
         let manager = dashboard_tasks(&repo)?;
         let mut state = AppState::new(SandboxTier::Disabled);
-        state.modal = ModalState::ConfirmAccept {
-            task_id: "idle".into(),
-        };
         let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
-        terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(screen.contains("Accept task idle into main branch?"));
-        assert!(screen.contains("m / Enter  Merge     s  Squash merge     n / Esc  Cancel"));
+        for (prune_others, label) in [(false, "no"), (true, "yes")] {
+            state.modal = ModalState::ConfirmAccept {
+                task_id: "idle".into(),
+                prune_others,
+            };
+            terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(screen.contains(&format!("[p] Prune other tasks: {label}")));
+            assert!(screen.contains("Accept task idle into main branch?"));
+            assert!(screen.contains("m / Enter  Merge     s  Squash merge     n / Esc  Cancel"));
+        }
         Ok(())
     }
 

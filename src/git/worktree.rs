@@ -1,7 +1,8 @@
 use super::{
-    check_directory, current_branch, diff::status_porcelain, init_cage_dir, run_git, RepoContext,
+    attached_branch, check_directory, current_branch, diff::status_porcelain, git_output,
+    init_cage_dir, resolve_git_dir, run_git, RepoContext,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -17,6 +18,8 @@ pub struct WorktreeMetadata {
     pub path: PathBuf,
     pub port: u16,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub hydrated_copies: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,10 +72,12 @@ pub fn accept_worktree(
     id: &str,
     squash: bool,
     keep: bool,
+    prune_others: bool,
 ) -> Result<AcceptReport> {
     let id = sanitize_id(id);
     let branch = branch_name(&id);
     let root = &ctx.repo_root;
+    let target_branch = attached_branch(root)?;
     run_git(
         root,
         &[
@@ -83,7 +88,10 @@ pub fn accept_worktree(
         ],
     )
     .with_context(|| format!("Cannot find task branch {branch}"))?;
-    let path = task_path(ctx, &id)?;
+    let (path, copies) = match load_metadata(ctx, &id)? {
+        Some(meta) => (meta.path, meta.hydrated_copies),
+        None => (ctx.worktrees_dir.join(&id), Vec::new()),
+    };
     ensure!(
         status_porcelain(root)?.is_empty(),
         "Main repository has uncommitted changes; commit or stash them before accepting a cage task"
@@ -93,39 +101,35 @@ pub fn accept_worktree(
     if path.try_exists().context("Checking task worktree")? {
         // Stale metadata or a branch switch must never snapshot another checkout.
         ensure!(
-            super::discover(&path)?.git_common_dir == ctx.git_common_dir
+            resolve_git_dir(&path, "--git-common-dir")? == ctx.git_common_dir
                 && current_branch(&path)? == branch,
             "Expected {branch} to be checked out at {}",
             path.display()
         );
-        if !status_porcelain(&path)?.is_empty() {
-            run_git(&path, &["add", "-A"])?;
-            run_git(
-                &path,
-                &["commit", "-m", &format!("cage: snapshot changes from {id}")],
-            )?;
-            auto_committed = true;
-        }
+        auto_committed = snapshot(&path, &id, &copies)?;
     }
 
-    let target_branch = current_branch(root)?;
     if squash {
-        run_git(root, &["merge", "--squash", &branch])?;
-        ensure!(
-            !super::git_output(root, &["diff", "--cached", "--name-only", "-z"])?.is_empty(),
-            "No changes to merge from {branch}"
+        let git_dir = resolve_git_dir(root, "--git-dir")?;
+        if let Err(error) = squash_merge(root, &branch, &id) {
+            rollback_squash(ctx, &git_dir)
+                .with_context(|| format!("Squash failed ({error:#}) and rollback failed"))?;
+            return Err(error.context("Squash merge aborted. Restored the main checkout"));
+        }
+    } else if let Err(error) = git_output(root, &["merge", "--no-edit", &branch]) {
+        rollback_merge(root)
+            .with_context(|| format!("Merge failed ({error:#}) and rollback failed"))?;
+        return Err(
+            error.context("Merge failed or conflicted. Merge aborted and main checkout restored")
         );
-        run_git(
-            root,
-            &["commit", "-m", &format!("cage: accept {id} (squash)")],
-        )?;
-    } else {
-        run_git(root, &["merge", "--no-edit", &branch])?;
     }
     let cleaned = if keep {
         Vec::new()
-    } else {
+    } else if prune_others {
         clean_all(ctx, true)?
+    } else {
+        remove_worktree(ctx, &id, true)?;
+        vec![id.clone()]
     };
     Ok(AcceptReport {
         id,
@@ -135,6 +139,119 @@ pub fn accept_worktree(
         auto_committed,
         cleaned,
     })
+}
+
+fn sensitive_file(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".env" | "id_rsa" | "id_ed25519" | "id_ecdsa" | ".npmrc" | ".pypirc" | "credentials.json"
+    ) || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn staged_paths(path: &Path) -> Result<Vec<u8>> {
+    git_output(
+        path,
+        &["diff", "--cached", "--no-renames", "--name-only", "-z"],
+    )
+}
+
+fn snapshot(path: &Path, id: &str, copies: &[PathBuf]) -> Result<bool> {
+    let copies: Vec<_> = copies
+        .iter()
+        .map(|copy| copy.strip_prefix(".").unwrap_or(copy))
+        .collect();
+    let hydrated = |file: &Path| copies.iter().any(|copy| file.starts_with(copy));
+    let mut changes = status_porcelain(path)?;
+    changes.retain(|entry| !hydrated(&entry.path));
+    let sensitive: Vec<_> = changes
+        .iter()
+        .filter(|entry| entry.code == "??" && sensitive_file(&entry.path))
+        .map(|entry| entry.path.display().to_string())
+        .collect();
+    if !sensitive.is_empty() {
+        bail!("Refusing to auto-commit sensitive files: {}. Remove them, commit them explicitly, or add them to .gitignore", sensitive.join(", "));
+    }
+    // Staged deletions are already absent from the index and cannot be added again.
+    let to_add = changes
+        .iter()
+        .filter(|entry| entry.code != "D ")
+        .map(|entry| git_path(&entry.path))
+        .collect::<Result<Vec<_>>>()?;
+    if !to_add.is_empty() {
+        let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
+        args.extend(to_add);
+        git_output(path, &args)?;
+    }
+
+    // Limit the commit too: a hydrated file might already be staged by the task.
+    let staged = staged_paths(path)?;
+    let mut files = std::str::from_utf8(&staged)
+        .context("Staged paths are not UTF-8")?
+        .split_terminator('\0')
+        .filter(|file| !hydrated(Path::new(file)))
+        .peekable();
+    if files.peek().is_none() {
+        return Ok(false);
+    }
+    let message = format!("cage: snapshot changes from {id}");
+    let mut commit = vec![
+        "--literal-pathspecs",
+        "commit",
+        "--only",
+        "-m",
+        &message,
+        "--",
+    ];
+    commit.extend(files);
+    git_output(path, &commit)?;
+    Ok(true)
+}
+
+fn squash_merge(root: &Path, branch: &str, id: &str) -> Result<()> {
+    git_output(root, &["merge", "--squash", branch])?;
+    ensure!(
+        !staged_paths(root)?.is_empty(),
+        "No changes to merge from {branch}"
+    );
+    git_output(
+        root,
+        &["commit", "-m", &format!("cage: accept {id} (squash)")],
+    )?;
+    Ok(())
+}
+
+fn rollback_squash(ctx: &RepoContext, git_dir: &Path) -> Result<()> {
+    git_output(&ctx.repo_root, &["reset", "--hard", "HEAD"])?;
+    for dir in [git_dir, &ctx.git_common_dir] {
+        let msg = dir.join("SQUASH_MSG");
+        match fs::remove_file(&msg) {
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            result => result.with_context(|| format!("Removing {}", msg.display()))?,
+        }
+    }
+    ensure!(
+        status_porcelain(&ctx.repo_root)?.is_empty(),
+        "Main checkout still has changes after squash reset"
+    );
+    Ok(())
+}
+
+fn rollback_merge(root: &Path) -> Result<()> {
+    if git_output(root, &["merge", "--abort"]).is_err() || !status_porcelain(root)?.is_empty() {
+        git_output(root, &["reset", "--merge"])?;
+    }
+    ensure!(
+        status_porcelain(root)?.is_empty(),
+        "Main checkout still has changes after abort"
+    );
+    Ok(())
 }
 
 fn git_path(path: &Path) -> Result<&str> {
@@ -184,10 +301,20 @@ fn remove_checkout(ctx: &RepoContext, path: &Path, force: bool) -> Result<()> {
         args.push("--force");
     }
     args.extend(["--", git_path(path)?]);
-    run_git(&ctx.repo_root, &args)?;
-    if path
-        .try_exists()
-        .context("Checking for leftover worktree")?
+    git_output(&ctx.repo_root, &args).with_context(|| {
+        if force {
+            format!("Removing worktree {}", path.display())
+        } else {
+            format!(
+                "Cannot remove {}. Commit changes or use --force to discard them",
+                path.display()
+            )
+        }
+    })?;
+    if force
+        && path
+            .try_exists()
+            .context("Checking for leftover worktree")?
     {
         fs::remove_dir_all(path).with_context(|| format!("Removing {}", path.display()))?;
     }
@@ -206,8 +333,38 @@ fn cage_branches(ctx: &RepoContext) -> Result<Vec<String>> {
     Ok(refs.lines().map(String::from).collect())
 }
 
-fn delete_branch(ctx: &RepoContext, branch: &str) -> Result<()> {
-    run_git(&ctx.repo_root, &["branch", "-D", "--", branch])?;
+fn ensure_merged(ctx: &RepoContext, branch: &str) -> Result<()> {
+    let root = &ctx.repo_root;
+    let reference = format!("refs/heads/{branch}");
+    let check = |target: &str| {
+        git_output(root, &["merge-base", "--is-ancestor", &reference, target])
+            .with_context(|| format!("Branch {branch} is not merged into {target}. Merge it first or use --force to discard it"))
+    };
+    check("HEAD")?;
+    // branch -d checks a configured upstream instead of HEAD when it resolves.
+    if let Ok(upstream) = run_git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            &format!("{branch}@{{upstream}}"),
+        ],
+    ) {
+        check(&upstream)?;
+    }
+    Ok(())
+}
+
+fn delete_branch(ctx: &RepoContext, branch: &str, force: bool) -> Result<()> {
+    let flag = if force { "-D" } else { "-d" };
+    git_output(&ctx.repo_root, &["branch", flag, "--", branch]).with_context(|| {
+        if force {
+            format!("Deleting branch {branch}")
+        } else {
+            format!("Cannot safely delete {branch}. Use --force to discard unmerged work")
+        }
+    })?;
     Ok(())
 }
 
@@ -215,11 +372,15 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
     validate_id(id)?;
     check_directory(&ctx.cage_dir)?;
     check_directory(&ctx.worktrees_dir)?;
+    let branch = branch_name(id);
+    let exists = cage_branches(ctx)?.contains(&branch);
+    if exists && !force {
+        ensure_merged(ctx, &branch)?;
+    }
     remove_checkout(ctx, &ctx.worktrees_dir.join(id), force)?;
     run_git(&ctx.repo_root, &["worktree", "prune"])?;
-    let branch = branch_name(id);
-    if cage_branches(ctx)?.contains(&branch) {
-        delete_branch(ctx, &branch)?;
+    if exists {
+        delete_branch(ctx, &branch, force)?;
     }
     let path = metadata_path(ctx, id)?;
     match fs::remove_file(path) {
@@ -231,24 +392,42 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
 pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
     check_directory(&ctx.cage_dir)?;
     check_directory(&ctx.worktrees_dir)?;
-    let mut cleaned = BTreeSet::new();
-    for entry in list_worktrees(ctx)? {
-        if entry.path.parent() == Some(&ctx.worktrees_dir) {
-            remove_checkout(ctx, &entry.path, force)?;
-            cleaned.insert(
-                entry
-                    .path
-                    .file_name()
-                    .context("Missing worktree id")?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+    let branches = cage_branches(ctx)?;
+    let tasks: Vec<_> = list_worktrees(ctx)?
+        .into_iter()
+        .filter(|entry| entry.path.parent() == Some(&ctx.worktrees_dir))
+        .collect();
+    if !force {
+        for branch in &branches {
+            ensure_merged(ctx, branch)?;
+        }
+        for task in &tasks {
+            check_directory(&task.path)?;
+            if task.path.try_exists().context("Checking worktree path")? {
+                ensure!(
+                    status_porcelain(&task.path)?.is_empty(),
+                    "Worktree {} has changes. Commit them or use --force to discard them",
+                    task.path.display()
+                );
+            }
         }
     }
+    let mut cleaned = BTreeSet::new();
+    for entry in tasks {
+        remove_checkout(ctx, &entry.path, force)?;
+        cleaned.insert(
+            entry
+                .path
+                .file_name()
+                .context("Missing worktree id")?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     run_git(&ctx.repo_root, &["worktree", "prune"])?;
-    for branch in cage_branches(ctx)? {
+    for branch in branches {
         if let Some(id) = branch.strip_prefix("cage/") {
-            delete_branch(ctx, &branch)?;
+            delete_branch(ctx, &branch, force)?;
             cleaned.insert(id.to_owned());
         }
     }

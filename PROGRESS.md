@@ -29,3 +29,12 @@
 - Authored cross-linked `README.md` and `README_ZH.md` + `LICENSE` (MIT).
 - Added `.github/workflows/ci.yml` (Linux/macOS/Windows) and `.github/workflows/release.yml` (4-target release packaging + SHA256 checksums + GitHub Releases).
 - Verified `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (51/51 passed), and `cargo build --release --locked` (`target/release/cage`, 3.3 MB).
+
+### M8: Git Workspace Safety, Failure Rollback & Safe Defaults (DONE)
+- **Implemented:**
+  - `src/git/mod.rs`: Added `attached_branch()` rejecting detached HEAD; anchored `discover()` to the main worktree root for linked worktrees while rejecting nested invocations inside `.cage/worktrees/`.
+  - `src/git/worktree.rs`: Refused `accept` on detached HEAD; auto-aborted/reset failed merge & squash conflicts to clean pre-merge state; changed `accept` default cleanup to winner-only (`--prune-others` to clear remaining tasks, `--keep` to preserve all); changed `clean` default to safe worktree/branch removal (`git branch -d` + pre-check before removing checkout, `--force` for destructive cleanup); tracked `hydrated_copies` in `WorktreeMetadata`, excluded hydrated copies from snapshots, and blocked auto-commit of untracked sensitive files (`.env*`, `*.pem`, `*.key`, `id_rsa`, etc.).
+  - `src/config.rs`: Safe empty defaults for `hydrate.copy` and `hydrate.symlink` with commented `.cage.toml` template warnings.
+  - `src/cli.rs` & `src/ui/*`: Added `--prune-others` CLI flag and TUI `p` toggle in `ConfirmAccept`; added startup failure rollback for `cage run` (while keeping failed runs/verifications for inspection).
+  - Updated & expanded `tests/worktree_flow.rs` (12 tests) and `tests/race_accept_open.rs` (15 tests).
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (66 passed, 0 failed).

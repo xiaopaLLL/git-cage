@@ -39,22 +39,48 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(stdout.trim().to_owned())
 }
 
+fn resolve_git_dir(cwd: &Path, flag: &str) -> Result<PathBuf> {
+    let path = cwd.join(run_git(cwd, &["rev-parse", flag])?);
+    path.canonicalize()
+        .with_context(|| format!("Resolving {}", path.display()))
+}
+
 pub fn discover(start_dir: &Path) -> Result<RepoContext> {
-    let resolve = |flag: &str| {
-        let path = start_dir.join(run_git(start_dir, &["rev-parse", flag])?);
-        path.canonicalize()
-            .with_context(|| format!("Resolving {}", path.display()))
+    let current_toplevel = resolve_git_dir(start_dir, "--show-toplevel")?;
+    let git_common_dir = resolve_git_dir(start_dir, "--git-common-dir")?;
+    let listing = run_git(start_dir, &["worktree", "list", "--porcelain"])?;
+    let repo_root = if listing.is_empty() {
+        current_toplevel.clone()
+    } else {
+        let main = listing
+            .lines()
+            .find_map(|field| field.strip_prefix("worktree "))
+            .context("Missing main worktree in git worktree list")?;
+        Path::new(main)
+            .canonicalize()
+            .with_context(|| format!("Resolving main worktree {main}"))?
     };
-    let repo_root = resolve("--show-toplevel")?;
-    let git_common_dir = resolve("--git-common-dir")?;
     let cage_dir = repo_root.join(".cage");
     let worktrees_dir = cage_dir.join("worktrees");
+    let start = start_dir
+        .canonicalize()
+        .context("Resolving cage starting directory")?;
+    ensure!(
+        !start.starts_with(&worktrees_dir) && !current_toplevel.starts_with(&worktrees_dir),
+        "Cannot run cage inside a cage worktree. Run cage from the main repository at {}",
+        repo_root.display()
+    );
     Ok(RepoContext {
         repo_root,
         git_common_dir,
         cage_dir,
         worktrees_dir,
     })
+}
+
+pub fn attached_branch(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["symbolic-ref", "--short", "HEAD"])
+        .context("Main repository is in detached HEAD state. Check out a branch before accepting a cage task")
 }
 
 pub fn current_branch(repo_root: &Path) -> Result<String> {

@@ -443,6 +443,7 @@ pub(crate) mod test_support {
             agent: None,
             path: repo.0.clone(),
             port: 4001,
+            hydrated_copies: Vec::new(),
         });
         let parser = manager.tasks()[0].parser().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -114,7 +114,7 @@ pub enum Commands {
         #[arg(long)]
         with: Option<String>,
     },
-    /// Merge a task branch and remove all cage tasks unless --keep is set.
+    /// Merge a task and remove only its worktree and branch by default.
     Accept {
         /// Task ID to merge into the current branch.
         id: String,
@@ -124,13 +124,16 @@ pub enum Commands {
         /// Keep all task worktrees and branches after merging.
         #[arg(long)]
         keep: bool,
+        /// Also discard all other tasks, including uncommitted changes.
+        #[arg(long, conflicts_with = "keep")]
+        prune_others: bool,
     },
     /// Remove worktrees and branches for one task or all cage tasks.
     Clean {
         /// Remove only this task (default: all tasks).
         #[arg(long)]
         id: Option<String>,
-        /// Discard uncommitted changes and untracked files during removal.
+        /// Discard unmerged branches, uncommitted changes and untracked files.
         #[arg(long)]
         force: bool,
     },
@@ -200,12 +203,20 @@ pub fn run_cli() -> Result<()> {
             )?;
             let driver = create_driver(policy.disabled);
             if no_tui {
-                run_headless(spec, driver.as_ref(), &policy)?;
+                run_headless(&ctx, spec, driver.as_ref(), &policy)?;
             } else {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone());
-                manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
-                dashboard(&ctx, &mut manager, rx, tx, driver.tier())?;
+                let id = spec.id.clone();
+                let error = match manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy) {
+                    Err(error) => error,
+                    Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
+                        Err(error) if error.is::<ui::DashboardStartup>() => error,
+                        result => return result,
+                    },
+                };
+                manager.terminate_all();
+                return Err(rollback_startup(&ctx, &id, error));
             }
         }
         Commands::Race {
@@ -230,9 +241,14 @@ pub fn run_cli() -> Result<()> {
             let ctx = git::discover(Path::new("."))?;
             println!("{}", open_task(&ctx, &id, with.as_deref())?);
         }
-        Commands::Accept { id, squash, keep } => {
+        Commands::Accept {
+            id,
+            squash,
+            keep,
+            prune_others,
+        } => {
             let ctx = git::discover(Path::new("."))?;
-            println!("{}", accept_task(&ctx, &id, squash, keep)?);
+            println!("{}", accept_task(&ctx, &id, squash, keep, prune_others)?);
         }
     }
     Ok(())
@@ -245,8 +261,14 @@ fn open_task(ctx: &RepoContext, id: &str, preferred: Option<&str>) -> Result<Str
     Ok(format!("Opened {id} in {editor} ({})", path.display()))
 }
 
-fn accept_task(ctx: &RepoContext, id: &str, squash: bool, keep: bool) -> Result<String> {
-    let report = worktree::accept_worktree(ctx, id, squash, keep)?;
+fn accept_task(
+    ctx: &RepoContext,
+    id: &str,
+    squash: bool,
+    keep: bool,
+    prune_others: bool,
+) -> Result<String> {
+    let report = worktree::accept_worktree(ctx, id, squash, keep, prune_others)?;
     Ok(format!(
         "Merged {} -> {} (squashed={}, auto-committed={}, cleaned={} tasks)",
         report.branch,
@@ -269,9 +291,13 @@ fn dashboard(
     let mut radar = start_radar().context(ui::DashboardStartup)?;
     let mut on_action = |action| match action {
         DashboardAction::OpenTask(id) => open_task(ctx, &id, None).map(ActionOutcome::Message),
-        DashboardAction::AcceptTask { task_id, squash } => {
+        DashboardAction::AcceptTask {
+            task_id,
+            squash,
+            prune_others,
+        } => {
             radar.stop();
-            let result = accept_task(ctx, &task_id, squash, false);
+            let result = accept_task(ctx, &task_id, squash, false, prune_others);
             if result.is_err() {
                 radar = start_radar()?;
             }
@@ -425,6 +451,12 @@ fn prepare_task(
     let adapter = adapter::resolve_adapter(agent, passthrough, &config)?;
     let disabled = no_sandbox || config.sandbox.disable;
     let command = adapter.build_command(prompt, !disabled, passthrough)?;
+    // Check absolute programs before creating anything. Relative paths can
+    // depend on files that only exist in the hydrated task checkout.
+    let absolute = Path::new(&command.program).is_absolute();
+    if absolute {
+        check_executable(&command, &ctx.repo_root)?;
+    }
     let id = match name {
         Some(raw) => worktree::sanitize_id(raw),
         None => {
@@ -443,8 +475,19 @@ fn prepare_task(
         Some(adapter.id()),
         worktree::list_metadata(ctx)?.len(),
     )?;
-    let policy = sandbox_policy(ctx, &task, &config, &command, disabled)?;
+    let rollback = |error| rollback_startup(ctx, &id, error);
+    if !absolute {
+        check_executable(&command, &task.path).map_err(rollback)?;
+    }
+    let policy = sandbox_policy(ctx, &task, &config, &command, disabled).map_err(rollback)?;
     Ok((task_spec(task, command, verify.or(config.verify)), policy))
+}
+
+// A sandbox wrapper can start successfully even when the target is missing.
+fn check_executable(command: &adapter::CommandSpec, cwd: &Path) -> Result<()> {
+    which::which_in(&command.program, std::env::var_os("PATH"), cwd)
+        .with_context(|| format!("Cannot find executable {}", command.program))?;
+    Ok(())
 }
 
 fn task_spec(
@@ -499,7 +542,12 @@ fn sandbox_policy(
     })
 }
 
-fn run_headless(spec: TaskSpec, driver: &dyn SandboxDriver, policy: &SandboxPolicy) -> Result<()> {
+fn run_headless(
+    ctx: &RepoContext,
+    spec: TaskSpec,
+    driver: &dyn SandboxDriver,
+    policy: &SandboxPolicy,
+) -> Result<()> {
     let extra_env = spec.verify_env();
     let cfg = PtySpawnConfig {
         command: spec.command,
@@ -508,7 +556,8 @@ fn run_headless(spec: TaskSpec, driver: &dyn SandboxDriver, policy: &SandboxPoli
         rows: spec.rows,
         cols: spec.cols,
     };
-    let (mut worker, guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})?;
+    let (mut worker, guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})
+        .map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let code = worker.wait()?;
     drop(guard);
     let output = worker
@@ -553,17 +602,19 @@ fn spawn(
             path,
             port: report.port,
             agent: agent.map(str::to_owned),
+            hydrated_copies: report.copied.clone(),
         };
         worktree::save_metadata(ctx, &task)?;
         Ok((task, report))
     });
-    if let Err(error) = result {
-        if let Err(cleanup) = worktree::remove_worktree(ctx, id, true) {
-            return Err(error.context(format!("Spawn failed and cleanup failed ({cleanup:#})")));
-        }
-        return Err(error);
+    result.map_err(|error| rollback_startup(ctx, id, error))
+}
+
+fn rollback_startup(ctx: &RepoContext, id: &str, error: anyhow::Error) -> anyhow::Error {
+    match worktree::remove_worktree(ctx, id, true) {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("Could not roll back {id}: {cleanup:#}")),
     }
-    result
 }
 
 #[cfg(all(test, unix))]
@@ -574,6 +625,7 @@ mod tests {
     #[test]
     fn headless_verifies_only_successful_tasks() -> Result<()> {
         let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
         let policy = SandboxPolicy {
             worktree_path: repo.0.clone(),
             repo_root: repo.0.clone(),
@@ -600,7 +652,7 @@ mod tests {
                 rows: 24,
                 cols: 80,
             };
-            run_headless(spec, &DisabledSandboxDriver, &policy)
+            run_headless(&ctx, spec, &DisabledSandboxDriver, &policy)
         };
         run("exit 0", r#"test "$CAGE_TASK_ID" = local && test -d .git"#)?;
         let err = run("exit 0", "echo bad-verify >&2; exit 5").unwrap_err();

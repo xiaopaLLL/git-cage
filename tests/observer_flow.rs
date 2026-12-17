@@ -68,6 +68,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
             agent: None,
             path: create_worktree(&ctx, id, None)?,
             port: 4000,
+            hydrated_copies: Vec::new(),
         });
     }
     let _radar = ConflictRadar::start(manager.worktree_targets(), Duration::from_millis(100), tx)?;

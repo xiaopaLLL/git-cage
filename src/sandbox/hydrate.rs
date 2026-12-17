@@ -185,6 +185,7 @@ mod tests {
         fs::create_dir(repo.0.join("node_modules"))?;
         let mut config = CageConfig::default();
         config.hydrate.copy = vec![nested.clone()];
+        config.hydrate.symlink = vec!["node_modules".into(), "target".into()];
         let report = hydrate_files(&repo.0, &tree, &config, 4000)?;
 
         assert_eq!(fs::read(tree.join(nested).join("file"))?, b"test");
