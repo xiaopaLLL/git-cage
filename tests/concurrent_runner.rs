@@ -44,7 +44,9 @@ impl TempRepo {
                 rw_config_dirs: vec![],
             },
             extra_env: vec![("PREFIX".into(), "received".into())],
+            base_commit: None,
             verify_cmd: None,
+            verify_timeout: Duration::from_secs(300),
             rows: 24,
             cols: 80,
         }

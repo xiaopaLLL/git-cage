@@ -589,6 +589,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "signal-hook",
  "toml",
  "tui-term",
  "vt100",

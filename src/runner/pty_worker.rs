@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone)]
@@ -159,19 +160,46 @@ impl PtyWorker {
         *self.exit_code.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn wait(&mut self) -> Result<i32> {
-        if self.reader.is_none() {
-            return self.try_exit_code().context("Missing PTY exit status");
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+        let start = Instant::now();
+        if self.master.is_some() {
+            match self.finished.recv_timeout(timeout) {
+                Ok(result) => result?,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(error) => return Err(error).context("PTY waiter stopped"),
+            };
+            // Closing ConPTY lets the reader drain the last output and see EOF.
+            self.master.take();
         }
-        let code = self.finished.recv().context("PTY waiter stopped")??;
-        // Closing ConPTY lets the reader drain the last output and see EOF.
-        self.master.take();
+        while self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+        {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+        self.finish().map(Some)
+    }
+
+    pub fn wait(&mut self) -> Result<i32> {
+        if self.master.is_some() {
+            self.finished.recv().context("PTY waiter stopped")??;
+            self.master.take();
+        }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<i32> {
         if let Some(reader) = self.reader.take() {
             reader
                 .join()
                 .map_err(|_| anyhow!("PTY reader panicked"))??;
         }
-        Ok(code)
+        self.try_exit_code().context("Missing PTY exit status")
     }
 
     pub fn kill(&mut self) -> Result<()> {
@@ -263,6 +291,28 @@ mod tests {
         assert_eq!(rx.try_recv()?, 42);
         assert_eq!(worker.try_exit_code(), Some(42));
         assert_eq!(worker.wait()?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn timed_wait_includes_reader_drain() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let (tx, rx) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let cfg = shell(&repo, "echo done", "echo done");
+        let mut worker = PtyWorker::spawn(
+            cfg,
+            move || {
+                let _ = hold.recv_timeout(Duration::from_secs(1));
+            },
+            move |_| {
+                let _ = tx.send(());
+            },
+        )?;
+        rx.recv_timeout(Duration::from_secs(3))?;
+        assert_eq!(worker.wait_timeout(Duration::from_millis(40))?, None);
+        release.send(())?;
+        assert_eq!(worker.wait()?, 0);
         Ok(())
     }
 

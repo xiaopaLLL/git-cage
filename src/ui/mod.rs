@@ -2,7 +2,7 @@ pub mod app;
 pub mod layout;
 
 use crate::{
-    event::{AppEvent, TaskId, VerifyOutcome},
+    event::{AppEvent, TaskId},
     runner::TaskManager,
     sandbox::SandboxTier,
 };
@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use app::{AppState, InputMode, UiEffect};
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -204,110 +204,51 @@ pub fn run_dashboard(
     Ok(())
 }
 
-enum Request {
-    Stop(TaskManager),
-    Action(DashboardAction),
-}
-
-enum Reply {
-    Stopped(TaskManager),
-    Completed(Result<ActionOutcome>),
-}
-
-impl Request {
-    fn execute(self, on_action: &mut dyn FnMut(DashboardAction) -> Result<ActionOutcome>) -> Reply {
-        match self {
-            Self::Stop(mut manager) => {
-                manager.terminate_all();
-                Reply::Stopped(manager)
-            }
-            Self::Action(action) => Reply::Completed(on_action(action)),
-        }
-    }
-}
-
-enum ActionPhase {
-    Idle,
-    Stopping(DashboardAction),
-    WaitingForVerification(DashboardAction),
-    Executing,
-}
-
 struct Actions {
-    requests: mpsc::Sender<Request>,
-    replies: mpsc::Receiver<Reply>,
-    phase: ActionPhase,
+    requests: mpsc::Sender<DashboardAction>,
+    replies: mpsc::Receiver<Result<ActionOutcome>>,
+    executing: bool,
 }
 
 impl Actions {
-    fn new(requests: mpsc::Sender<Request>, replies: mpsc::Receiver<Reply>) -> Self {
-        Self {
-            requests,
-            replies,
-            phase: ActionPhase::Idle,
-        }
-    }
-
-    fn send(&self, request: Request) -> Result<()> {
-        self.requests
-            .send(request)
-            .map_err(|_| anyhow!("Dashboard action handler stopped"))
-    }
-
     fn start(
         &mut self,
         action: DashboardAction,
-        manager: &mut TaskManager,
-        tx: &mpsc::Sender<AppEvent>,
+        manager: &TaskManager,
         state: &mut AppState,
     ) -> Result<()> {
-        match action {
-            DashboardAction::OpenTask(_) => {
-                self.send(Request::Action(action))?;
-                self.phase = ActionPhase::Executing;
-                state.status_message = Some("Opening editor...".into());
+        state.dirty = true;
+        let message = match &action {
+            DashboardAction::OpenTask(_) => "Opening editor...",
+            DashboardAction::AcceptTask {
+                task_id,
+                prune_others,
+                ..
+            } => {
+                if let Some(task) = manager.tasks().iter().find(|task| {
+                    (*prune_others || task.id == *task_id)
+                        && (task.is_running() || task.is_verifying())
+                }) {
+                    state.status_message = Some(format!(
+                        "Task '{}' is still running or verifying. Wait for it to finish before accepting.", task.id
+                    ));
+                    return Ok(());
+                }
+                "Accepting task..."
             }
-            DashboardAction::AcceptTask { .. } => {
-                let tasks = std::mem::replace(manager, TaskManager::new(tx.clone()));
-                self.send(Request::Stop(tasks))?;
-                self.phase = ActionPhase::Stopping(action);
-                state.status_message = Some("Stopping tasks...".into());
-            }
-        }
+        };
+        self.requests
+            .send(action)
+            .map_err(|_| anyhow!("Dashboard action handler stopped"))?;
+        self.executing = true;
+        state.status_message = Some(message.into());
         Ok(())
     }
 
-    fn allow_key(&mut self, key: &KeyEvent, state: &mut AppState) -> bool {
-        match self.phase {
-            ActionPhase::Idle => true,
-            ActionPhase::WaitingForVerification(_) if key.kind == KeyEventKind::Press => {
-                if key.code == KeyCode::Esc {
-                    self.phase = ActionPhase::Idle;
-                    state.status_message = Some("Acceptance cancelled".into());
-                }
-                key.code == KeyCode::Char('q')
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-            }
-            _ => false,
-        }
-    }
-
-    fn poll(&mut self, manager: &mut TaskManager, state: &mut AppState) -> Result<Option<String>> {
+    fn poll(&mut self, state: &mut AppState) -> Result<Option<String>> {
         match self.replies.try_recv() {
-            Ok(Reply::Stopped(tasks)) => {
-                *manager = tasks;
-                let ActionPhase::Stopping(action) =
-                    std::mem::replace(&mut self.phase, ActionPhase::Idle)
-                else {
-                    bail!("Unexpected task shutdown");
-                };
-                self.phase = ActionPhase::WaitingForVerification(action);
-                state.status_message =
-                    Some("Waiting for verification... Esc cancels acceptance".into());
-            }
-            Ok(Reply::Completed(outcome)) => {
-                self.phase = ActionPhase::Idle;
+            Ok(outcome) => {
+                self.executing = false;
                 state.status_message = Some(match outcome {
                     Ok(ActionOutcome::Message(message)) => message,
                     Ok(ActionOutcome::Exit(message)) => return Ok(Some(message)),
@@ -317,18 +258,6 @@ impl Actions {
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => bail!("Dashboard action handler stopped"),
-        }
-        // Verification runs independently of PTY guards and may still hold files.
-        if let ActionPhase::WaitingForVerification(action) = &self.phase {
-            if !manager
-                .tasks()
-                .iter()
-                .any(|task| matches!(task.verify, Some(VerifyOutcome::Running)))
-            {
-                self.send(Request::Action(action.clone()))?;
-                self.phase = ActionPhase::Executing;
-                state.status_message = Some("Accepting task...".into());
-            }
         }
         Ok(None)
     }
@@ -341,10 +270,11 @@ pub fn run_dashboard_with_actions(
     sandbox_tier: SandboxTier,
     on_action: &mut dyn FnMut(DashboardAction) -> Result<ActionOutcome>,
 ) -> Result<Option<String>> {
+    manager.watch_signals().context(DashboardStartup)?;
     // The callback need not be Send. Keep blocking operations on its caller's
     // thread while a scoped thread owns the terminal and polls for replies.
     thread::scope(|scope| {
-        let (requests, incoming) = mpsc::channel::<Request>();
+        let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
         let ui = thread::Builder::new()
             .name("dashboard".into())
@@ -354,12 +284,16 @@ pub fn run_dashboard_with_actions(
                     event_rx,
                     event_tx,
                     sandbox_tier,
-                    Actions::new(requests, replies),
+                    Actions {
+                        requests,
+                        replies,
+                        executing: false,
+                    },
                 )
             })
             .context(DashboardStartup)?;
         for request in incoming {
-            if outgoing.send(request.execute(on_action)).is_err() {
+            if outgoing.send(on_action(request)).is_err() {
                 break;
             }
         }
@@ -384,12 +318,15 @@ fn dashboard_loop(
     };
     let mut state = AppState::new(sandbox_tier);
     let mut terminal = session
-        .start(&mut state, event_tx.clone())
+        .start(&mut state, event_tx)
         .context(DashboardStartup)?;
 
     let interval = Duration::from_millis(33);
     let mut next_frame = Instant::now();
     loop {
+        if session.manager.interrupted() {
+            return Ok(None);
+        }
         if session.input.as_ref().is_some_and(JoinHandle::is_finished) {
             session.stop_input()?;
             bail!("Dashboard input thread stopped");
@@ -397,7 +334,7 @@ fn dashboard_loop(
         if !TERMINAL_ACTIVE.load(Ordering::Acquire) {
             bail!("Terminal restored after a background panic");
         }
-        if let Some(message) = actions.poll(session.manager, &mut state)? {
+        if let Some(message) = actions.poll(&mut state)? {
             return Ok(Some(message));
         }
         if Instant::now() >= next_frame {
@@ -414,17 +351,11 @@ fn dashboard_loop(
             state.dirty = false;
             next_frame = Instant::now() + interval;
         }
-        if matches!(actions.phase, ActionPhase::Stopping(_)) {
-            // Keep queued verifier events until the manager is back.
-            thread::park_timeout(next_frame.saturating_duration_since(Instant::now()));
-            continue;
-        }
         // Drain queued events until the next frame, even under sustained PTY output.
         while Instant::now() < next_frame {
             match event_rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
                 Ok(event) => {
-                    if matches!(&event, AppEvent::Input(Event::Key(key)) if !actions.allow_key(key, &mut state))
-                    {
+                    if actions.executing && matches!(&event, AppEvent::Input(Event::Key(_))) {
                         continue;
                     }
                     let action = match handle_event(&mut state, session.manager, event) {
@@ -449,7 +380,7 @@ fn dashboard_loop(
                             prune_others,
                         },
                     };
-                    actions.start(action, session.manager, &event_tx, &mut state)?;
+                    actions.start(action, session.manager, &mut state)?;
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -464,59 +395,70 @@ fn dashboard_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{git::tests::TempRepo, runner::test_support::dashboard_tasks};
+    use crate::{
+        event::VerifyOutcome, git::tests::TempRepo, runner::test_support::dashboard_tasks,
+    };
 
     #[test]
-    fn accept_waits_for_verification_and_recovers_from_errors() -> Result<()> {
+    fn accept_rejects_active_tasks_and_recovers_from_errors() -> Result<()> {
         let repo = TempRepo::new()?;
         let mut manager = dashboard_tasks(&repo)?;
-        manager.apply_verify_finished("idle", VerifyOutcome::Running);
         let mut state = AppState::new(SandboxTier::Disabled);
-        let (tx, _rx) = mpsc::channel();
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
-        let mut actions = Actions::new(requests, replies);
-        let action = DashboardAction::AcceptTask {
-            task_id: "idle".into(),
-            squash: true,
-            prune_others: true,
+        let mut actions = Actions {
+            requests,
+            replies,
+            executing: false,
         };
-        actions.start(action.clone(), &mut manager, &tx, &mut state)?;
-        let stop = incoming.try_recv()?;
-        outgoing
-            .send(stop.execute(&mut |_| panic!("accepted before shutdown")))
-            .unwrap();
-        assert_eq!(actions.poll(&mut manager, &mut state)?, None);
-        assert!(!manager.any_running());
-        assert!(incoming.try_recv().is_err());
+        let accept = |id: &str, prune| DashboardAction::AcceptTask {
+            task_id: id.into(),
+            squash: true,
+            prune_others: prune,
+        };
+
+        manager.get_mut("idle").unwrap().verify = Some(VerifyOutcome::Running);
+        for action in [
+            accept("live", false),
+            accept("idle", false),
+            accept("idle", true),
+        ] {
+            actions.start(action, &manager, &mut state)?;
+            assert!(!actions.executing);
+            assert!(incoming.try_recv().is_err());
+            assert!(manager.any_running());
+            assert!(state
+                .status_message
+                .as_deref()
+                .unwrap()
+                .contains("running or verifying"));
+        }
         manager.apply_verify_finished(
             "idle",
             VerifyOutcome::Passed {
                 summary: "ok".into(),
             },
         );
-        assert_eq!(actions.poll(&mut manager, &mut state)?, None);
-        assert!(matches!(incoming.try_recv()?, Request::Action(a) if a == action));
-        outgoing
-            .send(Reply::Completed(Err(anyhow!("dirty checkout"))))
-            .unwrap();
-        assert_eq!(actions.poll(&mut manager, &mut state)?, None);
+        actions.start(accept("idle", true), &manager, &mut state)?;
+        assert!(incoming.try_recv().is_err());
+        actions.start(accept("idle", false), &manager, &mut state)?;
+        assert_eq!(incoming.try_recv()?, accept("idle", false));
+        outgoing.send(Err(anyhow!("dirty checkout"))).unwrap();
+        assert_eq!(actions.poll(&mut state)?, None);
         assert_eq!(state.status_message.as_deref(), Some("dirty checkout"));
         actions.start(
             DashboardAction::OpenTask("idle".into()),
-            &mut manager,
-            &tx,
+            &manager,
             &mut state,
         )?;
-        assert!(
-            matches!(incoming.try_recv()?, Request::Action(DashboardAction::OpenTask(id)) if id == "idle")
+        assert_eq!(
+            incoming.try_recv()?,
+            DashboardAction::OpenTask("idle".into())
         );
         outgoing
-            .send(Reply::Completed(Ok(ActionOutcome::Message(
-                "opened".into(),
-            ))))
+            .send(Ok(ActionOutcome::Message("opened".into())))
             .unwrap();
-        assert_eq!(actions.poll(&mut manager, &mut state)?, None);
+        assert_eq!(actions.poll(&mut state)?, None);
         assert_eq!(state.status_message.as_deref(), Some("opened"));
         Ok(())
     }

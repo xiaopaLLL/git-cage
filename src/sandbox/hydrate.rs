@@ -1,6 +1,7 @@
 use crate::config::CageConfig;
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::BTreeSet,
     fs,
     net::TcpListener,
     path::{Component, Path, PathBuf},
@@ -14,19 +15,29 @@ pub struct HydrationReport {
 }
 
 pub fn allocate_port(base_port: u16, offset: u16) -> Result<u16> {
-    let start = base_port.saturating_add(offset);
-    let end = start.saturating_add(500);
-    let mut candidate = start;
-    loop {
+    allocate_port_excluding(base_port.saturating_add(offset), &BTreeSet::new())
+}
+
+pub fn allocate_port_excluding(base_port: u16, excluded: &BTreeSet<u16>) -> Result<u16> {
+    let end = base_port.saturating_add(500);
+    let mut last_error = None;
+    for candidate in base_port..=end {
+        if excluded.contains(&candidate) {
+            continue;
+        }
         match TcpListener::bind(("127.0.0.1", candidate)) {
-            Ok(listener) => return Ok(listener.local_addr().context("Reading bound port")?.port()),
-            Err(error) if candidate == end => {
-                return Err(error)
-                    .with_context(|| format!("Could not bind a loopback port in {start}..={end}"))
+            Ok(listener) => {
+                // Binding port zero asks the OS for an ephemeral port.
+                let port = listener.local_addr().context("Reading bound port")?.port();
+                if !excluded.contains(&port) {
+                    return Ok(port);
+                }
             }
-            Err(_) => candidate += 1,
+            Err(error) => last_error = Some(error),
         }
     }
+    Err(last_error.unwrap_or_else(|| std::io::ErrorKind::AddrInUse.into()))
+        .with_context(|| format!("Could not bind a loopback port in {base_port}..={end}"))
 }
 
 fn validate_path(relative: &Path) -> Result<()> {
@@ -98,9 +109,9 @@ pub fn hydrate_worktree(
     repo_root: &Path,
     worktree_path: &Path,
     config: &CageConfig,
-    slot_index: u16,
+    excluded: &BTreeSet<u16>,
 ) -> Result<HydrationReport> {
-    let port = allocate_port(config.base_port, slot_index)?;
+    let port = allocate_port_excluding(config.base_port, excluded)?;
     hydrate_files(repo_root, worktree_path, config, port)
 }
 

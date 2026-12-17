@@ -2,7 +2,7 @@
 
 use crate::{
     event::{AppEvent, ConflictSnapshot, TaskId},
-    git::diff::changed_files,
+    git::diff::changed_files_since,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -16,11 +16,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn scan_worktrees(worktrees: &[(TaskId, PathBuf)]) -> ConflictSnapshot {
+#[derive(Debug, Clone)]
+pub struct ConflictTarget {
+    pub id: TaskId,
+    pub path: PathBuf,
+    pub base_commit: Option<String>,
+}
+
+pub fn scan_worktrees(worktrees: &[ConflictTarget]) -> ConflictSnapshot {
     let mut snapshot = ConflictSnapshot::default();
     let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
-    for (id, path) in worktrees {
-        let Ok(files) = changed_files(path) else {
+    for target in worktrees {
+        let id = &target.id;
+        let Ok(files) = changed_files_since(&target.path, target.base_commit.as_deref()) else {
             continue;
         };
         snapshot.changed_counts.insert(id.clone(), files.len());
@@ -45,7 +53,7 @@ pub struct ConflictRadar {
 
 impl ConflictRadar {
     pub fn start(
-        worktrees: Vec<(TaskId, PathBuf)>,
+        worktrees: Vec<ConflictTarget>,
         interval: Duration,
         tx: mpsc::Sender<AppEvent>,
     ) -> Result<Self> {
@@ -103,15 +111,23 @@ mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
 
+    fn target(id: &str, path: PathBuf) -> ConflictTarget {
+        ConflictTarget {
+            id: id.into(),
+            path,
+            base_commit: None,
+        }
+    }
+
     #[test]
     fn skips_missing_worktrees_and_orders_unique_owners() -> Result<()> {
         let repo = TempRepo::new()?;
         std::fs::write(repo.0.join("shared"), "edit")?;
         let snapshot = scan_worktrees(&[
-            ("missing".into(), repo.0.join("gone")),
-            ("b".into(), repo.0.clone()),
-            ("a".into(), repo.0.clone()),
-            ("a".into(), repo.0.clone()),
+            target("missing", repo.0.join("gone")),
+            target("b", repo.0.clone()),
+            target("a", repo.0.clone()),
+            target("a", repo.0.clone()),
         ]);
         assert_eq!(snapshot.changed_counts.len(), 2);
         assert_eq!(
@@ -126,7 +142,7 @@ mod tests {
         let repo = TempRepo::new()?;
         let (tx, rx) = mpsc::channel();
         let mut radar = ConflictRadar::start(
-            vec![("a".into(), repo.0.clone())],
+            vec![target("a", repo.0.clone())],
             Duration::from_millis(20),
             tx,
         )?;

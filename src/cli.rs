@@ -10,9 +10,13 @@ use crate::{
         worktree::{self, WorktreeMetadata},
         RepoContext,
     },
-    observer::{conflict::ConflictRadar, verifier::run_verify},
+    observer::{
+        conflict::ConflictRadar,
+        verifier::{run_verify_with_options, DEFAULT_VERIFY_TIMEOUT},
+    },
     runner::{
-        pty_worker::PtySpawnConfig, spawn_sandboxed_worker, TaskManager, TaskSpec, TaskStatus,
+        pty_worker::PtySpawnConfig, spawn_sandboxed_worker, SignalShutdown, TaskManager, TaskSpec,
+        TaskStatus,
     },
     sandbox::{
         self, create_driver, detect_host_tier,
@@ -76,6 +80,9 @@ pub enum Commands {
         /// Run this shell command after success, overriding the configured check.
         #[arg(long)]
         verify: Option<String>,
+        /// Override the verification timeout (default 300 seconds).
+        #[arg(long, value_name = "SECONDS")]
+        verify_timeout: Option<u64>,
         /// Print the final terminal screen without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
@@ -100,6 +107,9 @@ pub enum Commands {
         /// Run this shell command after each successful task, overriding the configured check.
         #[arg(long)]
         verify: Option<String>,
+        /// Override the verification timeout (default 300 seconds).
+        #[arg(long, value_name = "SECONDS")]
+        verify_timeout: Option<u64>,
         /// Print a results table without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
@@ -165,7 +175,6 @@ pub fn run_cli() -> Result<()> {
                 &worktree::sanitize_id(&name),
                 base.as_deref(),
                 None,
-                worktree::list_metadata(&ctx)?.len(),
             )?;
             println!(
                 "Spawned {} path={} branch={} port={} copied={} symlinked={}",
@@ -193,6 +202,7 @@ pub fn run_cli() -> Result<()> {
             prompt,
             name,
             verify,
+            verify_timeout,
             no_tui,
             no_sandbox,
             unsafe_auto_approve,
@@ -204,6 +214,7 @@ pub fn run_cli() -> Result<()> {
             let disabled = no_sandbox || config.sandbox.disable;
             let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
             let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
+            let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
             let (spec, policy) = prepare_task(
                 &ctx,
                 config,
@@ -219,7 +230,10 @@ pub fn run_cli() -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone());
                 let id = spec.id.clone();
-                let error = match manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy) {
+                let error = match manager
+                    .watch_signals()
+                    .and_then(|()| manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy))
+                {
                     Err(error) => error,
                     Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
                         Err(error) if error.is::<ui::DashboardStartup>() => error,
@@ -234,6 +248,7 @@ pub fn run_cli() -> Result<()> {
             agents,
             prompt,
             verify,
+            verify_timeout,
             no_tui,
             no_sandbox,
             unsafe_auto_approve,
@@ -242,6 +257,7 @@ pub fn run_cli() -> Result<()> {
                 agents,
                 &prompt,
                 verify,
+                verify_timeout,
                 no_tui,
                 no_sandbox,
                 unsafe_auto_approve,
@@ -341,10 +357,32 @@ fn launch_driver(disabled: bool, unsafe_auto_approve: bool) -> (Box<dyn SandboxD
     (driver, auto_approve)
 }
 
+#[derive(Clone)]
+struct VerifyOptions {
+    command: Option<String>,
+    timeout: Duration,
+}
+
+impl VerifyOptions {
+    fn resolve(config: &CageConfig, command: Option<String>, seconds: Option<u64>) -> Self {
+        let configured = config.verify.as_ref();
+        Self {
+            command: command.or_else(|| configured.and_then(|v| v.command()).map(str::to_owned)),
+            timeout: seconds
+                .map(Duration::from_secs)
+                .or_else(|| configured.map(|v| v.timeout()))
+                .unwrap_or(DEFAULT_VERIFY_TIMEOUT),
+        }
+    }
+}
+
+const HEADLESS_POLL: Duration = Duration::from_millis(30);
+
 fn race(
     agents: Vec<String>,
     prompt: &str,
     verify: Option<String>,
+    verify_timeout: Option<u64>,
     no_tui: bool,
     no_sandbox: bool,
     unsafe_auto_approve: bool,
@@ -354,19 +392,22 @@ fn race(
     }
     let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
-    let verify = verify.or_else(|| config.verify.clone());
+    let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
     let disabled = no_sandbox || config.sandbox.disable;
     let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx.clone());
-    let existing = worktree::list_metadata(&ctx)?.len();
+    manager.watch_signals()?;
     let mut created = Vec::new();
     let setup = (|| -> Result<()> {
         let mut contenders = Vec::with_capacity(agents.len());
         for (idx, name) in agents.into_iter().enumerate() {
+            if manager.interrupted() {
+                bail!("Interrupted by signal");
+            }
             let id = worktree::sanitize_id(&format!("race-{name}-{}", idx + 1));
             let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
-            let (task, _) = spawn(&ctx, &config, &id, None, Some(&name), existing + idx)?;
+            let (task, _) = spawn(&ctx, &config, &id, None, Some(&name))?;
             created.push(id);
             let command = adapter.build_command(Some(prompt), auto_approve, &[])?;
             let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
@@ -375,6 +416,9 @@ fn race(
             contenders.push((spec, policy));
         }
         for (spec, policy) in contenders {
+            if manager.interrupted() {
+                bail!("Interrupted by signal");
+            }
             manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
         }
         Ok(())
@@ -398,14 +442,21 @@ fn race(
 }
 
 fn finish_race(manager: &mut TaskManager, rx: mpsc::Receiver<AppEvent>) -> Result<()> {
-    while manager.tasks().iter().any(|task| {
-        task.is_running()
-            || matches!(
-                task.verify,
-                Some(VerifyOutcome::Pending | VerifyOutcome::Running)
-            )
-    }) {
-        match rx.recv().context("Race event channel closed")? {
+    while manager
+        .tasks()
+        .iter()
+        .any(|task| task.is_running() || task.is_verifying())
+    {
+        if manager.interrupted() {
+            manager.terminate_all();
+            bail!("Interrupted by signal");
+        }
+        let event = match rx.recv_timeout(HEADLESS_POLL) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(err) => return Err(err).context("Race event channel closed"),
+        };
+        match event {
             AppEvent::ProcessExited { task_id, exit_code } => {
                 manager.apply_process_exited(&task_id, exit_code);
             }
@@ -475,7 +526,7 @@ fn prepare_task(
     command: adapter::CommandSpec,
     name: Option<&str>,
     disabled: bool,
-    verify: Option<String>,
+    verify: VerifyOptions,
 ) -> Result<(TaskSpec, SandboxPolicy)> {
     // Check absolute programs before creating anything. Relative paths can
     // depend on files that only exist in the hydrated task checkout.
@@ -493,20 +544,13 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, _) = spawn(
-        ctx,
-        &config,
-        &id,
-        None,
-        Some(agent),
-        worktree::list_metadata(ctx)?.len(),
-    )?;
+    let (task, _) = spawn(ctx, &config, &id, None, Some(agent))?;
     let rollback = |error| rollback_startup(ctx, &id, error);
     if !absolute {
         check_executable(&command, &task.path).map_err(rollback)?;
     }
     let policy = sandbox_policy(ctx, &task, &config, &command, disabled).map_err(rollback)?;
-    Ok((task_spec(task, command, verify.or(config.verify)), policy))
+    Ok((task_spec(task, command, verify), policy))
 }
 
 // A sandbox wrapper can start successfully even when the target is missing.
@@ -519,12 +563,13 @@ fn check_executable(command: &adapter::CommandSpec, cwd: &Path) -> Result<()> {
 fn task_spec(
     task: WorktreeMetadata,
     command: adapter::CommandSpec,
-    verify_cmd: Option<String>,
+    verify: VerifyOptions,
 ) -> TaskSpec {
     TaskSpec {
         id: task.id.clone(),
         agent_label: task.agent.unwrap_or_default(),
         branch: task.branch,
+        base_commit: task.base_commit,
         worktree_path: task.path,
         port: task.port,
         command,
@@ -532,7 +577,8 @@ fn task_spec(
             ("CAGE_PORT".into(), task.port.to_string()),
             ("CAGE_TASK_ID".into(), task.id),
         ],
-        verify_cmd,
+        verify_cmd: verify.command,
+        verify_timeout: verify.timeout,
         rows: 24,
         cols: 80,
     }
@@ -576,6 +622,7 @@ fn run_headless(
     driver: &dyn SandboxDriver,
     policy: &SandboxPolicy,
 ) -> Result<()> {
+    let shutdown = SignalShutdown::new().map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let extra_env = spec.verify_env();
     let cfg = PtySpawnConfig {
         command: spec.command,
@@ -584,9 +631,19 @@ fn run_headless(
         rows: spec.rows,
         cols: spec.cols,
     };
-    let (mut worker, guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})
+    let (mut worker, mut guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})
         .map_err(|error| rollback_startup(ctx, &spec.id, error))?;
-    let code = worker.wait()?;
+    let code = loop {
+        if shutdown.interrupted() {
+            let _ = guard.terminate();
+            let _ = worker.kill();
+            let _ = worker.wait_timeout(Duration::from_secs(1));
+            bail!("Interrupted by signal");
+        }
+        if let Some(code) = worker.wait_timeout(HEADLESS_POLL)? {
+            break code;
+        }
+    };
     drop(guard);
     let output = worker
         .parser()
@@ -597,11 +654,24 @@ fn run_headless(
     if !output.is_empty() {
         println!("{output}");
     }
+    if shutdown.interrupted() {
+        bail!("Interrupted by signal");
+    }
     if code != 0 {
         bail!("Task {} exited with code {code}", spec.id);
     }
     if let Some(cmd) = spec.verify_cmd {
-        match run_verify(&spec.worktree_path, &cmd, &extra_env) {
+        let outcome = run_verify_with_options(
+            &spec.worktree_path,
+            &cmd,
+            &extra_env,
+            spec.verify_timeout,
+            &shutdown.flag,
+        );
+        if shutdown.interrupted() {
+            bail!("Interrupted by signal");
+        }
+        match outcome {
             VerifyOutcome::Passed { summary } => println!("{summary}"),
             VerifyOutcome::Failed { exit_code, output } => {
                 eprintln!("{output}");
@@ -619,22 +689,29 @@ fn spawn(
     id: &str,
     base: Option<&str>,
     agent: Option<&str>,
-    slot: usize,
 ) -> Result<(WorktreeMetadata, HydrationReport)> {
-    let slot = u16::try_from(slot).context("Too many cage tasks")?;
-    let path = worktree::create_worktree(ctx, id, base)?;
-    let result = hydrate_worktree(&ctx.repo_root, &path, config, slot).and_then(|report| {
+    let base_commit = git::run_git(&ctx.repo_root, &["rev-parse", base.unwrap_or("HEAD")])?;
+    let path = worktree::create_worktree(ctx, id, Some(&base_commit))?;
+    let result = (|| {
+        let _lock = worktree::lock_port_allocation(ctx)?;
+        // Each race contender publishes its port before the next snapshot.
+        let excluded = worktree::list_metadata(ctx)?
+            .into_iter()
+            .map(|task| task.port)
+            .collect();
+        let report = hydrate_worktree(&ctx.repo_root, &path, config, &excluded)?;
         let task = WorktreeMetadata {
             id: id.to_owned(),
             branch: worktree::branch_name(id),
             path,
             port: report.port,
             agent: agent.map(str::to_owned),
+            base_commit: Some(base_commit),
             hydrated_copies: report.copied.clone(),
         };
         worktree::save_metadata(ctx, &task)?;
         Ok((task, report))
-    });
+    })();
     result.map_err(|error| rollback_startup(ctx, id, error))
 }
 
@@ -650,10 +727,7 @@ mod tests {
     use super::*;
     use crate::{git::tests::TempRepo, sandbox::DisabledSandboxDriver};
 
-    #[test]
-    fn headless_verifies_only_successful_tasks() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let ctx = git::discover(&repo.0)?;
+    fn local_task(repo: &TempRepo, agent: &str, check: &str) -> (TaskSpec, SandboxPolicy) {
         let policy = SandboxPolicy {
             worktree_path: repo.0.clone(),
             repo_root: repo.0.clone(),
@@ -662,26 +736,89 @@ mod tests {
             extra_rw_paths: vec![],
             disabled: true,
         };
-        let run = |agent: &str, check: &str| {
-            let spec = TaskSpec {
-                id: "local".into(),
-                agent_label: "local".into(),
-                branch: worktree::branch_name("local"),
-                worktree_path: repo.0.clone(),
-                port: 4000,
-                command: adapter::CommandSpec {
-                    program: "sh".into(),
-                    args: vec!["-c".into(), agent.into()],
-                    extra_env: vec![],
-                    rw_config_dirs: vec![],
-                },
-                extra_env: vec![("CAGE_TASK_ID".into(), "local".into())],
-                verify_cmd: Some(check.into()),
-                rows: 24,
-                cols: 80,
-            };
-            run_headless(&ctx, spec, &DisabledSandboxDriver, &policy)
+        let spec = TaskSpec {
+            id: "local".into(),
+            agent_label: "local".into(),
+            branch: worktree::branch_name("local"),
+            worktree_path: repo.0.clone(),
+            port: 4000,
+            command: adapter::CommandSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), agent.into()],
+                extra_env: vec![],
+                rw_config_dirs: vec![],
+            },
+            extra_env: vec![("CAGE_TASK_ID".into(), "local".into())],
+            verify_cmd: Some(check.into()),
+            verify_timeout: DEFAULT_VERIFY_TIMEOUT,
+            base_commit: None,
+            rows: 24,
+            cols: 80,
         };
+        (spec, policy)
+    }
+
+    fn run_local(repo: &TempRepo, agent: &str, check: &str) -> Result<()> {
+        let (spec, policy) = local_task(repo, agent, check);
+        run_headless(
+            &git::discover(&repo.0)?,
+            spec,
+            &DisabledSandboxDriver,
+            &policy,
+        )
+    }
+
+    #[test]
+    fn headless_interrupts_pty_and_verification() -> Result<()> {
+        use std::{fs, process::Command, time::Instant};
+        let repo = TempRepo::new()?;
+        // Keep process-wide signals isolated from the other parallel tests.
+        const CHILD: &str = "CAGE_SIGNAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "cli::tests::headless_interrupts_pty_and_verification",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            return Ok(());
+        }
+        let interrupt = r#"sleep 5 & echo $! > pid; kill -TERM "$PPID"; wait"#;
+        for (agent, verify, race) in [
+            (interrupt, "true", false),
+            ("true", interrupt, false),
+            (interrupt, "true", true),
+            ("true", interrupt, true),
+        ] {
+            let start = Instant::now();
+            let error = if race {
+                let (tx, rx) = mpsc::channel();
+                let mut manager = TaskManager::new(tx);
+                manager.watch_signals()?;
+                let (spec, policy) = local_task(&repo, agent, verify);
+                manager.spawn_sandboxed_task(spec, &DisabledSandboxDriver, &policy)?;
+                finish_race(&mut manager, rx).unwrap_err()
+            } else {
+                run_local(&repo, agent, verify).unwrap_err()
+            };
+            assert_eq!(error.to_string(), "Interrupted by signal");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let pid = fs::read_to_string(repo.0.join("pid"))?;
+            assert!(!Command::new("kill")
+                .args(["-0", pid.trim()])
+                .output()?
+                .status
+                .success());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn headless_verifies_only_successful_tasks() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let run = |agent: &str, check: &str| run_local(&repo, agent, check);
         run("exit 0", r#"test "$CAGE_TASK_ID" = local && test -d .git"#)?;
         let err = run("exit 0", "echo bad-verify >&2; exit 5").unwrap_err();
         assert_eq!(err.to_string(), "Verify failed with exit code 5");

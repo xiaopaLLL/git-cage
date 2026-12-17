@@ -233,6 +233,22 @@ pub fn create_driver(disabled: bool) -> Box<dyn SandboxDriver> {
     Box::new(DisabledSandboxDriver)
 }
 
+// Verification needs only the platform process guard, with no command wrapping
+// or filesystem grants. The native driver owns descendant discovery and reaping.
+pub(crate) fn attach_process_tree(pid: u32, path: &Path) -> Result<Box<dyn SandboxGuard>> {
+    create_driver(false).attach_guard(
+        Some(pid),
+        &SandboxPolicy {
+            worktree_path: path.to_owned(),
+            repo_root: path.to_owned(),
+            git_common_dir: PathBuf::new(),
+            worktree_id: String::new(),
+            extra_rw_paths: Vec::new(),
+            disabled: true,
+        },
+    )
+}
+
 pub fn detect_host_tier() -> SandboxTier {
     create_driver(false).tier()
 }

@@ -326,7 +326,9 @@ auto_approve_args = ["--yes"]
                 rw_config_dirs: vec![],
             },
             extra_env: vec![],
+            base_commit: None,
             verify_cmd: None,
+            verify_timeout: Duration::from_secs(300),
             rows: 24,
             cols: 80,
         };

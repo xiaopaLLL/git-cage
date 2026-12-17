@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct WorktreeMetadata {
     pub path: PathBuf,
     pub port: u16,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub base_commit: Option<String>,
     #[serde(default)]
     pub hydrated_copies: Vec<PathBuf>,
 }
@@ -499,11 +502,49 @@ fn metadata_files(ctx: &RepoContext) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+// Serialize the metadata snapshot, port probe and publication across cage processes.
+pub(crate) fn lock_port_allocation(ctx: &RepoContext) -> Result<fs::File> {
+    let path = ctx.cage_dir.join("ports.lock");
+    ensure!(!path.is_symlink(), "Refusing symlink {}", path.display());
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .context("Opening port allocation lock")?;
+    file.lock().context("Locking port allocation")?;
+    Ok(file)
+}
+
 pub fn save_metadata(ctx: &RepoContext, meta: &WorktreeMetadata) -> Result<()> {
     let path = metadata_path(ctx, &meta.id)?;
     fs::create_dir_all(metadata_dir(ctx)?).context("Creating metadata directory")?;
     let data = serde_json::to_vec_pretty(meta).context("Encoding metadata")?;
-    fs::write(&path, data).with_context(|| format!("Writing {}", path.display()))
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{}.{}.{seq}.tmp", meta.id, std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            result => break (tmp, result.context("Creating temporary metadata")?),
+        }
+    };
+    let result = (|| {
+        file.write_all(&data)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("Writing {}", path.display()))
 }
 
 fn read_metadata(path: &Path) -> Result<Option<WorktreeMetadata>> {

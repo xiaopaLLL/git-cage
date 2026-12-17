@@ -1,16 +1,21 @@
 //! Automatic post-exit verification runner (`--verify`).
 
 use crate::event::{AppEvent, TaskId, VerifyOutcome};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::{
     collections::VecDeque,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
-    thread,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTPUT_LIMIT: usize = 16 * 1024;
 
 fn read_tail(mut reader: impl Read) -> io::Result<String> {
@@ -31,7 +36,27 @@ fn read_tail(mut reader: impl Read) -> io::Result<String> {
         .to_owned())
 }
 
-fn execute(path: &Path, command: &str, env: &[(String, String)]) -> Result<VerifyOutcome> {
+fn poll_child(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Result<ExitStatus> {
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            bail!("Verification cancelled");
+        }
+        if started.elapsed() >= timeout {
+            bail!("Verification timed out after {}s", timeout.as_secs());
+        }
+        if let Some(status) = child.try_wait().context("Polling verification")? {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn spawn_shell(
+    path: &Path,
+    command: &str,
+    env: &[(String, String)],
+) -> Result<(Child, io::PipeReader)> {
     #[cfg(unix)]
     let (shell, flag) = ("sh", "-c");
     #[cfg(windows)]
@@ -39,7 +64,13 @@ fn execute(path: &Path, command: &str, env: &[(String, String)]) -> Result<Verif
 
     // A shared pipe preserves write order and lets one reader drain both streams.
     let (reader, writer) = io::pipe().context("Creating verification pipe")?;
-    let mut child = Command::new(shell)
+    let mut cmd = Command::new(shell);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
         .arg(flag)
         .arg(command)
         .current_dir(path)
@@ -49,9 +80,10 @@ fn execute(path: &Path, command: &str, env: &[(String, String)]) -> Result<Verif
         .stderr(writer)
         .spawn()
         .context("Starting verification")?;
-    let output = read_tail(reader);
-    let status = child.wait().context("Waiting for verification")?;
-    let output = output.context("Reading verification output")?;
+    Ok((child, reader))
+}
+
+fn completed(status: ExitStatus, output: String) -> VerifyOutcome {
     if status.success() {
         let summary = output
             .lines()
@@ -59,13 +91,68 @@ fn execute(path: &Path, command: &str, env: &[(String, String)]) -> Result<Verif
             .map(str::trim)
             .unwrap_or("passed (exit 0)")
             .to_owned();
-        Ok(VerifyOutcome::Passed { summary })
+        VerifyOutcome::Passed { summary }
     } else {
-        Ok(VerifyOutcome::Failed {
+        VerifyOutcome::Failed {
             exit_code: status.code().unwrap_or(-1),
             output,
-        })
+        }
     }
+}
+
+fn execute(
+    path: &Path,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<VerifyOutcome> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("Verification cancelled");
+    }
+    let (mut child, reader) = spawn_shell(path, command, env)?;
+    let mut guard = crate::sandbox::attach_process_tree(child.id(), path)
+        .inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .context("Guarding verification process tree")?;
+    let reader = thread::Builder::new()
+        .name("verify-output".into())
+        .spawn(move || read_tail(reader))
+        .inspect_err(|_| {
+            let _ = guard.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .context("Starting verification output reader")?;
+    let result = poll_child(&mut child, timeout, cancel);
+    // A successful shell can leave a background process holding the pipe open.
+    let stopped = guard.terminate();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let waited = child.wait();
+    let output = reader
+        .join()
+        .map_err(|_| anyhow!("Verification reader panicked"))?
+        .context("Reading verification output")?;
+    stopped.context("Stopping verification process tree")?;
+    waited.context("Reaping verification")?;
+    Ok(match result {
+        Ok(status) => completed(status, output),
+        Err(error) => {
+            let mut message = format!("{error:#}");
+            if !output.is_empty() {
+                message.push('\n');
+                message.push_str(&output);
+            }
+            VerifyOutcome::Failed {
+                exit_code: -1,
+                output: message,
+            }
+        }
+    })
 }
 
 pub fn run_verify(
@@ -73,10 +160,48 @@ pub fn run_verify(
     command: &str,
     extra_env: &[(String, String)],
 ) -> VerifyOutcome {
-    execute(worktree_path, command, extra_env).unwrap_or_else(|err| VerifyOutcome::Failed {
-        exit_code: -1,
-        output: format!("{err:#}"),
+    run_verify_with_options(
+        worktree_path,
+        command,
+        extra_env,
+        DEFAULT_VERIFY_TIMEOUT,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn run_verify_with_options(
+    worktree_path: &Path,
+    command: &str,
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> VerifyOutcome {
+    execute(worktree_path, command, extra_env, timeout, cancel).unwrap_or_else(|err| {
+        VerifyOutcome::Failed {
+            exit_code: -1,
+            output: format!("{err:#}"),
+        }
     })
+}
+
+pub struct VerifyHandle {
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VerifyHandle {
+    pub fn cancel_and_join(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VerifyHandle {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
 }
 
 pub fn spawn_verify(
@@ -84,16 +209,23 @@ pub fn spawn_verify(
     worktree_path: PathBuf,
     command: String,
     extra_env: Vec<(String, String)>,
+    timeout: Duration,
     tx: mpsc::Sender<AppEvent>,
-) -> Result<()> {
-    thread::Builder::new()
+) -> Result<VerifyHandle> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let handle = thread::Builder::new()
         .name(format!("verify-{task_id}"))
         .spawn(move || {
-            let outcome = run_verify(&worktree_path, &command, &extra_env);
+            let outcome =
+                run_verify_with_options(&worktree_path, &command, &extra_env, timeout, &flag);
             let _ = tx.send(AppEvent::VerifyFinished { task_id, outcome });
         })
         .context("Starting verification thread")?;
-    Ok(())
+    Ok(VerifyHandle {
+        cancel,
+        handle: Some(handle),
+    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 use super::{git_output, run_git};
 use anyhow::{ensure, Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusEntry {
@@ -32,26 +35,53 @@ pub fn status_porcelain(worktree_dir: &Path) -> Result<Vec<StatusEntry>> {
         if code.contains(['R', 'C']) {
             fields.next().context("Missing rename source")?;
         }
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(std::ffi::OsStr::from_bytes(&field[3..]))
-        };
-        #[cfg(not(unix))]
-        let path = PathBuf::from(std::str::from_utf8(&field[3..]).context("Invalid status path")?);
         entries.push(StatusEntry {
             code: code.into(),
-            path,
+            path: literal_path(&field[3..])?,
         });
     }
     Ok(entries)
 }
 
-pub fn changed_files(worktree_dir: &Path) -> Result<Vec<PathBuf>> {
-    Ok(status_porcelain(worktree_dir)?
+fn literal_path(bytes: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    Ok(PathBuf::from(
+        std::str::from_utf8(bytes).context("Invalid Git path")?,
+    ))
+}
+
+pub fn changed_files_since(worktree_dir: &Path, base_ref: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut paths: BTreeSet<_> = status_porcelain(worktree_dir)?
         .into_iter()
         .map(|entry| entry.path)
-        .collect())
+        .collect();
+    if let Some(base) = base_ref {
+        let range = format!("{base}...HEAD");
+        let data = git_output(
+            worktree_dir,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                &range,
+                "--",
+            ],
+        )?;
+        for field in data.split(|&b| b == 0).filter(|path| !path.is_empty()) {
+            paths.insert(literal_path(field)?);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+pub fn changed_files(worktree_dir: &Path) -> Result<Vec<PathBuf>> {
+    changed_files_since(worktree_dir, None)
 }
 
 pub fn diff_summary(worktree_dir: &Path) -> Result<DiffSummary> {
@@ -97,6 +127,34 @@ mod tests {
         assert_eq!(
             parse_shortstat("2 files changed, 1 insertion(+), 4 deletions(-)")?.insertions,
             1
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn committed_paths_keep_literal_bytes_and_legacy_scans_ignore_commits() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = TempRepo::new()?;
+        run_git(&repo.0, &["config", "user.name", "Test"])?;
+        run_git(&repo.0, &["config", "user.email", "test@example.invalid"])?;
+        run_git(
+            &repo.0,
+            &["commit", "--no-gpg-sign", "--allow-empty", "-m", "base"],
+        )?;
+        let base = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+        let name = PathBuf::from(std::ffi::OsStr::from_bytes(b"z\n\xff"));
+        fs::write(repo.0.join(&name), "data")?;
+        run_git(&repo.0, &["add", "."])?;
+        run_git(
+            &repo.0,
+            &["commit", "--no-gpg-sign", "-m", "add literal path"],
+        )?;
+        fs::write(repo.0.join("a"), "new")?;
+        assert_eq!(changed_files_since(&repo.0, None)?, [PathBuf::from("a")]);
+        assert_eq!(
+            changed_files_since(&repo.0, Some(&base))?,
+            [PathBuf::from("a"), name]
         );
         Ok(())
     }

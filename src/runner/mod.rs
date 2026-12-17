@@ -4,15 +4,61 @@ use crate::{
     adapter::CommandSpec,
     event::{AppEvent, ConflictSnapshot, TaskId, VerifyOutcome},
     git::worktree::WorktreeMetadata,
+    observer::{
+        conflict::ConflictTarget,
+        verifier::{spawn_verify, VerifyHandle, DEFAULT_VERIFY_TIMEOUT},
+    },
     sandbox::{SandboxDriver, SandboxGuard, SandboxPolicy},
 };
 use anyhow::{ensure, Context, Result};
 use pty_worker::{PtySpawnConfig, PtyWorker};
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub(crate) struct SignalShutdown {
+    pub(crate) flag: Arc<AtomicBool>,
+    #[cfg(unix)]
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl SignalShutdown {
+    pub(crate) fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+            let mut guard = Self::default();
+            for signal in [SIGTERM, SIGHUP, SIGINT] {
+                guard.ids.push(
+                    signal_hook::flag::register(signal, Arc::clone(&guard.flag))
+                        .context("Registering shutdown signal")?,
+                );
+            }
+            Ok(guard)
+        }
+        #[cfg(not(unix))]
+        Ok(Self::default())
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalShutdown {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -26,11 +72,13 @@ pub struct TaskSpec {
     pub id: TaskId,
     pub agent_label: String,
     pub branch: String,
+    pub base_commit: Option<String>,
     pub worktree_path: PathBuf,
     pub port: u16,
     pub command: CommandSpec,
     pub extra_env: Vec<(String, String)>,
     pub verify_cmd: Option<String>,
+    pub verify_timeout: Duration,
     pub rows: u16,
     pub cols: u16,
 }
@@ -51,13 +99,16 @@ pub struct ManagedTask {
     pub id: TaskId,
     pub agent_label: String,
     pub branch: String,
+    pub base_commit: Option<String>,
     pub worktree_path: PathBuf,
     pub port: u16,
     pub started_at: Instant,
     pub finished_at: Option<Instant>,
     pub status: TaskStatus,
     pub verify_cmd: Option<String>,
+    pub verify_timeout: Duration,
     pub verify: Option<VerifyOutcome>,
+    verify_handle: Option<VerifyHandle>,
     pub changed_files: usize,
     pub has_conflict: bool,
     worker: Option<PtyWorker>,
@@ -72,6 +123,7 @@ impl ManagedTask {
             id: meta.id,
             agent_label: meta.agent.unwrap_or_else(|| "worktree".into()),
             branch: meta.branch,
+            base_commit: meta.base_commit,
             worktree_path: meta.path,
             port: meta.port,
             started_at: now,
@@ -79,6 +131,8 @@ impl ManagedTask {
             status: TaskStatus::Exited(0),
             verify_cmd: None,
             verify: None,
+            verify_handle: None,
+            verify_timeout: DEFAULT_VERIFY_TIMEOUT,
             changed_files: 0,
             has_conflict: false,
             worker: None,
@@ -92,6 +146,10 @@ impl ManagedTask {
 
     pub fn is_running(&self) -> bool {
         self.status == TaskStatus::Running
+    }
+
+    pub fn is_verifying(&self) -> bool {
+        matches!(self.verify, Some(VerifyOutcome::Running))
     }
 
     pub fn parser(&self) -> Option<Arc<Mutex<vt100::Parser>>> {
@@ -124,6 +182,13 @@ impl ManagedTask {
     }
 
     pub fn terminate(&mut self) -> Result<()> {
+        if let Some(mut handle) = self.verify_handle.take() {
+            handle.cancel_and_join();
+            self.verify = Some(VerifyOutcome::Failed {
+                exit_code: -1,
+                output: "Verification cancelled".into(),
+            });
+        }
         // Inspect descendants before killing the PTY leader reparents them.
         let guarded = self
             .guard
@@ -133,7 +198,12 @@ impl ManagedTask {
         let killed = self
             .worker
             .take()
-            .map(|mut worker| worker.kill())
+            .map(|mut worker| {
+                let killed = worker.kill();
+                // The PTY waiter may still be finishing process-group cleanup.
+                let _ = worker.wait_timeout(Duration::from_millis(500));
+                killed
+            })
             .transpose();
         if self.is_running() {
             self.status = TaskStatus::Killed;
@@ -193,12 +263,16 @@ pub(crate) fn spawn_sandboxed_worker(
         // Release pre-launch resources such as the Seatbelt profile.
         let _ = driver.attach_guard(None, policy);
     })?;
-    let attached = driver
-        .attach_guard(worker.pid(), policy)
-        .inspect_err(|_| {
-            let _ = worker.kill();
-        })
-        .context("Attaching sandbox guard")?;
+    let attached = if driver.tier() == crate::sandbox::SandboxTier::Disabled {
+        // Disabling filesystem isolation must still allow signal cleanup.
+        crate::sandbox::create_driver(false).attach_guard(worker.pid(), policy)
+    } else {
+        driver.attach_guard(worker.pid(), policy)
+    }
+    .inspect_err(|_| {
+        let _ = worker.kill();
+    })
+    .context("Attaching sandbox guard")?;
     *guard.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(attached);
     // A short command can exit before attach_guard returns.
     if worker.try_exit_code().is_some() {
@@ -215,6 +289,7 @@ enum TaskSandbox<'a> {
 pub struct TaskManager {
     tasks: Vec<ManagedTask>,
     event_tx: mpsc::Sender<AppEvent>,
+    shutdown: Option<SignalShutdown>,
 }
 
 impl TaskManager {
@@ -222,7 +297,21 @@ impl TaskManager {
         Self {
             tasks: Vec::new(),
             event_tx,
+            shutdown: None,
         }
+    }
+
+    pub(crate) fn watch_signals(&mut self) -> Result<()> {
+        if self.shutdown.is_none() {
+            self.shutdown = Some(SignalShutdown::new()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(SignalShutdown::interrupted)
     }
 
     pub fn spawn_task(
@@ -285,6 +374,7 @@ impl TaskManager {
             id: spec.id,
             agent_label: spec.agent_label,
             branch: spec.branch,
+            base_commit: spec.base_commit,
             worktree_path: spec.worktree_path,
             port: spec.port,
             started_at,
@@ -292,6 +382,8 @@ impl TaskManager {
             status: TaskStatus::Running,
             verify: spec.verify_cmd.as_ref().map(|_| VerifyOutcome::Pending),
             verify_cmd: spec.verify_cmd,
+            verify_timeout: spec.verify_timeout,
+            verify_handle: None,
             changed_files: 0,
             has_conflict: false,
             worker: Some(worker),
@@ -320,10 +412,14 @@ impl TaskManager {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
-    pub fn worktree_targets(&self) -> Vec<(TaskId, PathBuf)> {
+    pub fn worktree_targets(&self) -> Vec<ConflictTarget> {
         self.tasks
             .iter()
-            .map(|task| (task.id.clone(), task.worktree_path.clone()))
+            .map(|task| ConflictTarget {
+                id: task.id.clone(),
+                path: task.worktree_path.clone(),
+                base_commit: task.base_commit.clone(),
+            })
             .collect()
     }
 
@@ -332,6 +428,7 @@ impl TaskManager {
         let Some(task) = self.get_mut(task_id).filter(|task| task.is_running()) else {
             return;
         };
+        drop(task.verify_handle.take());
         task.status = TaskStatus::Exited(exit_code);
         task.finished_at = Some(Instant::now());
         if exit_code != 0 {
@@ -340,23 +437,31 @@ impl TaskManager {
         }
         if let Some(cmd) = &task.verify_cmd {
             task.verify = Some(VerifyOutcome::Running);
-            if let Err(err) = crate::observer::verifier::spawn_verify(
+            match spawn_verify(
                 task.id.clone(),
                 task.worktree_path.clone(),
                 cmd.clone(),
                 std::mem::take(&mut task.extra_env),
+                task.verify_timeout,
                 tx,
             ) {
-                task.verify = Some(VerifyOutcome::Failed {
-                    exit_code: -1,
-                    output: format!("{err:#}"),
-                });
+                Ok(handle) => task.verify_handle = Some(handle),
+                Err(err) => {
+                    task.verify = Some(VerifyOutcome::Failed {
+                        exit_code: -1,
+                        output: format!("{err:#}"),
+                    })
+                }
             }
         }
     }
 
     pub fn apply_verify_finished(&mut self, task_id: &str, outcome: VerifyOutcome) {
-        if let Some(task) = self.get_mut(task_id) {
+        if let Some(task) = self
+            .get_mut(task_id)
+            .filter(|task| task.status != TaskStatus::Killed)
+        {
+            drop(task.verify_handle.take());
             task.verify = Some(outcome);
         }
     }
@@ -422,6 +527,8 @@ pub(crate) mod test_support {
                 id: "live".into(),
                 agent_label: "local".into(),
                 branch: branch_name("live"),
+                base_commit: None,
+                verify_timeout: DEFAULT_VERIFY_TIMEOUT,
                 worktree_path: repo.0.clone(),
                 port: 4000,
                 command: CommandSpec {
@@ -440,6 +547,7 @@ pub(crate) mod test_support {
         manager.register_existing_worktree(WorktreeMetadata {
             id: "idle".into(),
             branch: branch_name("idle"),
+            base_commit: None,
             agent: None,
             path: repo.0.clone(),
             port: 4001,

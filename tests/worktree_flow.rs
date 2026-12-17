@@ -59,6 +59,7 @@ fn create_task(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
             path: tree.clone(),
             port: 4000,
             agent: None,
+            base_commit: None,
             hydrated_copies: Vec::new(),
         },
     )?;
@@ -102,12 +103,12 @@ fn hydration() -> Result<()> {
     let tree = create_worktree(&ctx, "alpha", Some("HEAD"))?;
     assert_eq!(current_branch(&tree)?, "cage/alpha");
     let mut config = CageConfig::default();
-    let empty = hydrate_worktree(root, &tree, &config, 0)?;
+    let empty = hydrate_worktree(root, &tree, &config, &Default::default())?;
     assert!(empty.copied.is_empty() && empty.symlinked.is_empty());
     assert!(!tree.join(".env").exists() && !tree.join("node_modules").exists());
     config.hydrate.copy.push(".env".into());
     config.hydrate.symlink.push("node_modules".into());
-    let report = hydrate_worktree(root, &tree, &config, 0)?;
+    let report = hydrate_worktree(root, &tree, &config, &Default::default())?;
     assert!(report.port >= config.base_port);
     assert_eq!(report.copied, [Path::new(".env")]);
     assert_eq!(report.symlinked, [Path::new("node_modules")]);
@@ -176,6 +177,10 @@ fn cli_lifecycle() -> Result<()> {
     let meta = load_metadata(&ctx, "alpha")?.unwrap();
     assert_eq!(meta.path, ctx.worktrees_dir.join("alpha"));
     assert_eq!(meta.branch, "cage/alpha");
+    assert_eq!(
+        meta.base_commit,
+        Some(run_git(&repo.0, &["rev-parse", "HEAD"])?)
+    );
     for field in [
         "cage/alpha",
         "copied=0",
@@ -350,5 +355,50 @@ fn clean_keeps_checkout_when_upstream_would_reject_branch_deletion() -> Result<(
         .to_string();
     assert!(error.contains("--force"), "{error}");
     assert_eq!(current_branch(&tree)?, "cage/alpha");
+    Ok(())
+}
+
+#[test]
+fn spawn_skips_ports_still_assigned_after_middle_task_removed() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    for id in ["a", "b", "c"] {
+        repo.cage(&["spawn", id])?;
+    }
+    repo.cage(&["clean", "--id", "b"])?;
+    repo.cage(&["spawn", "d"])?;
+    let ports: std::collections::BTreeSet<_> =
+        list_metadata(&ctx)?.into_iter().map(|m| m.port).collect();
+    assert_eq!(ports.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn saving_metadata_replaces_the_file_and_preserves_legacy_reads() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    create_task(&ctx, "alpha")?;
+    let dir = ctx.cage_dir.join("meta");
+    let path = dir.join("alpha.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    legacy.as_object_mut().unwrap().remove("base_commit");
+    let original = serde_json::to_vec(&legacy)?;
+    fs::write(&path, &original)?;
+    let old = ctx.cage_dir.join("previous");
+    fs::hard_link(&path, &old)?;
+    let mut meta = load_metadata(&ctx, "alpha")?.unwrap();
+    assert!(meta.base_commit.is_none());
+    meta.port = 4500;
+    save_metadata(&ctx, &meta)?;
+    assert_eq!(fs::read(old)?, original);
+    assert_eq!(load_metadata(&ctx, "alpha")?.unwrap().port, 4500);
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+
+    // Force rename to fail after the temporary file has been written.
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    assert!(save_metadata(&ctx, &meta).is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read_dir(dir)?.count(), 1);
     Ok(())
 }

@@ -49,3 +49,13 @@
   - `src/cli.rs`: Added `--unsafe-auto-approve` to `run` and `race` with stderr warning outside `OsFilesystem`.
   - Expanded unit tests & `tests/sandbox_isolation.rs` (including real Landlock enforcement verifying `cage/` commits pass while `main`/tags fail with permission denied).
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (76 passed, 0 failed).
+
+### M10: Committed+Uncommitted Conflict Radar, Managed Verify Lifecycle, Unix Signals & Atomic Persistence (DONE)
+- **Implemented:**
+  - `Cargo.toml`: Added authorized Unix-only `signal-hook = "0.3"` dependency.
+  - `src/git/diff.rs`, `src/git/worktree.rs`, `src/observer/conflict.rs`: Recorded `base_commit` in `WorktreeMetadata`; added `changed_files_since()` combining `git diff --name-only -z <base>...HEAD` + `git status --porcelain`; upgraded `ConflictRadar` to `ConflictTarget` so conflicts & `Δ` counts stay accurate after agents commit.
+  - `src/config.rs`, `src/observer/verifier.rs`, `src/runner/mod.rs`, `src/cli.rs`, `src/ui/mod.rs`: Added `[verify]` table (`command`, `timeout_secs = 300`) with legacy string compat + `--verify-timeout`; added process-group/Job-Object isolated verify runner with timeout, cancellation, and managed `VerifyHandle` joined in `TaskManager::terminate_all()`; rejected TUI `accept` immediately without blocking when target task is still running or verifying.
+  - `src/runner/pty_worker.rs`, `src/runner/mod.rs`, `src/ui/mod.rs`, `src/cli.rs`: Added RAII `SignalShutdown` (`SIGTERM`/`SIGHUP`/`SIGINT`) across TUI and headless modes ensuring terminal restoration and full grandchild reaping.
+  - `src/git/worktree.rs` & `src/sandbox/hydrate.rs`: Atomic temp-file + `fs::rename` metadata writes; `allocate_port_excluding()` skipping all active metadata ports and in-process reservations.
+  - Expanded unit tests, `tests/observer_flow.rs` (9 tests), and `tests/worktree_flow.rs` (14 tests).
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (88 passed, 0 failed).

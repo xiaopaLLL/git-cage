@@ -66,6 +66,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
             id: id.into(),
             branch: branch_name(id),
             agent: None,
+            base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
             path: create_worktree(&ctx, id, None)?,
             port: 4000,
             hydrated_copies: Vec::new(),
@@ -161,6 +162,8 @@ fn auto_verifier_runs_on_zero_exit_and_skips_nonzero() -> Result<()> {
                     ("CAGE_PORT".into(), "4000".into()),
                 ],
                 verify_cmd: Some(verify.into()),
+                verify_timeout: Duration::from_secs(30),
+                base_commit: None,
                 rows: 24,
                 cols: 80,
             },
@@ -258,4 +261,256 @@ fn cli_headless_verify_pass_and_fail() -> Result<()> {
         "{log}"
     );
     Ok(())
+}
+
+#[test]
+fn radar_tracks_clean_commits_and_deduplicates_later_edits() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    let (tx, _rx) = mpsc::channel();
+    let mut manager = TaskManager::new(tx);
+    let shared = Path::new("shared.txt");
+    for id in ["task-b", "task-a"] {
+        let task = WorktreeMetadata {
+            id: id.into(),
+            branch: branch_name(id),
+            agent: None,
+            base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
+            path: create_worktree(&ctx, id, None)?,
+            port: 4000,
+            hydrated_copies: Vec::new(),
+        };
+        fs::write(task.path.join(shared), id)?;
+        run_git(&task.path, &["add", "shared.txt"])?;
+        run_git(
+            &task.path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "edit",
+            ],
+        )?;
+        assert!(run_git(&task.path, &["status", "--porcelain"])?.is_empty());
+        manager.register_existing_worktree(task);
+    }
+    let targets = manager.worktree_targets();
+    let snapshot = git_cage::observer::conflict::scan_worktrees(&targets);
+    assert_eq!(snapshot.changed_counts["task-a"], 1);
+    assert_eq!(snapshot.changed_counts["task-b"], 1);
+    assert_eq!(snapshot.conflicts[shared], ["task-a", "task-b"]);
+    let path = &manager.get("task-a").unwrap().worktree_path;
+    fs::write(path.join(shared), "edit again")?;
+    fs::write(path.join("extra file"), "new")?;
+    let snapshot = git_cage::observer::conflict::scan_worktrees(&targets);
+    assert_eq!(snapshot.changed_counts["task-a"], 2);
+    assert_eq!(snapshot.conflicts[shared], ["task-a", "task-b"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_timeout_overrides_verify_table() -> Result<()> {
+    let repo = TempRepo::new()?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        "[verify]\ncommand = 'sleep 2'\ntimeout_secs = 30\n",
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_cage"))
+        .current_dir(&repo.0)
+        .args(["run", "--no-tui", "--verify-timeout", "0", "--", "true"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Verification timed out after 0s"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+mod process_cleanup {
+    use super::*;
+    use anyhow::ensure;
+    use std::{process::Stdio, thread};
+
+    fn wait_for_pid(file: &Path) -> Result<u32> {
+        let start = Instant::now();
+        loop {
+            if let Ok(text) = fs::read_to_string(file) {
+                if let Some((_, pid)) = text.trim().split_once('=') {
+                    return Ok(pid.parse()?);
+                }
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "No PID in {}",
+                file.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_reaped(pid: u32) -> Result<()> {
+        let start = Instant::now();
+        while Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()?
+            .status
+            .success()
+        {
+            ensure!(
+                start.elapsed() < Duration::from_secs(1),
+                "Child {pid} still alive"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sigterm_reaps_headless_pty_grandchild() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
+        let mut cage = Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&repo.0)
+            .args([
+                "run",
+                "--no-tui",
+                "--name",
+                "sigterm-test",
+                "--",
+                "sh",
+                "-c",
+                r#"sleep 30 & echo "GRANDCHILD=$!" > pid.txt; wait"#,
+            ])
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let pid = match wait_for_pid(&ctx.worktrees_dir.join("sigterm-test").join("pid.txt")) {
+            Ok(pid) => pid,
+            Err(error) => {
+                let _ = cage.kill();
+                let output = cage.wait_with_output()?;
+                return Err(error.context(format!("cage startup failed: {output:?}")));
+            }
+        };
+        let start = Instant::now();
+        assert!(Command::new("kill")
+            .args(["-TERM", &cage.id().to_string()])
+            .status()?
+            .success());
+        while cage.try_wait()?.is_none() {
+            if start.elapsed() >= Duration::from_secs(3) {
+                let _ = cage.kill();
+                let _ = cage.wait();
+                panic!("cage did not exit on SIGTERM");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = cage.wait_with_output()?;
+        assert_reaped(pid)?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Interrupted by signal"),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_timeout_reaps_background_child() -> Result<()> {
+        use git_cage::observer::verifier::run_verify_with_options;
+        let repo = TempRepo::new()?;
+        let start = Instant::now();
+        let outcome = run_verify_with_options(
+            &repo.0,
+            r#"sh -c 'sleep 30 & echo "VPID=$!"; wait'"#,
+            &[],
+            Duration::from_millis(400),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let VerifyOutcome::Failed {
+            exit_code: -1,
+            output,
+        } = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        assert!(output.contains("timed out"), "{output}");
+        let pid = output
+            .lines()
+            .find_map(|line| line.strip_prefix("VPID="))
+            .unwrap()
+            .parse()?;
+        assert_reaped(pid)
+    }
+
+    #[test]
+    fn dropping_manager_cancels_active_verification() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let (tx, rx) = mpsc::channel();
+        let mut manager = TaskManager::new(tx);
+        manager.spawn_task(
+            TaskSpec {
+                id: "managed".into(),
+                agent_label: "local".into(),
+                branch: branch_name("managed"),
+                base_commit: None,
+                worktree_path: repo.0.clone(),
+                port: 4000,
+                command: CommandSpec {
+                    program: "true".into(),
+                    args: vec![],
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                extra_env: vec![],
+                verify_cmd: Some(r#"sleep 30 & echo "VPID=$!" > pid.txt; wait"#.into()),
+                verify_timeout: Duration::from_secs(30),
+                rows: 24,
+                cols: 80,
+            },
+            None,
+        )?;
+        let AppEvent::ProcessExited { task_id, exit_code } =
+            rx.recv_timeout(Duration::from_secs(3))?
+        else {
+            panic!("expected agent exit")
+        };
+        manager.apply_process_exited(&task_id, exit_code);
+        assert!(manager.get(&task_id).unwrap().is_verifying());
+        let pid = wait_for_pid(&repo.0.join("pid.txt"))?;
+        let start = Instant::now();
+        drop(manager);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_reaped(pid)
+    }
+
+    #[test]
+    fn verify_cancel_joins_and_reaps_background_child() -> Result<()> {
+        use git_cage::observer::verifier::spawn_verify;
+        let repo = TempRepo::new()?;
+        let (tx, rx) = mpsc::channel();
+        let mut handle = spawn_verify(
+            "cancel".into(),
+            repo.0.clone(),
+            r#"sleep 30 & echo "VPID=$!" > pid.txt; wait"#.into(),
+            vec![],
+            Duration::from_secs(30),
+            tx,
+        )?;
+        let pid = wait_for_pid(&repo.0.join("pid.txt"))?;
+        let start = Instant::now();
+        handle.cancel_and_join();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(rx.try_recv()?, AppEvent::VerifyFinished {outcome: VerifyOutcome::Failed {exit_code:-1, output}, ..} if output.contains("cancelled"))
+        );
+        assert_reaped(pid)
+    }
 }

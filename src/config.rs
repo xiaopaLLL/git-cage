@@ -5,19 +5,51 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CageConfig {
     #[serde(default)]
     pub hydrate: HydrateConfig,
-    pub verify: Option<String>,
+    pub verify: Option<VerifyConfig>,
     #[serde(default = "default_port")]
     pub base_port: u16,
     #[serde(default)]
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub adapters: BTreeMap<String, CustomAdapterConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum VerifyConfig {
+    Command(String),
+    Table {
+        command: Option<String>,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+}
+
+fn default_timeout_secs() -> u64 {
+    crate::observer::verifier::DEFAULT_VERIFY_TIMEOUT.as_secs()
+}
+
+impl VerifyConfig {
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::Command(cmd) => Some(cmd),
+            Self::Table { command, .. } => command.as_deref(),
+        }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        match self {
+            Self::Command(_) => crate::observer::verifier::DEFAULT_VERIFY_TIMEOUT,
+            Self::Table { timeout_secs, .. } => Duration::from_secs(*timeout_secs),
+        }
+    }
 }
 
 fn default_port() -> u16 {
@@ -121,6 +153,27 @@ symlink = []
 mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
+
+    #[test]
+    fn verify_accepts_legacy_strings_and_tables() -> Result<()> {
+        let repo = TempRepo::new()?;
+        for (value, cmd, secs) in [
+            ("verify = 'cargo test'", Some("cargo test"), 300),
+            ("[verify]\ncommand = 'cargo test'", Some("cargo test"), 300),
+            ("[verify]\ntimeout_secs = 45", None, 45),
+            (
+                "[verify]\ncommand = 'make'\ntimeout_secs = 12",
+                Some("make"),
+                12,
+            ),
+        ] {
+            fs::write(repo.0.join(".cage.toml"), value)?;
+            let verify = CageConfig::load(&repo.0)?.verify.unwrap();
+            assert_eq!(verify.command(), cmd);
+            assert_eq!(verify.timeout(), Duration::from_secs(secs));
+        }
+        Ok(())
+    }
 
     #[test]
     fn template_defaults_and_overrides() -> Result<()> {

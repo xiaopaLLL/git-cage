@@ -490,6 +490,7 @@ fn snapshot_keeps_staged_copies_out_and_handles_literal_paths_and_deletions() ->
             branch: "cage/alpha".into(),
             port: 4000,
             agent: None,
+            base_commit: None,
             hydrated_copies: vec![PathBuf::from(".").join("local"), "b".into()],
         },
     )?;
