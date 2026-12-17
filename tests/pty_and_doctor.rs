@@ -69,15 +69,23 @@ fn doctor_inside_and_outside_repo() -> Result<()> {
         "[adapters.local]\nprogram='echo'\n",
     )?;
     let output = repo.cage(&["doctor"])?;
-    for label in [
-        "Sandbox", "codex", "claude", "aider", "local", "cursor", "code", "zed",
-    ] {
+    for label in ["Sandbox", "local", "cursor", "code", "zed"] {
         assert!(output.contains(label), "{output}");
     }
     fs::rename(repo.0.join(".git"), repo.0.join("git-backup"))?;
-    let output = repo.cage(&["doctor"])?;
-    assert!(output.contains("Sandbox"));
-    assert!(!output
+    let outside = repo.cage(&["doctor"])?;
+    for report in [&output, &outside] {
+        for id in ["codex", "claude", "aider", "dsh", "gemini", "opencode"] {
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(id)),
+                "{report}"
+            );
+        }
+    }
+    assert!(outside.contains("Sandbox"));
+    assert!(!outside
         .lines()
         .any(|line| line.trim_start().starts_with("local ")));
     Ok(())

@@ -34,15 +34,17 @@ pub fn resolve_adapter(
     if name == Some("generic") || (name.is_none() && !passthrough_args.is_empty()) {
         return Ok(Box::new(GenericAdapter));
     }
+    let mut builtins = builtin_adapters();
     if let Some(id) = name {
         if let Some(cfg) = config.adapters.get(id) {
             return Ok(Box::new(CustomAdapter::new(id.to_owned(), cfg.clone())));
         }
-        if let Some(adapter) = builtin_adapters().into_iter().find(|a| a.id() == id) {
-            return Ok(adapter);
+        if let Some(index) = builtins.iter().position(|a| a.id() == id) {
+            return Ok(builtins.swap_remove(index));
         }
     }
-    let mut available = vec!["codex", "claude", "aider", "generic"];
+    let mut available: Vec<_> = builtins.iter().map(|adapter| adapter.id()).collect();
+    available.push("generic");
     for id in config.adapters.keys() {
         if !available.contains(&id.as_str()) {
             available.push(id);

@@ -10,6 +10,9 @@ use std::{
 pub struct CodexAdapter;
 pub struct ClaudeAdapter;
 pub struct AiderAdapter;
+pub struct DshAdapter;
+pub struct GeminiAdapter;
+pub struct OpenCodeAdapter;
 pub struct GenericAdapter;
 
 pub fn builtin_adapters() -> Vec<Box<dyn AgentAdapter>> {
@@ -17,15 +20,27 @@ pub fn builtin_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(CodexAdapter),
         Box::new(ClaudeAdapter),
         Box::new(AiderAdapter),
+        Box::new(DshAdapter),
+        Box::new(GeminiAdapter),
+        Box::new(OpenCodeAdapter),
     ]
 }
 
-fn config_paths(dir: &str, name: &str) -> Vec<PathBuf> {
+fn home_dir() -> Option<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(home) = env::var_os(key)
+    env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-    else {
+}
+
+fn config_override(value: Option<&OsStr>) -> Option<PathBuf> {
+    let path = Path::new(value.filter(|v| !v.is_empty())?);
+    // Preserve invalid overrides so sandbox validation can reject them.
+    Some(crate::sandbox::resolve_config_rw_dir(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+fn config_paths(dir: &str, name: &str) -> Vec<PathBuf> {
+    let Some(home) = home_dir() else {
         return Vec::new();
     };
     let mut paths = vec![home.join(dir)];
@@ -40,14 +55,21 @@ fn config_paths(dir: &str, name: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn command(
-    adapter: &dyn AgentAdapter,
+fn builtin_args(
     mut args: Vec<String>,
-    prompt: Option<&str>,
     tail: &[String],
-) -> CommandSpec {
-    args.extend(prompt.map(str::to_owned));
+    prompt_flag: Option<&str>,
+    prompt: Option<&str>,
+) -> Vec<String> {
     args.extend_from_slice(tail);
+    if let Some(text) = prompt {
+        args.extend(prompt_flag.map(str::to_owned));
+        args.push(text.into());
+    }
+    args
+}
+
+fn command(adapter: &dyn AgentAdapter, args: Vec<String>) -> CommandSpec {
     CommandSpec {
         program: adapter.binary_name().to_owned(),
         args,
@@ -64,7 +86,10 @@ impl AgentAdapter for CodexAdapter {
         self.id()
     }
     fn config_rw_paths(&self) -> Vec<PathBuf> {
-        config_paths(".codex", self.id())
+        match config_override(env::var_os("CODEX_HOME").as_deref()) {
+            Some(dir) => vec![dir],
+            None => config_paths(".codex", self.id()),
+        }
     }
     fn build_command(
         &self,
@@ -77,20 +102,18 @@ impl AgentAdapter for CodexAdapter {
             args.push("exec".into());
         }
         if auto_approve {
-            args.push("--full-auto".into());
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
-        Ok(command(self, args, prompt, tail))
+        Ok(command(self, builtin_args(args, tail, None, prompt)))
     }
 }
 
 impl ClaudeAdapter {
     fn config_dirs(&self, env_dir: Option<&OsStr>) -> Vec<PathBuf> {
-        let Some(dir) = env_dir.filter(|dir| !dir.is_empty()) else {
-            return config_paths(".claude", self.id());
-        };
-        let path = Path::new(dir);
-        // Keep invalid entries for sandbox validation instead of granting the defaults.
-        vec![crate::sandbox::resolve_config_rw_dir(path).unwrap_or_else(|_| path.to_owned())]
+        match config_override(env_dir) {
+            Some(dir) => vec![dir],
+            None => config_paths(".claude", self.id()),
+        }
     }
 
     fn configured_command(&self, args: Vec<String>, env_dir: Option<&OsStr>) -> CommandSpec {
@@ -130,11 +153,7 @@ impl AgentAdapter for ClaudeAdapter {
         if auto_approve {
             args.push("--dangerously-skip-permissions".into());
         }
-        if prompt.is_some() {
-            args.push("-p".into());
-        }
-        args.extend(prompt.map(str::to_owned));
-        args.extend_from_slice(tail);
+        let args = builtin_args(args, tail, Some("-p"), prompt);
         Ok(self.configured_command(args, env::var_os("CLAUDE_CONFIG_DIR").as_deref()))
     }
 }
@@ -159,10 +178,106 @@ impl AgentAdapter for AiderAdapter {
         if auto_approve {
             args.push("--yes-always".into());
         }
-        if prompt.is_some() {
-            args.push("--message".into());
+        Ok(command(
+            self,
+            builtin_args(args, tail, Some("--message"), prompt),
+        ))
+    }
+}
+
+impl AgentAdapter for DshAdapter {
+    fn id(&self) -> &str {
+        "dsh"
+    }
+    fn binary_name(&self) -> &str {
+        self.id()
+    }
+    fn config_rw_paths(&self) -> Vec<PathBuf> {
+        config_override(env::var_os("DSH_HOME").as_deref())
+            .or_else(|| home_dir().map(|home| home.join(".dsh")))
+            .into_iter()
+            .collect()
+    }
+    fn build_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut args = vec![if prompt.is_some() { "headless" } else { "tui" }.into()];
+        if prompt.is_some() && auto_approve {
+            args.extend(["--approval-policy".into(), "never".into()]);
         }
-        Ok(command(self, args, prompt, tail))
+        Ok(command(self, builtin_args(args, tail, None, prompt)))
+    }
+}
+
+impl AgentAdapter for GeminiAdapter {
+    fn id(&self) -> &str {
+        "gemini"
+    }
+    fn binary_name(&self) -> &str {
+        self.id()
+    }
+    fn config_rw_paths(&self) -> Vec<PathBuf> {
+        config_override(env::var_os("GEMINI_CLI_HOME").as_deref())
+            .or_else(home_dir)
+            .map(|home| home.join(".gemini"))
+            .into_iter()
+            .collect()
+    }
+    fn build_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut args = vec![];
+        if auto_approve {
+            args.extend(["--approval-mode".into(), "yolo".into()]);
+        }
+        Ok(command(
+            self,
+            builtin_args(args, tail, Some("--prompt"), prompt),
+        ))
+    }
+}
+
+impl AgentAdapter for OpenCodeAdapter {
+    fn id(&self) -> &str {
+        "opencode"
+    }
+    fn binary_name(&self) -> &str {
+        self.id()
+    }
+    fn config_rw_paths(&self) -> Vec<PathBuf> {
+        let home = home_dir();
+        let mut paths = Vec::new();
+        let config = config_override(env::var_os("OPENCODE_CONFIG_DIR").as_deref()).or_else(|| {
+            home.as_ref()
+                .map(|dir| dir.join(".config").join("opencode"))
+        });
+        paths.extend(config);
+        if let Some(home) = home {
+            paths.push(home.join(".local").join("share").join("opencode"));
+            paths.push(home.join(".cache").join("opencode"));
+        }
+        paths
+    }
+    fn build_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut args = vec![];
+        if prompt.is_some() {
+            args.push("run".into());
+        }
+        if auto_approve {
+            args.push("--auto".into());
+        }
+        Ok(command(self, builtin_args(args, tail, None, prompt)))
     }
 }
 
@@ -233,13 +348,12 @@ impl AgentAdapter for CustomAdapter {
         if auto_approve {
             args.extend_from_slice(&self.cfg.auto_approve_args);
         }
-        if substituted {
-            return Ok(command(self, args, None, tail));
-        }
-        if prompt.is_some() {
+        if let Some(text) = prompt.filter(|_| !substituted) {
             args.extend(self.cfg.prompt_flag.iter().cloned());
+            args.push(text.into());
         }
-        Ok(command(self, args, prompt, tail))
+        args.extend_from_slice(tail);
+        Ok(command(self, args))
     }
 }
 
@@ -255,38 +369,194 @@ mod tests {
     #[test]
     fn builtin_commands() -> Result<()> {
         let _repo = TempRepo::new()?;
-        let tail = ["--tail".into()];
-        for (adapter, expected) in builtin_adapters().into_iter().zip([
-            ["exec", "--full-auto", "two words", "--tail"],
-            [
-                "--dangerously-skip-permissions",
-                "-p",
-                "two words",
-                "--tail",
-            ],
-            ["--yes-always", "--message", "two words", "--tail"],
-        ]) {
-            let spec = adapter.build_command(Some("two words"), true, &tail)?;
-            assert_eq!(spec.program, adapter.id());
-            assert_eq!(spec.args, expected);
+        let tail = ["--model".into(), "model name".into()];
+        let bypass = "--dangerously-bypass-approvals-and-sandbox";
+        let skip = "--dangerously-skip-permissions";
+        let cases = [
+            (
+                "codex",
+                vec!["exec", bypass, "--model", "model name", "two words"],
+                vec!["exec", "two words"],
+                vec![bypass],
+                vec![],
+            ),
+            (
+                "claude",
+                vec![skip, "--model", "model name", "-p", "two words"],
+                vec!["-p", "two words"],
+                vec![skip],
+                vec![],
+            ),
+            (
+                "aider",
+                vec![
+                    "--yes-always",
+                    "--model",
+                    "model name",
+                    "--message",
+                    "two words",
+                ],
+                vec!["--message", "two words"],
+                vec!["--yes-always"],
+                vec![],
+            ),
+            (
+                "dsh",
+                vec![
+                    "headless",
+                    "--approval-policy",
+                    "never",
+                    "--model",
+                    "model name",
+                    "two words",
+                ],
+                vec!["headless", "two words"],
+                vec!["tui"],
+                vec!["tui"],
+            ),
+            (
+                "gemini",
+                vec![
+                    "--approval-mode",
+                    "yolo",
+                    "--model",
+                    "model name",
+                    "--prompt",
+                    "two words",
+                ],
+                vec!["--prompt", "two words"],
+                vec!["--approval-mode", "yolo"],
+                vec![],
+            ),
+            (
+                "opencode",
+                vec!["run", "--auto", "--model", "model name", "two words"],
+                vec!["run", "two words"],
+                vec!["--auto"],
+                vec![],
+            ),
+        ];
+        let adapters = builtin_adapters();
+        assert_eq!(adapters.len(), cases.len());
+        for (adapter, (id, approved, plain, interactive_auto, interactive)) in
+            adapters.iter().zip(cases)
+        {
+            assert_eq!(adapter.id(), id);
+            let resolved = resolve_adapter(Some(id), &[], &CageConfig::default())?;
+            let spec = resolved.build_command(Some("two words"), true, &tail)?;
+            assert_eq!(spec.program, id);
+            assert_eq!(spec.args, approved, "{id}");
             assert_eq!(spec.rw_config_dirs, adapter.config_rw_paths());
-            assert_eq!(adapter.build_command(None, false, &tail)?.args, tail);
+            assert_eq!(
+                adapter.build_command(Some("two words"), false, &[])?.args,
+                plain,
+                "{id}"
+            );
+            for (auto, mut expected) in [(true, interactive_auto), (false, interactive)] {
+                expected.extend(["--model", "model name"]);
+                assert_eq!(
+                    adapter.build_command(None, auto, &tail)?.args,
+                    expected,
+                    "{id}"
+                );
+            }
         }
-        assert_eq!(
-            CodexAdapter.build_command(None, true, &[])?.args,
-            ["--full-auto"]
-        );
-        assert_eq!(
-            CodexAdapter.build_command(Some("p"), false, &[])?.args,
-            ["exec", "p"]
-        );
-        assert_eq!(
-            ClaudeAdapter.build_command(Some("p"), false, &[])?.args,
-            ["-p", "p"]
-        );
-        assert_eq!(
-            AiderAdapter.build_command(Some("p"), false, &[])?.args,
-            ["--message", "p"]
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_config_overrides() -> Result<()> {
+        const CASE: &str = "CAGE_TEST_ADAPTER_CONFIG_CASE";
+        let repo = TempRepo::new()?;
+        if let Ok(case) = env::var(CASE) {
+            let home = home_dir().context("Missing test home")?;
+            let config = home.join(".config");
+            let custom = match case.as_str() {
+                "absolute" => Some(home.join("custom dir")),
+                "expanded" => Some(home.join("settings")),
+                "invalid" => Some(PathBuf::from("relative")),
+                _ => None,
+            };
+            let codex = match &custom {
+                Some(dir) => vec![dir.clone()],
+                None => vec![home.join(".codex"), config.join("codex")],
+            };
+            assert_eq!(CodexAdapter.config_rw_paths(), codex);
+            assert_eq!(
+                DshAdapter.config_rw_paths(),
+                [custom.clone().unwrap_or_else(|| home.join(".dsh"))]
+            );
+            assert_eq!(
+                GeminiAdapter.config_rw_paths(),
+                [custom.as_ref().unwrap_or(&home).join(".gemini")]
+            );
+            assert_eq!(
+                OpenCodeAdapter.config_rw_paths(),
+                [
+                    custom.unwrap_or_else(|| config.join("opencode")),
+                    home.join(".local").join("share").join("opencode"),
+                    home.join(".cache").join("opencode"),
+                ]
+            );
+            assert_eq!(
+                AiderAdapter.config_rw_paths(),
+                [home.join(".aider"), config.join("aider")]
+            );
+            assert_eq!(
+                ClaudeAdapter.config_rw_paths(),
+                [home.join(".claude"), home.join(".claude.json")]
+            );
+            return Ok(());
+        }
+
+        // Isolate environment changes from parallel tests.
+        std::fs::write(repo.0.join(".claude.json"), "{}")?;
+        for (case, value) in [
+            ("unset", None),
+            ("empty", Some(PathBuf::new())),
+            ("absolute", Some(repo.0.join("custom dir"))),
+            ("expanded", Some(Path::new("~").join("settings"))),
+            ("invalid", Some(PathBuf::from("relative"))),
+        ] {
+            let mut child = std::process::Command::new(env::current_exe()?);
+            child
+                .arg("builtin_config_overrides")
+                .env(CASE, case)
+                .env("HOME", &repo.0)
+                .env("USERPROFILE", &repo.0)
+                .env_remove("CLAUDE_CONFIG_DIR");
+            for key in [
+                "CODEX_HOME",
+                "DSH_HOME",
+                "GEMINI_CLI_HOME",
+                "OPENCODE_CONFIG_DIR",
+            ] {
+                if let Some(path) = &value {
+                    child.env(key, path);
+                } else {
+                    child.env_remove(key);
+                }
+            }
+            let output = child.output()?;
+            assert!(output.status.success(), "{case}: {output:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn available_adapters_include_custom_names_once() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let config = toml::from_str(
+            "[adapters.codex]\nprogram='override'\n[adapters.local]\nprogram='echo'",
+        )?;
+        let error = resolve_adapter(Some("unknown"), &[], &config)
+            .err()
+            .context("Expected unknown adapter")?;
+        assert!(
+            error.to_string().contains(
+                "Available adapters: codex, claude, aider, dsh, gemini, opencode, generic, local."
+            ),
+            "{error}"
         );
         Ok(())
     }
@@ -395,7 +665,7 @@ rw_config_dirs=["~/settings"]
         );
         assert_eq!(adapter.build_command(None, false, &[])?.args, ["start"]);
         let probes = probe_adapters(&config);
-        assert_eq!(probes.len(), 3);
+        assert_eq!(probes.len(), builtin_adapters().len());
         assert!(probes
             .iter()
             .any(|p| p.id == "codex" && p.binary == "local-tool"));
