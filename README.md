@@ -1,29 +1,106 @@
-[English](README.md) | [中文](README_ZH.md)
+<div align="center">
 
-# git-cage
+# git-cage (`cage`)
 
-Run coding agents side by side in separate Git worktrees, compare their changes and checks, then merge the result you choose. The `cage` binary is synchronous, multithreaded Rust. It uses native `git worktree` and your Git configuration, with no `libgit2` or container runtime.
+**Zero-config, Docker-free Git worktree sandbox & TUI orchestrator for running coding agents in parallel.**
 
-- Reuse `codex`, `claude` or `aider` on your PATH with zero cage configuration. Define a custom adapter or run any command after `--`.
-- The host CLI manages authentication. Cage has no API key store and sends no telemetry.
-- Each task gets `.cage/worktrees/<id>` and branch `cage/<id>`. Cage adds `.cage/` to `.git/info/exclude` once and never edits `.gitignore`.
+Run `codex`, `claude`, `aider`, or any custom CLI side by side in isolated worktrees—watch live PTYs, spot cross-branch file conflicts in real time, auto-verify with your test suite, inspect diffs, and squash-merge the winner in one keypress.
 
-## Security threat model
+[![CI](https://github.com/xiaopaLLL/git-cage/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaopaLLL/git-cage/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xiaopaLLL/git-cage?display_name=tag&color=blue)](https://github.com/xiaopaLLL/git-cage/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#sandbox-tiers)
 
-**Use trusted repositories and trusted prompts only.** The OS Filesystem tier provides a **Write Fence** against accidental agent writes. By default it protects the main checkout, host paths outside the write allowlist, and shared Git refs and reflogs outside the cage namespace, including `main` and tags. Tasks can write to `refs/heads/cage/` and `logs/refs/heads/cage/`, including other tasks’ branches.
+**[English](README.md) · [简体中文](README_ZH.md)**
 
-Cage **does not isolate host filesystem reads or network egress**. Process Tree Only and Disabled provide no filesystem write fence. Verification commands run outside the agent sandbox. Do not use Cage to run untrusted or malicious code or adversarial prompts.
+<br />
 
-## Quick start
+![git-cage live demo: racing codex and claude in parallel worktrees with Landlock sandbox, conflict radar, auto-verification, diff view, and one-key squash merge](assets/demo.gif)
 
-With Git and Rust 1.89+ installed, run these commands from the git-cage source checkout.
+<sub>Real terminal capture of <code>cage race --agents codex,claude -p "Add TTL expiration" --verify "cargo test --lib"</code> under Linux Landlock.</sub>
+
+</div>
+
+---
+
+## Why `git-cage`?
+
+Running multiple coding agents on the same repository usually forces a bad trade-off: let them trample each other in one working tree, juggle manual `git worktree` shells, or wait on heavy Docker images and re-authenticate your CLIs inside containers.
+
+`git-cage` is a **single synchronous, multithreaded Rust binary** built directly on native `git worktree` and OS-level sandboxing:
+
+- **Zero-config host CLI reuse** — Automatically detects `codex`, `claude`, and `aider` on your `PATH`, reuses your existing login/auth, stores **no API keys**, and sends **zero telemetry**. Add custom adapters in `.cage.toml` or pass any command after `--`.
+- **Instant worktree isolation** — Each task gets `.cage/worktrees/<id>`, branch `cage/<id>`, and a unique `CAGE_PORT`. Cage appends `.cage/` to `.git/info/exclude` once and **never touches `.gitignore`**.
+- **OS-level filesystem write fence** — Uses Linux **Landlock** and macOS **Seatbelt** to block accidental writes to your main checkout, host paths outside the allowlist, and shared Git refs like `main` and tags (Windows provides Win32 Job Object process-tree cleanup).
+- **Agent racing & auto-verification** — Launch `cage race --agents codex,claude` on the same prompt, run `--verify "cargo test"` automatically after exit, and compare winners side by side.
+- **Real-time Conflict Radar & built-in Diff view** — Spots files modified across multiple worktrees every 2 seconds, previews colored diffs (`d`) and verification logs (`v`) inside the TUI, and merges or squashes (`m`) cleanly with automatic rollback on conflict.
+
+### How it compares
+
+| Capability | `git-cage` | Manual `git worktree` | Docker / Devcontainer |
+| --- | :---: | :---: | :---: |
+| Startup latency | **Instant (~ms)** | Instant | Seconds to minutes |
+| Reuses host `codex` / `claude` / `aider` auth | **Yes (zero config)** | Yes | Manual env/volume forwarding |
+| Native Git SSH / GPG / global config | **Yes (native `git`)** | Yes | Extra host mounts |
+| Filesystem write fence protecting `main` | **OS kernel (Linux/macOS)** | None | Container isolation |
+| Live multi-agent TUI + scrollback + attach | **Built-in** | Manual tmux panes | Manual setup |
+| Real-time cross-worktree conflict radar | **Built-in** | None | None |
+| Agent racing + auto `--verify` + 1-key squash | **Built-in** | Manual scripts | Manual scripts |
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="assets/dashboard.png" alt="Split-pane TUI dashboard with Conflict Radar and auto-verification" />
+      <p align="center"><b>Split-Pane TUI + Conflict Radar + Auto-Verify</b><br /><sub>Live PTY streaming, Landlock tier status, shared-file conflict alerts, and automatic test badges.</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/diff-view.png" alt="Built-in colored Diff view inside git-cage TUI" />
+      <p align="center"><b>Built-in Colored Diff View (<code>d</code>)</b><br /><sub>Inspect <code>--stat</code> summary, committed + uncommitted hunks, and untracked files before merging.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Installation
+
+### Pre-built binaries (recommended)
+
+Download the archive and SHA-256 checksum for your platform from the [GitHub Releases](https://github.com/xiaopaLLL/git-cage/releases) page:
+
+- **Linux (`x86_64-unknown-linux-gnu`)**: `cage-x86_64-unknown-linux-gnu.tar.gz`
+- **macOS Apple Silicon (`aarch64-apple-darwin`)**: `cage-aarch64-apple-darwin.tar.gz`
+- **macOS Intel (`x86_64-apple-darwin`)**: `cage-x86_64-apple-darwin.tar.gz`
+- **Windows (`x86_64-pc-windows-msvc`)**: `cage-x86_64-pc-windows-msvc.zip`
+
+Extract `cage` (`cage.exe` on Windows) to a directory on your `PATH`.
+
+### Install with Cargo (Rust 1.89+)
 
 ```sh
-cargo build --release --locked
+cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.1.0 --locked
+```
+
+### Build from source
+
+```sh
+git clone https://github.com/xiaopaLLL/git-cage.git
+cd git-cage
 cargo install --path . --locked
 ```
 
-In a project with at least one commit, try a local command first. This example needs no agent account.
+---
+
+## Quick start
+
+### 1. 30-second local smoke test (no agent account required)
+
+In any Git repository with at least one commit:
 
 ```sh
 cage doctor
@@ -32,73 +109,87 @@ cage run --name smoke --no-tui -- git status --short --branch
 cage clean --id smoke
 ```
 
-Before merging, commit or locally exclude the new `.cage.toml` so the main checkout is clean. In a Rust project with Codex and Claude installed and authenticated, compare two implementations.
+> [!TIP]
+> Before merging tasks later, commit the newly created `.cage.toml` (or add it to `.git/info/exclude`) so your main checkout stays clean.
+
+### 2. Race two coding agents and merge the winner
+
+In a project with `codex` and `claude` installed and authenticated:
 
 ```sh
-cage race --agents codex,claude -p "Add a regression test for empty input" --verify "cargo test"
+cage race --agents codex,claude \
+  -p "Add a regression test for empty input" \
+  --verify "cargo test"
 ```
 
-Wait for the checks, then press `q`. If you prefer the first result, inspect it in your editor and accept it. Keep the other result until you finish reviewing it.
+Inside the TUI dashboard:
+1. Watch both agents stream live output while **Conflict Radar** flags overlapping file edits.
+2. Wait for automatic `--verify` badges (`[PASS]` / `[FAIL]`).
+3. Press `j` / `k` to compare contenders, `d` to inspect colored diffs, `v` for verification logs, or `o` to open a worktree in Cursor / VS Code / Zed.
+4. Press `m` to merge or squash-merge (`s`) directly from the dashboard—or press `q` and merge from the CLI:
 
 ```sh
 cage open race-codex-1
 cage accept race-codex-1 --squash
 ```
 
-For a single agent, try `cage run -a codex --name docs -p "Document the public API"`.
+### 3. Run a single agent in an isolated worktree
+
+```sh
+cage run -a codex --name docs -p "Document the public API"
+```
+
+---
 
 ## Command reference
 
-Use `cage --version` (`-V`), `cage help <command>` or `cage <command> --help` (`-h`).
+Use `cage --version` (`-V`), `cage help <command>`, or `cage <command> --help` (`-h`).
 
 | Command | Arguments and options | Behavior |
 | --- | --- | --- |
-| `doctor` | — | Check Git, agents, editors and the host sandbox tier. |
-| `init` | `--write-config` | Prepare `.cage/`. The flag creates a default config if absent. |
-| `spawn <name>` | `--base <ref>` | Create and hydrate a worktree from `HEAD` or the given revision without launching an agent. |
-| `run` | `-a, --agent <name>`, `-p, --prompt <text>`, `--name <id>`, `-- <cmd...>` | Select an adapter or supply a command. With a named agent, arguments after `--` are appended. The prompt is optional. The default ID is `run-<Unix milliseconds>`. |
-| `race` | `--agents <a,b,...>`, `-p, --prompt <text>` | Requires at least one adapter and a shared prompt. IDs are `race-<agent>-<index>`, starting at 1. |
-| `run`, `race` | `--verify <command>`, `--verify-timeout <SECONDS>` | Override the check and its timeout independently. The default timeout is 300 seconds. |
-| `run`, `race` | `--no-tui`, `--no-sandbox`, `--unsafe-auto-approve` | Skip the dashboard, skip the filesystem write fence, or enable agent auto-approval even without a write fence. |
-| `ui` | — | Show saved worktrees with a neutral `IDLE` badge. Previous PTYs and check results are not restored. |
-| `open <id>` | `--with <editor>` | Launch the given executable or try `cursor`, `code`, then `zed`. |
-| `accept <id>` | `--squash`, `--keep`, `--prune-others` | Merge into the current branch. Use `--squash` for a single commit. |
-| `clean` | `--id <id>`, `--force` | Clean one task by ID or all tasks if omitted. |
+| `doctor` | — | Check Git, agents, editors, and the host sandbox tier. |
+| `init` | `--write-config` | Prepare `.cage/`. With `--write-config`, creates a default `.cage.toml` if absent. |
+| `spawn <name>` | `--base <ref>` | Create and hydrate a worktree from `HEAD` or `<ref>` without launching an agent. |
+| `run` | `-a, --agent <name>`, `-p, --prompt <text>`, `--name <id>`, `-- <cmd...>` | Select an adapter or supply a raw command. With a named agent, args after `--` are appended. Default ID: `run-<Unix ms>`. |
+| `race` | `--agents <a,b,...>`, `-p, --prompt <text>` | Requires at least one adapter and a shared prompt. IDs are `race-<agent>-<index>` starting at 1. |
+| `run`, `race` | `--verify <command>`, `--verify-timeout <SECONDS>` | Override verification command and timeout independently (default: 300 s). |
+| `run`, `race` | `--no-tui`, `--no-sandbox`, `--unsafe-auto-approve` | Stream headless output, skip the OS filesystem write fence, or enable agent auto-approval without a write fence. |
+| `ui` | — | Re-open the dashboard for saved worktrees (shown with neutral `IDLE` badges; past PTYs/logs are not restored). |
+| `open <id>` | `--with <editor>` | Launch the specified editor or auto-detect `cursor`, `code`, then `zed`. |
+| `accept <id>` | `--squash`, `--keep`, `--prune-others` | Merge into the current branch (`--squash` creates a single commit). |
+| `clean` | `--id <id>`, `--force` | Clean one task by ID, or all tasks when omitted. |
 
-### Review and cleanup
+### Review, snapshots, and cleanup safety
 
-`accept` requires a clean main checkout and refuses detached HEAD. It snapshots outstanding task changes, excluding recorded hydration copies and symlinks. The snapshot rejects untracked (`??`) sensitive files and newly staged additions, renames or copies whose sensitive paths were absent at `base_commit`. Examples include `.env`, `.env.*`, `*.pem`, `*.key` and `id_rsa`. On merge or squash conflicts Cage automatically aborts the operation and restores the main checkout.
+- **`accept` safety rails:** Requires a clean main checkout and refuses detached `HEAD`. Before merging, Cage snapshots outstanding task changes while excluding recorded hydration copies and symlinks. Snapshots automatically refuse untracked (`??`) sensitive files and newly staged additions, renames, or copies whose sensitive paths were absent at `base_commit` (e.g., `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`). On merge or squash conflicts, Cage aborts and restores the main checkout cleanly.
+- **Selective cleanup by default:** After a successful `accept`, **only the accepted worktree and branch are removed**. Pass `--keep` to retain all tasks, or `--prune-others` to discard all tasks (including unsaved edits). The two flags are mutually exclusive.
+- **Safe `clean`:** Uses `git worktree remove` and `git branch -d`, refusing dirty checkouts and unmerged branches (note that a squash merge leaves the original branch unmerged in Git history). **`--force` discards unmerged branches, local edits, and untracked files.**
+- **Task IDs & headless mode:** IDs are lowercased and keep ASCII letters, digits, `-`, and `_` (empty IDs become `task`; Windows reserved device names get a `task-` prefix). With `--no-tui`, `run` streams PTY output live, and `race` prints a summary table (exiting 0 if at least one contender exits 0 and passes verification).
 
-After success, **only the accepted worktree and branch are removed**. Use `--keep` to retain all tasks or `--prune-others` to discard all tasks, including unsaved changes. These options are mutually exclusive.
-
-`clean` uses `git worktree remove` and `git branch -d`, refusing dirty checkouts and unmerged branches. A squash can leave the original branch unmerged in Git’s history. **`--force` discards unmerged branches, local edits and untracked files.**
-
-Task IDs retain lowercase ASCII letters, digits, `-` and `_` after lowercasing. Empty IDs become `task`. Reserved device names get a `task-` prefix.
-
-With `--no-tui`, `run` streams PTY output. `race` prints a table and succeeds if at least one contender exits successfully and passes any configured check.
+---
 
 ## Dashboard keys
 
 | Mode | Keys | Action |
 | --- | --- | --- |
-| Normal | `j` / `↓`, `k` / `↑` | Select the next or previous task. |
+| Normal | `j` / `↓`, `k` / `↑` | Select next or previous task. |
 | Normal | `i` / `Enter` | Attach to the selected live PTY. |
-| Attached | `Ctrl+]` (also `Ctrl+5`) | Detach. The child receives `Esc`, `Ctrl+C`, Alt characters, F1–F12, navigation keys and paste (bracketed when requested by the child). |
-| Normal | `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d` | Scroll terminal history by 10 lines. `G` or `End` returns to live output. The default buffer holds 4,000 lines per task. |
-| Normal | `d` | Open the colored Diff view with a `--stat` summary, committed and uncommitted changes since the task base, and a list of untracked paths. |
-| Diff | `j` / `k`, ↓ / ↑, `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d` | Scroll by line or by 10 lines. `g` or `Home` jumps to the top. `d` or `Esc` returns to the terminal. |
-| Normal | `v` | Open the verification log. Scroll with `j`/`k` or arrows, jump to the top with `Home`, close with `v`, `q`, `Enter` or `Esc`. |
-| Normal | `o` | Open the selected worktree in an editor. |
-| Normal | `m` | Open the accept dialog. `m` or `Enter` merges, `s` squashes. In ConfirmAccept, `p` toggles pruning other tasks (off by default). |
-| Normal | `q` / `Ctrl+C` | Quit. While tasks or verifications are running, `q` asks for confirmation (`y`, `q` or `Enter`). `Ctrl+C` quits immediately. |
+| Attached | `Ctrl+]` (also `Ctrl+5`) | Detach. Forwards `Esc`, `Ctrl+C`, Alt chars, F1–F12, navigation keys, and bracketed paste to the child. |
+| Normal | `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d` | Scroll terminal history by 10 lines (`G` / `End` jumps back to live output; default buffer: 4,000 lines). |
+| Normal | `d` | Open colored Diff view (`--stat`, committed + uncommitted changes since base, and untracked paths). |
+| Diff | `j` / `k`, `↓` / `↑`, `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d` | Scroll by 1 or 10 lines (`g` / `Home` top; `d` / `Esc` back to terminal). |
+| Normal | `v` | Open verification log (`j`/`k`/arrows scroll, `Home` top, `v`/`q`/`Enter`/`Esc` close). |
+| Normal | `o` | Open the selected worktree in your desktop editor. |
+| Normal | `m` | Open the Accept dialog (`m`/`Enter` merge, `s` squash, `p` toggle pruning other tasks). |
+| Normal | `q` / `Ctrl+C` | Quit (`q` asks for confirmation while tasks or verifications are running; `Ctrl+C` exits immediately). |
 
-Cancel either confirmation with `n` or `Esc`.
+Cancel confirmation modals with `n` or `Esc`. While attached, the footer displays `[ATTACH | Ctrl+] to detach]`. On Unix, `run`, `race`, and `ui` handle `SIGTERM`, `SIGHUP`, and `SIGINT` gracefully—restoring the terminal and reaping guarded process trees (a second signal terminates immediately).
 
-The attach footer reads `[ATTACH | Ctrl+] to detach]`. On Unix, `run`, `race` and `ui` start graceful shutdown on `SIGTERM`, `SIGHUP` or `SIGINT`. Cage restores the terminal when the dashboard is open and tears down guarded process trees. A second signal from this set terminates Cage immediately, which can interrupt cleanup.
+---
 
 ## Configuration
 
-`.cage.toml` lives at the repository root. The example shows the defaults plus an optional check and an example custom adapter for `cage run -a local -p "..."`. Put top-level keys before the tables.
+Create `.cage.toml` at the repository root (or run `cage init --write-config`). Place top-level keys before tables:
 
 ```toml
 base_port = 4000
@@ -125,48 +216,64 @@ auto_approve_args = ["--yes"]
 rw_config_dirs = []
 ```
 
-- **Hydration is opt-in.** Both lists default to `[]`. Add repository-relative paths to `copy` for local copies or `symlink` for shared assets. Landlock keeps external symlink targets read-only unless separately granted write access. For Rust, use a per-worktree build directory or set `CARGO_TARGET_DIR` to a writable task-local path.
-- **Verification is optional.** Omit `[verify]` to skip checks by default. The legacy top-level `verify = "cargo test"` replaces the entire table and uses 300 seconds. After a zero exit code, Cage runs the check in the task directory via `sh -c` or Windows `cmd /C` outside the agent sandbox.
-- **Custom adapters** use `[adapters.<name>]` with a required `program`. Prompts are positional by default. `prompt_flag` precedes a supplied prompt. To control placement, replace `args` with the commented alternative. The `{prompt}` placeholder requires a prompt and takes precedence over `prompt_flag`. `auto_approve_args` follows the same tier rules as built-in flags.
-- **Write access** can be extended globally with `extra_rw_paths` or per adapter with `rw_config_dirs`. Use absolute or repository-relative paths.
-- **Task environment** includes `CAGE_TASK_ID` and `CAGE_PORT` (probed from `base_port`), plus `CAGE_RACE_AGENT` in races. Set `scrollback = 0` to disable terminal history.
+- **Hydration is opt-in.** Both lists default to `[]`. Add repository-relative paths to `copy` for task-local copies or `symlink` for shared read-only assets. Under Landlock, external symlink targets remain read-only unless explicitly allowed. For Rust repos, keep a per-worktree build directory or point `CARGO_TARGET_DIR` to a writable task-local path.
+- **Verification is optional.** Omit `[verify]` to skip automatic checks. Legacy top-level `verify = "cargo test"` is still supported (300 s timeout). After a zero exit code, Cage runs the command in the task directory via `sh -c` (or `cmd /C` on Windows) outside the agent sandbox.
+- **Custom adapters** live under `[adapters.<name>]` with a required `program`. Prompts are positional by default, or preceded by `prompt_flag`. Use `{prompt}` inside `args` to control exact placement (requires a prompt and overrides `prompt_flag`). `auto_approve_args` follows the same sandbox-tier gate as built-in adapters.
+- **Write allowlist extensions:** `extra_rw_paths` accepts absolute or repository-relative paths; per-adapter `rw_config_dirs` requires absolute or `~/` paths (relative paths are rejected to prevent accidental writes inside the main checkout).
+- **Task environment:** Every task receives `CAGE_TASK_ID` and `CAGE_PORT` (probed starting from `base_port`), plus `CAGE_RACE_AGENT` during `race`. Set `scrollback = 0` to disable scrollback buffering.
+
+---
 
 ## Architecture
 
-```text
-CLI -> TaskManager -> SandboxDriver -> PTY worker threads
-                                         |
-                                         v
-                         in-thread vt100::Parser -> TerminalDirty --+
-ConflictRadar (Git every 2 s) -----------> ConflictSnapshot --+-> AppEvent (mpsc)
-Verifier (after success) ------------------------> VerifyFinished --+         |
-                                                                              v
-                                                                     ratatui / tui-term
+```mermaid
+flowchart LR
+    CLI["CLI (clap)"] --> TM["TaskManager"]
+    TM --> SD["SandboxDriver<br/>(Landlock / Seatbelt / Job Object)"]
+    SD --> PTY["PTY Worker Threads<br/>(in-thread vt100::Parser)"]
+    PTY -->|"TerminalDirty / ProcessExited"| BUS["AppEvent (mpsc)"]
+    CR["ConflictRadar<br/>(Git poll every 2s)"] -->|"ConflictSnapshot"| BUS
+    VER["Verifier<br/>(post-exit test runner)"] -->|"VerifyFinished"| BUS
+    BUS --> UI["TUI Dashboard<br/>(ratatui + tui-term)"]
 ```
 
-Workers update a shared parser per PTY. The dashboard reads the parsed screen on redraw. Only lightweight events cross the channel. Every two seconds, ConflictRadar checks committed and uncommitted changes since each task’s base and flags paths changed in multiple worktrees. It excludes recorded hydration copies and symlinks.
+- **Zero async runtime, zero `libgit2`:** Pure `std::thread` + `std::sync::mpsc` + `Arc<Mutex<T>>` with native `git` subprocesses.
+- **Non-blocking TUI:** Each PTY worker thread parses ANSI bytes into its own `vt100::Parser` in place and sends only a lightweight `TerminalDirty` notification to the UI thread.
+- **Accurate Conflict Radar:** Polls committed and uncommitted changes since each task's `base_commit` (excluding recorded hydration copies and symlinks) and flags overlapping paths across active worktrees.
+- **Cross-process task leases:** Exclusive OS file locks at `.cage/locks/<id>.lock` prevent concurrent `accept` or `clean` operations while a task or verification is active.
 
-Cross-process task leases at `.cage/locks/<id>.lock` prevent concurrent `accept` or `clean` operations on active tasks.
+---
 
-## Sandbox tiers
+## Sandbox tiers & security threat model
 
-`cage doctor` reports host capability. Filesystem rules restrict writes. They do not isolate reads or network access.
+> [!IMPORTANT]
+> **Use trusted repositories and trusted prompts only.** The OS Filesystem tier provides a **Write Fence** against accidental agent writes—it **does not isolate host filesystem reads or network egress**. Process Tree Only and Disabled provide no filesystem write fence, and `--verify` commands run outside the agent sandbox. Do not use `git-cage` to run untrusted/malicious code or adversarial prompts.
 
-| Platform or setting | Tier | Scope and cleanup |
+Run `cage doctor` to inspect your host's active tier:
+
+| Platform or setting | Tier | Isolation & cleanup behavior |
 | --- | --- | --- |
-| Linux | OS Filesystem | Cage re-executes itself as `__sandbox-exec`, applies kernel Landlock and execs the command. `/` is read/execute by default. The main checkout is write-denied except for grants below. Cleanup recursively finds descendants via `/proc` and signals the process group. Without Landlock, falls back to Process Tree Only. |
-| macOS | OS Filesystem | `/usr/bin/sandbox-exec` applies a generated Seatbelt `.sb` profile. The RAII guard removes the profile and terminates the process group. Falls back to Process Tree Only if the tool is unavailable. |
-| Windows | Process Tree Only | An anonymous Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates assigned processes and their descendants on close, releasing their worktree locks. No filesystem restrictions. |
-| `--no-sandbox` or `sandbox.disable = true` | Disabled | Skips the OS filesystem write fence and keeps the process-tree guard for normal teardown and signal cleanup. |
+| **Linux** | OS Filesystem | Re-executes itself as `__sandbox-exec`, applies kernel Landlock rules (`/` read/execute; main checkout write-denied except narrow grants below), and `exec`s the child. Cleanup walks descendants via `/proc` and signals the process group. Falls back to Process Tree Only if Landlock is unavailable. |
+| **macOS** | OS Filesystem | Runs `/usr/bin/sandbox-exec` with a dynamically generated Seatbelt `.sb` profile. The RAII guard deletes the profile and terminates the process group. Falls back to Process Tree Only if unavailable. |
+| **Windows** | Process Tree Only | Assigns child processes to an anonymous Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, terminating the entire process tree on close so open handles don't block `git worktree remove`. No filesystem write fence. |
+| `--no-sandbox` or `sandbox.disable = true` | Disabled | Skips the OS filesystem write fence while keeping the process-tree guard for clean shutdown and signal teardown. |
 
-The write allowlist includes the task worktree, temporary directories such as `/tmp`, adapter configuration paths, `extra_rw_paths`, required devices, Git objects, the task’s Git metadata and the cage refs and reflogs described above. Cage skips broad grants that would expose the entire main checkout.
+**Default write allowlist (OS Filesystem tier):** the task worktree, temporary directories (e.g., `/tmp`), selected adapter config dirs, configured `extra_rw_paths`, required devices, shared Git objects, the task's Git worktree metadata, and the `refs/heads/cage/` + `logs/refs/heads/cage/` namespaces (protecting `main` and tags; tasks can still write within the `cage/` ref namespace). Any grant that would expose the entire main checkout is skipped.
 
-**Auto-approval defaults to on only at the active OS Filesystem tier.** Cage passes `--full-auto` to Codex, `--dangerously-skip-permissions` to Claude and `--yes-always` to Aider. Process Tree Only and Disabled omit these flags by default. Use `--unsafe-auto-approve` on `run` or `race` to override this protection without adding a write fence.
+**Tier-gated auto-approval:** Auto-approve flags (`--full-auto` for Codex, `--dangerously-skip-permissions` for Claude, `--yes-always` for Aider) are enabled **only** when `OS Filesystem` is active. Process Tree Only and Disabled omit them by default unless you explicitly pass `--unsafe-auto-approve`.
+
+---
 
 ## Known limitations
 
-- On Unix without cgroups, a grandchild that calls `setsid()` to leave the process group and outlives a parent that exits naturally may escape cleanup.
-- On Windows, a brief gap separates process creation from Job Object assignment. Cage handles fast exits during this gap without reporting a spurious failure.
-- The narrow write grant for `.git/refs/heads/cage` targets Git’s standard `files` ref backend. Cage has no specific support for `reftable` yet.
+- On Unix without cgroups, a grandchild process that calls `setsid()` to leave its process group and outlives a parent that exits normally may escape cleanup.
+- On Windows, a brief window exists between process creation and Job Object assignment (fast-exiting commands during this window are handled cleanly without spurious errors).
+- Narrow write grants for `.git/refs/heads/cage` target Git's standard `files` ref backend; the `reftable` ref backend is not specifically supported yet.
 
-[MIT License](LICENSE)
+---
+
+## Contributing & License
+
+Issues and pull requests are welcome! See [AGENTS.md](AGENTS.md) for architecture boundaries, engineering constraints, and required pre-commit checks (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`).
+
+Released under the [MIT License](LICENSE).
