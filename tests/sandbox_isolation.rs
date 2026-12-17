@@ -65,7 +65,12 @@ fn explicit_disable_allows_main_checkout_write() -> Result<()> {
     #[cfg(unix)]
     let args = ["sh", "-c", r#"touch "$CAGE_TEST_ALLOWED""#];
     #[cfg(windows)]
-    let args = ["cmd", "/d", "/c", r#"type nul > "%CAGE_TEST_ALLOWED%""#];
+    let args = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "New-Item -ItemType File -Path $env:CAGE_TEST_ALLOWED -Force | Out-Null",
+    ];
     let output = repo.run("nosandbox", true, &args)?;
     ensure!(output.status.success(), "{output:?}");
     assert!(repo.0.join("allowed_when_disabled.txt").is_file());
@@ -94,10 +99,10 @@ fn worktree_commit_and_host_tier() -> Result<()> {
     ];
     #[cfg(windows)]
     let args = [
-        "cmd",
-        "/d",
-        "/c",
-        r#"echo ok > inside.txt && git add inside.txt && git commit -m "sandbox commit""#,
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Set-Content -Path inside.txt -Value ok; git add inside.txt; git commit -m 'sandbox commit'; exit $LASTEXITCODE",
     ];
     let output = repo.run("git-ok", false, &args)?;
     ensure!(output.status.success(), "{output:?}");
