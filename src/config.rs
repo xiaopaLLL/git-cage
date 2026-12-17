@@ -8,6 +8,12 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_SCROLLBACK: usize = 4000;
+
+fn default_scrollback() -> usize {
+    DEFAULT_SCROLLBACK
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CageConfig {
     #[serde(default)]
@@ -15,6 +21,8 @@ pub struct CageConfig {
     pub verify: Option<VerifyConfig>,
     #[serde(default = "default_port")]
     pub base_port: u16,
+    #[serde(default = "default_scrollback")]
+    pub scrollback: usize,
     #[serde(default)]
     pub sandbox: SandboxConfig,
     #[serde(default)]
@@ -62,6 +70,7 @@ impl Default for CageConfig {
             hydrate: HydrateConfig::default(),
             verify: None,
             base_port: default_port(),
+            scrollback: default_scrollback(),
             sandbox: SandboxConfig::default(),
             adapters: BTreeMap::new(),
         }
@@ -109,6 +118,9 @@ impl CageConfig {
         let path = repo_root.join(".cage.toml");
         let template = r#"# First port to try when assigning CAGE_PORT to a task.
 base_port = 4000
+
+# Terminal history lines per task. Set to zero to disable scrollback.
+# scrollback = 4000
 
 # Run this check after a task succeeds. Override it with --verify.
 # verify = "cargo test"
@@ -179,7 +191,9 @@ mod tests {
     fn template_defaults_and_overrides() -> Result<()> {
         let repo = TempRepo::new()?;
         assert_eq!(CageConfig::load(&repo.0)?.base_port, 4000);
+        assert_eq!(CageConfig::load(&repo.0)?.scrollback, 4000);
         let path = CageConfig::write_default_template(&repo.0)?;
+        assert_eq!(CageConfig::load(&repo.0)?.scrollback, 4000);
         let config = CageConfig::load(&repo.0)?;
         assert!(config.hydrate.copy.is_empty());
         assert!(config.hydrate.symlink.is_empty());
@@ -187,6 +201,7 @@ mod tests {
         fs::write(
             &path,
             r#"base_port = 8000
+scrollback = 25
 [hydrate]
 copy = ["local"]
 [sandbox]
@@ -198,6 +213,7 @@ program = "echo"
         CageConfig::write_default_template(&repo.0)?;
         let config = CageConfig::load(&repo.0)?;
         assert_eq!(config.base_port, 8000);
+        assert_eq!(config.scrollback, 25);
         assert_eq!(config.hydrate.copy, [PathBuf::from("local")]);
         assert!(config.hydrate.symlink.is_empty());
         assert!(config.sandbox.disable);

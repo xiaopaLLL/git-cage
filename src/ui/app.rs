@@ -2,11 +2,18 @@
 
 use crate::{
     event::{ConflictSnapshot, TaskId},
+    git::diff::TaskDiffView,
     runner::ManagedTask,
     sandbox::SandboxTier,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPaneMode {
+    Terminal,
+    Diff,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -30,6 +37,12 @@ pub enum UiEffect {
         task_id: TaskId,
         bytes: Vec<u8>,
     },
+    ScrollTerminal {
+        task_id: TaskId,
+        // Positive offsets go into history, zero resumes live output.
+        delta: isize,
+    },
+    LoadDiff(TaskId),
     OpenTask(TaskId),
     AcceptTask {
         task_id: TaskId,
@@ -41,6 +54,10 @@ pub enum UiEffect {
 pub struct AppState {
     pub selected: usize,
     pub mode: InputMode,
+    pub right_pane: RightPaneMode,
+    pub diff_view: Option<(TaskId, TaskDiffView)>,
+    pub diff_scroll: u16,
+    pub diff_loading: bool,
     pub modal: ModalState,
     pub verify_scroll: u16,
     pub sandbox_tier: SandboxTier,
@@ -56,6 +73,10 @@ impl AppState {
         Self {
             selected: 0,
             mode: InputMode::Normal,
+            right_pane: RightPaneMode::Terminal,
+            diff_view: None,
+            diff_scroll: 0,
+            diff_loading: false,
             modal: ModalState::None,
             verify_scroll: 0,
             sandbox_tier,
@@ -83,6 +104,45 @@ impl AppState {
             .map(|(path, ids)| (path.clone(), ids.clone()))
             .collect();
         self.dirty = true;
+    }
+
+    pub fn handle_paste(&mut self, text: &str, tasks: &[ManagedTask]) -> UiEffect {
+        if self.mode != InputMode::Attach {
+            return UiEffect::None;
+        }
+        let Some(task) = self.selected_task(tasks) else {
+            return UiEffect::None;
+        };
+        let Some(parser) = task.parser() else {
+            return UiEffect::None;
+        };
+        let bracketed = parser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screen()
+            .bracketed_paste();
+        UiEffect::SendInput {
+            task_id: task.id.clone(),
+            bytes: paste_to_bytes(text, bracketed),
+        }
+    }
+
+    fn handle_diff_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('d') => {
+                self.right_pane = RightPaneMode::Terminal;
+                self.diff_loading = false;
+                self.diff_view = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.diff_scroll = self.diff_scroll.saturating_add(1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.diff_scroll = self.diff_scroll.saturating_sub(1)
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.diff_scroll = 0,
+            _ => {}
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, tasks: &[ManagedTask]) -> UiEffect {
@@ -142,7 +202,9 @@ impl AppState {
         let selected = self.selected_task(tasks);
         if self.mode == InputMode::Attach {
             // Crossterm decodes the legacy Ctrl+] byte (0x1d) as Ctrl+5 on Unix.
-            if key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char(']' | '5'))) {
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char(']' | '5'))
+            {
                 self.mode = InputMode::Normal;
             } else if let (Some(task), Some(bytes)) = (selected, key_event_to_bytes(key)) {
                 return UiEffect::SendInput {
@@ -153,8 +215,46 @@ impl AppState {
             return UiEffect::None;
         }
 
+        let page: Option<i16> = match key.code {
+            KeyCode::PageUp => Some(10),
+            KeyCode::PageDown => Some(-10),
+            KeyCode::Char('u') if ctrl => Some(10),
+            KeyCode::Char('d') if ctrl => Some(-10),
+            _ => None,
+        };
+        let scroll = |delta| {
+            selected
+                .filter(|task| task.has_pty())
+                .map_or(UiEffect::None, |task| UiEffect::ScrollTerminal {
+                    task_id: task.id.clone(),
+                    delta,
+                })
+        };
+        if let Some(delta) = page {
+            if self.right_pane == RightPaneMode::Terminal {
+                return scroll(delta.into());
+            }
+            self.diff_scroll = self.diff_scroll.saturating_add_signed(-delta);
+            return UiEffect::None;
+        }
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => return UiEffect::Quit,
+            KeyCode::Char('q') => {
+                if !tasks.iter().any(ManagedTask::is_running) {
+                    return UiEffect::Quit;
+                }
+                self.modal = ModalState::ConfirmQuit;
+            }
+            code if self.right_pane == RightPaneMode::Diff => self.handle_diff_key(code),
+            KeyCode::End | KeyCode::Char('G') => return scroll(0),
+            KeyCode::Char('d') => {
+                if let Some(task) = selected {
+                    self.right_pane = RightPaneMode::Diff;
+                    self.diff_scroll = 0;
+                    self.diff_loading = true;
+                    return UiEffect::LoadDiff(task.id.clone());
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.selected += 1;
@@ -163,6 +263,7 @@ impl AppState {
             KeyCode::Char('i') | KeyCode::Enter => {
                 if selected.is_some_and(ManagedTask::has_pty) {
                     self.mode = InputMode::Attach;
+                    return scroll(0);
                 } else {
                     self.status_message = Some("Selected task has no active PTY".into());
                 }
@@ -188,26 +289,56 @@ impl AppState {
                     };
                 }
             }
-            KeyCode::Char('q') => {
-                if !tasks.iter().any(ManagedTask::is_running) {
-                    return UiEffect::Quit;
-                }
-                self.modal = ModalState::ConfirmQuit;
-            }
             _ => {}
         }
         UiEffect::None
     }
 }
 
+pub fn paste_to_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
 pub fn key_event_to_bytes(key: KeyEvent) -> Option<Vec<u8>> {
     let bytes: &[u8] = match key.code {
-        KeyCode::Char(c)
-            if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() =>
-        {
-            return Some(vec![c.to_ascii_lowercase() as u8 - b'a' + 1]);
+        KeyCode::Char(c) => {
+            let mut bytes = Vec::with_capacity(5);
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                bytes.push(0x1b);
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() {
+                bytes.push(c.to_ascii_lowercase() as u8 - b'a' + 1);
+            } else {
+                bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            return Some(bytes);
         }
-        KeyCode::Char(c) => return Some(c.to_string().into_bytes()),
+        KeyCode::Esc => b"\x1b",
+        KeyCode::PageUp => b"\x1b[5~",
+        KeyCode::PageDown => b"\x1b[6~",
+        KeyCode::BackTab => b"\x1b[Z",
+        KeyCode::Insert => b"\x1b[2~",
+        KeyCode::F(n @ 1..=12) => {
+            const SEQUENCES: [&[u8]; 12] = [
+                b"\x1bOP",
+                b"\x1bOQ",
+                b"\x1bOR",
+                b"\x1bOS",
+                b"\x1b[15~",
+                b"\x1b[17~",
+                b"\x1b[18~",
+                b"\x1b[19~",
+                b"\x1b[20~",
+                b"\x1b[21~",
+                b"\x1b[23~",
+                b"\x1b[24~",
+            ];
+            SEQUENCES[usize::from(n - 1)]
+        }
         KeyCode::Enter => b"\r",
         KeyCode::Backspace => b"\x7f",
         KeyCode::Tab => b"\t",
@@ -320,8 +451,14 @@ mod tests {
                 bytes: vec![3]
             }
         );
-        state.handle_key(press(KeyCode::Esc), tasks);
-        assert_eq!(state.mode, InputMode::Normal);
+        assert_eq!(
+            state.handle_key(press(KeyCode::Esc), tasks),
+            UiEffect::SendInput {
+                task_id: "live".into(),
+                bytes: vec![0x1b]
+            }
+        );
+        assert_eq!(state.mode, InputMode::Attach);
         for detach in [']', '5'] {
             state.handle_key(press(KeyCode::Enter), tasks);
             assert_eq!(state.mode, InputMode::Attach);
@@ -332,6 +469,77 @@ mod tests {
             assert_eq!(state.mode, InputMode::Normal);
         }
         assert_eq!(state.handle_key(ctrl_c, tasks), UiEffect::Quit);
+        Ok(())
+    }
+
+    #[test]
+    fn paste_follows_attached_terminal_mode() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let text = "a\n界";
+        assert_eq!(state.handle_paste(text, tasks), UiEffect::None);
+        state.handle_key(press(KeyCode::Enter), tasks);
+        for (bracketed, expected) in [(false, text), (true, "\x1b[200~a\n界\x1b[201~")] {
+            if bracketed {
+                tasks[0]
+                    .parser()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .process(b"\x1b[?2004h");
+            }
+            assert_eq!(paste_to_bytes(text, bracketed), expected.as_bytes());
+            assert_eq!(
+                state.handle_paste(text, tasks),
+                UiEffect::SendInput {
+                    task_id: "live".into(),
+                    bytes: expected.as_bytes().to_vec()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_navigation_keeps_selection_and_distinguishes_ctrl_d() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let d = press(KeyCode::Char('d'));
+        for close in [d, press(KeyCode::Esc)] {
+            assert_eq!(
+                state.handle_key(d, tasks),
+                UiEffect::LoadDiff("live".into())
+            );
+            assert_eq!(state.right_pane, RightPaneMode::Diff);
+            assert!(state.diff_loading);
+            assert_eq!(state.diff_scroll, 0);
+            for (key, offset) in [
+                (press(KeyCode::Char('j')), 1),
+                (press(KeyCode::PageDown), 11),
+                (press(KeyCode::Char('k')), 10),
+                (press(KeyCode::PageUp), 0),
+                (KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 10),
+                (press(KeyCode::Down), 11),
+                (press(KeyCode::Up), 10),
+                (KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 0),
+                (press(KeyCode::PageDown), 10),
+                (press(KeyCode::Home), 0),
+                (press(KeyCode::Down), 1),
+                (press(KeyCode::Char('g')), 0),
+            ] {
+                assert_eq!(state.handle_key(key, tasks), UiEffect::None);
+                assert_eq!(state.diff_scroll, offset);
+                assert_eq!(state.selected, 0);
+                assert_eq!(state.right_pane, RightPaneMode::Diff);
+            }
+            state.handle_key(close, tasks);
+            assert_eq!(state.right_pane, RightPaneMode::Terminal);
+            assert!(!state.diff_loading);
+        }
         Ok(())
     }
 
@@ -370,6 +578,11 @@ mod tests {
             (KeyCode::Left, "\x1b[D"),
             (KeyCode::Home, "\x1b[H"),
             (KeyCode::End, "\x1b[F"),
+            (KeyCode::Esc, "\x1b"),
+            (KeyCode::PageUp, "\x1b[5~"),
+            (KeyCode::PageDown, "\x1b[6~"),
+            (KeyCode::Insert, "\x1b[2~"),
+            (KeyCode::BackTab, "\x1b[Z"),
             (KeyCode::Delete, "\x1b[3~"),
         ] {
             assert_eq!(key_event_to_bytes(press(key)).unwrap(), bytes.as_bytes());
@@ -378,7 +591,28 @@ mod tests {
             let ctrl = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL);
             assert_eq!(key_event_to_bytes(ctrl), Some(vec![byte]));
         }
-        assert_eq!(key_event_to_bytes(press(KeyCode::F(1))), None);
+        for (i, sequence) in [
+            "OP", "OQ", "OR", "OS", "[15~", "[17~", "[18~", "[19~", "[20~", "[21~", "[23~", "[24~",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                key_event_to_bytes(press(KeyCode::F(i as u8 + 1))),
+                Some(format!("\x1b{sequence}").into_bytes())
+            );
+        }
+        assert_eq!(key_event_to_bytes(press(KeyCode::F(13))), None);
+        for (c, mods, bytes) in [
+            ('x', KeyModifiers::ALT, "\x1bx"),
+            ('界', KeyModifiers::ALT, "\x1b界"),
+            ('x', KeyModifiers::ALT | KeyModifiers::CONTROL, "\x1b\x18"),
+        ] {
+            assert_eq!(
+                key_event_to_bytes(KeyEvent::new(KeyCode::Char(c), mods)).unwrap(),
+                bytes.as_bytes()
+            );
+        }
         Ok(())
     }
 }

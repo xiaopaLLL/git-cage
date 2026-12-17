@@ -62,6 +62,7 @@ impl Drop for SignalShutdown {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
+    Idle,
     Running,
     Exited(i32),
     Killed,
@@ -128,7 +129,7 @@ impl ManagedTask {
             port: meta.port,
             started_at: now,
             finished_at: Some(now),
-            status: TaskStatus::Exited(0),
+            status: TaskStatus::Idle,
             verify_cmd: None,
             verify: None,
             verify_handle: None,
@@ -166,7 +167,7 @@ impl ManagedTask {
         self.worker.as_ref().and_then(PtyWorker::pid)
     }
 
-    pub fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    pub fn write_input(&self, bytes: impl Into<Vec<u8>>) -> Result<()> {
         ensure!(self.is_running(), "Task {} is not running", self.id);
         self.worker
             .as_ref()
@@ -247,6 +248,7 @@ pub(crate) fn spawn_sandboxed_worker(
     mut config: PtySpawnConfig,
     driver: &dyn SandboxDriver,
     policy: &SandboxPolicy,
+    sink: Option<Box<dyn std::io::Write + Send>>,
     on_dirty: impl Fn() + Send + 'static,
     on_exit: impl Fn(i32) + Send + 'static,
 ) -> Result<(PtyWorker, Box<dyn SandboxGuard>)> {
@@ -255,10 +257,15 @@ pub(crate) fn spawn_sandboxed_worker(
         .context("Wrapping sandbox command")?;
     let mut guard = TaskGuard::default();
     let on_child_exit = TaskGuard(Arc::clone(&guard.0));
-    let mut worker = PtyWorker::spawn(config, on_dirty, move |code| {
-        let _ = on_child_exit.stop();
-        on_exit(code);
-    })
+    let mut worker = PtyWorker::spawn_with_sink(
+        config,
+        on_dirty,
+        move |code| {
+            let _ = on_child_exit.stop();
+            on_exit(code);
+        },
+        sink,
+    )
     .inspect_err(|_| {
         // Release pre-launch resources such as the Seatbelt profile.
         let _ = driver.attach_guard(None, policy);
@@ -288,6 +295,7 @@ enum TaskSandbox<'a> {
 
 pub struct TaskManager {
     tasks: Vec<ManagedTask>,
+    scrollback: usize,
     event_tx: mpsc::Sender<AppEvent>,
     shutdown: Option<SignalShutdown>,
 }
@@ -296,9 +304,15 @@ impl TaskManager {
     pub fn new(event_tx: mpsc::Sender<AppEvent>) -> Self {
         Self {
             tasks: Vec::new(),
+            scrollback: crate::config::DEFAULT_SCROLLBACK,
             event_tx,
             shutdown: None,
         }
+    }
+
+    pub fn with_scrollback(mut self, scrollback: usize) -> Self {
+        self.scrollback = scrollback;
+        self
     }
 
     pub(crate) fn watch_signals(&mut self) -> Result<()> {
@@ -344,6 +358,7 @@ impl TaskManager {
             env: spec.extra_env,
             rows: spec.rows,
             cols: spec.cols,
+            scrollback: self.scrollback,
         };
         let dirty_tx = self.event_tx.clone();
         let dirty_id = spec.id.clone();
@@ -364,7 +379,7 @@ impl TaskManager {
                 PtyWorker::spawn(config, on_dirty, on_exit).map(|worker| (worker, guard))
             }
             TaskSandbox::Launch(driver, policy) => {
-                spawn_sandboxed_worker(config, driver, policy, on_dirty, on_exit)
+                spawn_sandboxed_worker(config, driver, policy, None, on_dirty, on_exit)
                     .map(|(worker, guard)| (worker, Some(guard)))
             }
         }

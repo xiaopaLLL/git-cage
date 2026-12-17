@@ -3,6 +3,7 @@ pub mod layout;
 
 use crate::{
     event::{AppEvent, TaskId},
+    git::diff::TaskDiffView,
     runner::TaskManager,
     sandbox::SandboxTier,
 };
@@ -10,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use app::{AppState, InputMode, UiEffect};
 use crossterm::{
     cursor::Show,
-    event::{self, Event},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -27,6 +28,7 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
+    LoadDiff(TaskId),
     OpenTask(TaskId),
     AcceptTask {
         task_id: TaskId,
@@ -37,6 +39,7 @@ pub enum DashboardAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
+    DiffLoaded { task_id: TaskId, diff: TaskDiffView },
     Message(String),
     Exit(String),
 }
@@ -59,12 +62,14 @@ impl TerminalGuard {
         enable_raw_mode().context("Enabling raw mode")?;
         TERMINAL_ACTIVE.store(true, Ordering::Release);
         let guard = Self(());
-        execute!(io::stdout(), EnterAlternateScreen).context("Entering alternate screen")?;
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
+            .context("Entering alternate screen")?;
         Ok(guard)
     }
 
     fn restore() {
         if TERMINAL_ACTIVE.swap(false, Ordering::AcqRel) {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), Show);
@@ -162,6 +167,20 @@ fn resize(state: &mut AppState, manager: &TaskManager, area: Rect) {
     state.dirty = true;
 }
 
+fn scroll_terminal(manager: &TaskManager, task_id: &str, delta: isize) {
+    let Some(parser) = manager.get(task_id).and_then(|task| task.parser()) else {
+        return;
+    };
+    let mut parser = parser.lock().unwrap_or_else(|e| e.into_inner());
+    let screen = parser.screen_mut();
+    let offset = if delta == 0 {
+        0
+    } else {
+        screen.scrollback().saturating_add_signed(delta)
+    };
+    screen.set_scrollback(offset);
+}
+
 fn handle_event(state: &mut AppState, manager: &mut TaskManager, event: AppEvent) -> UiEffect {
     match event {
         AppEvent::TerminalDirty(_) | AppEvent::Tick => state.dirty = true,
@@ -187,6 +206,7 @@ fn handle_event(state: &mut AppState, manager: &mut TaskManager, event: AppEvent
             resize(state, manager, Rect::new(0, 0, width, height));
         }
         AppEvent::Input(Event::Key(key)) => return state.handle_key(key, manager.tasks()),
+        AppEvent::Input(Event::Paste(text)) => return state.handle_paste(&text, manager.tasks()),
         AppEvent::Input(_) => {}
     }
     UiEffect::None
@@ -208,6 +228,7 @@ struct Actions {
     requests: mpsc::Sender<DashboardAction>,
     replies: mpsc::Receiver<Result<ActionOutcome>>,
     executing: bool,
+    pending_diffs: usize,
 }
 
 impl Actions {
@@ -219,6 +240,13 @@ impl Actions {
     ) -> Result<()> {
         state.dirty = true;
         let message = match &action {
+            DashboardAction::LoadDiff(_) => {
+                self.requests
+                    .send(action)
+                    .context("Dashboard action handler stopped")?;
+                self.pending_diffs += 1;
+                return Ok(());
+            }
             DashboardAction::OpenTask(_) => "Opening editor...",
             DashboardAction::AcceptTask {
                 task_id,
@@ -248,12 +276,25 @@ impl Actions {
     fn poll(&mut self, state: &mut AppState) -> Result<Option<String>> {
         match self.replies.try_recv() {
             Ok(outcome) => {
-                self.executing = false;
-                state.status_message = Some(match outcome {
-                    Ok(ActionOutcome::Message(message)) => message,
+                // Replies arrive in order. Ignore cancelled or superseded diff loads.
+                if self.pending_diffs > 0 {
+                    self.pending_diffs -= 1;
+                    if self.pending_diffs > 0 || !state.diff_loading {
+                        return Ok(None);
+                    }
+                    state.diff_loading = false;
+                } else {
+                    self.executing = false;
+                }
+                state.status_message = match outcome {
+                    Ok(ActionOutcome::DiffLoaded { task_id, diff }) => {
+                        state.diff_view = Some((task_id, diff));
+                        None
+                    }
+                    Ok(ActionOutcome::Message(message)) => Some(message),
                     Ok(ActionOutcome::Exit(message)) => return Ok(Some(message)),
-                    Err(error) => format!("{error:#}"),
-                });
+                    Err(error) => Some(format!("{error:#}")),
+                };
                 state.dirty = true;
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -288,6 +329,7 @@ pub fn run_dashboard_with_actions(
                         requests,
                         replies,
                         executing: false,
+                        pending_diffs: 0,
                     },
                 )
             })
@@ -363,12 +405,17 @@ fn dashboard_loop(
                         UiEffect::Quit => return Ok(None),
                         UiEffect::SendInput { task_id, bytes } => {
                             if let Some(task) = session.manager.get(&task_id) {
-                                if let Err(error) = task.write_input(&bytes) {
+                                if let Err(error) = task.write_input(bytes) {
                                     state.status_message = Some(format!("{error:#}"));
                                 }
                             }
                             continue;
                         }
+                        UiEffect::ScrollTerminal { task_id, delta } => {
+                            scroll_terminal(session.manager, &task_id, delta);
+                            continue;
+                        }
+                        UiEffect::LoadDiff(id) => DashboardAction::LoadDiff(id),
                         UiEffect::OpenTask(id) => DashboardAction::OpenTask(id),
                         UiEffect::AcceptTask {
                             task_id,
@@ -400,6 +447,95 @@ mod tests {
     };
 
     #[test]
+    fn terminal_scroll_and_attach_resume_live_output() -> Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        let parser = manager.tasks()[0].parser().unwrap();
+        parser.lock().unwrap().process(&b"line\r\n".repeat(100));
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for (key, offset) in [
+            (press(KeyCode::PageUp), 10),
+            (KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 20),
+            (press(KeyCode::PageDown), 10),
+            (KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 0),
+            (press(KeyCode::PageUp), 10),
+            (press(KeyCode::Char('G')), 0),
+            (press(KeyCode::PageUp), 10),
+            (press(KeyCode::End), 0),
+            (press(KeyCode::PageUp), 10),
+            (press(KeyCode::Enter), 0),
+        ] {
+            let effect = handle_event(&mut state, &mut manager, AppEvent::Input(Event::Key(key)));
+            let UiEffect::ScrollTerminal { task_id, delta } = effect else {
+                panic!("missing scroll for {key:?}")
+            };
+            scroll_terminal(&manager, &task_id, delta);
+            assert_eq!(parser.lock().unwrap().screen().scrollback(), offset);
+        }
+        assert_eq!(
+            handle_event(
+                &mut state,
+                &mut manager,
+                AppEvent::Input(Event::Paste("hi".into()))
+            ),
+            UiEffect::SendInput {
+                task_id: "live".into(),
+                bytes: b"hi".to_vec()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn late_diff_replies_do_not_replace_a_new_selection() -> Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, replies) = mpsc::channel();
+        let mut actions = Actions {
+            requests,
+            replies,
+            executing: false,
+            pending_diffs: 0,
+        };
+        let d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        for id in ["live", "idle"] {
+            assert_eq!(
+                state.handle_key(d, manager.tasks()),
+                UiEffect::LoadDiff(id.into())
+            );
+            let request = DashboardAction::LoadDiff(id.into());
+            actions.start(request.clone(), &manager, &mut state)?;
+            assert_eq!(incoming.try_recv()?, request);
+            assert!(!actions.executing);
+            if id == "live" {
+                state.handle_key(d, manager.tasks());
+                state.handle_key(
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                    manager.tasks(),
+                );
+            }
+        }
+        for id in ["live", "idle"] {
+            outgoing
+                .send(Ok(ActionOutcome::DiffLoaded {
+                    task_id: id.into(),
+                    diff: TaskDiffView::default(),
+                }))
+                .unwrap();
+            actions.poll(&mut state)?;
+            assert_eq!(state.diff_loading, id == "live");
+            assert_eq!(state.diff_view.is_some(), id == "idle");
+        }
+        assert_eq!(state.diff_view.unwrap().0, "idle");
+        Ok(())
+    }
+
+    #[test]
     fn accept_rejects_active_tasks_and_recovers_from_errors() -> Result<()> {
         let repo = TempRepo::new()?;
         let mut manager = dashboard_tasks(&repo)?;
@@ -410,6 +546,7 @@ mod tests {
             requests,
             replies,
             executing: false,
+            pending_diffs: 0,
         };
         let accept = |id: &str, prune| DashboardAction::AcceptTask {
             task_id: id.into(),

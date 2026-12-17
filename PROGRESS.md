@@ -59,3 +59,12 @@
   - `src/git/worktree.rs` & `src/sandbox/hydrate.rs`: Atomic temp-file + `fs::rename` metadata writes; `allocate_port_excluding()` skipping all active metadata ports and in-process reservations.
   - Expanded unit tests, `tests/observer_flow.rs` (9 tests), and `tests/worktree_flow.rs` (14 tests).
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (88 passed, 0 failed).
+
+### M11: TUI Practical Experience — Idle Status, Scrollback, Attach Keys/Paste & Diff View (DONE)
+- **Implemented:**
+  - `src/runner/mod.rs` & `src/ui/layout.rs`: Added neutral gray `TaskStatus::Idle` for dormant/existing worktrees loaded in `cage ui`.
+  - `src/config.rs`, `src/runner/pty_worker.rs`, `src/cli.rs`: Configurable `scrollback` (default `4000` lines), non-blocking streaming sink for `--no-tui` preserving 100% of output lines & ANSI sequences beyond viewport height, and Normal-mode scrollback navigation (`PgUp`/`PgDn`/`Ctrl+u`/`Ctrl+d`/`G`/`End`) with live scroll offset indicator.
+  - `src/ui/app.rs` & `src/ui/mod.rs`: Refactored Attach mode to detach exclusively on `Ctrl+]` (and legacy `Ctrl+5`), forwarding `Esc` (`0x1b`), `Alt+<char>`, `PageUp`/`PageDown`, `Home`/`End`, `Insert`/`Delete`, `F1`–`F12`, and `Event::Paste` with bracketed paste enable/disable in `TerminalGuard` (and panic hook) + prominent `[ATTACH | Ctrl+] to detach]` footer.
+  - `src/git/diff.rs`, `src/ui/*`, `src/cli.rs`: Built-in `d` Diff comparison view powered by `git::diff::task_diff()` (committed + uncommitted + untracked, `--stat` + colored scrollable patch up to 256 KiB) loaded off the UI thread via `DashboardAction::LoadDiff`.
+  - Added 12 new unit & integration tests (scrollback, 120-line headless streaming, large paste, key/paste encoding, Idle/Diff/Attach `TestBackend` rendering, stale-diff guard).
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (100 passed, 0 failed).

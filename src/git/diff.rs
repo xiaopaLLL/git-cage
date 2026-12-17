@@ -2,7 +2,9 @@ use super::{git_output, run_git};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +18,87 @@ pub struct DiffSummary {
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskDiffView {
+    pub summary: DiffSummary,
+    pub stat_text: String,
+    pub diff_text: String,
+    pub untracked: Vec<PathBuf>,
+}
+
+pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskDiffView> {
+    let base = base_commit.unwrap_or("HEAD");
+    let summary = parse_shortstat(&run_git(
+        worktree_dir,
+        &["diff", "--shortstat", "--end-of-options", base, "--"],
+    )?)?;
+    let stat_text = run_git(
+        worktree_dir,
+        &[
+            "diff",
+            "--stat",
+            "--no-color",
+            "--end-of-options",
+            base,
+            "--",
+        ],
+    )?;
+    let diff_text = bounded_diff(worktree_dir, base)?;
+    let untracked = status_porcelain(worktree_dir)?
+        .into_iter()
+        .filter(|entry| entry.code == "??")
+        .map(|entry| entry.path)
+        .collect();
+    Ok(TaskDiffView {
+        summary,
+        stat_text,
+        diff_text,
+        untracked,
+    })
+}
+
+fn bounded_diff(dir: &Path, base: &str) -> Result<String> {
+    const LIMIT: usize = 256 * 1024;
+    const NOTICE: &str = "\n[Diff truncated at 256 KiB]\n";
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--end-of-options",
+            base,
+            "--",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Starting git diff in {}", dir.display()))?;
+    // Drop the pipe at the limit so a large patch is never buffered in full.
+    let mut data = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .context("Missing git diff output")?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut data);
+    let status = child.wait().context("Waiting for git diff")?;
+    read.context("Reading git diff")?;
+    ensure!(
+        status.success() || data.len() > LIMIT,
+        "git diff in {} failed ({status})",
+        dir.display()
+    );
+    let mut text = String::from_utf8_lossy(&data).into_owned();
+    if text.len() > LIMIT {
+        text.truncate(text.floor_char_boundary(LIMIT - NOTICE.len()));
+        text.push_str(NOTICE);
+    }
+    Ok(text)
 }
 
 pub fn status_porcelain(worktree_dir: &Path) -> Result<Vec<StatusEntry>> {
@@ -111,6 +194,51 @@ mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
     use std::fs;
+
+    #[test]
+    fn task_diff_combines_commits_index_worktree_and_untracked() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let dir = &repo.0;
+        run_git(dir, &["config", "user.name", "Test"])?;
+        run_git(dir, &["config", "user.email", "test@example.invalid"])?;
+        fs::write(dir.join("tracked"), "old\n")?;
+        run_git(dir, &["add", "."])?;
+        run_git(dir, &["commit", "--no-gpg-sign", "-m", "base"])?;
+        let base = run_git(dir, &["rev-parse", "HEAD"])?;
+        fs::write(dir.join("committed"), "committed change\n")?;
+        run_git(dir, &["add", "."])?;
+        run_git(dir, &["commit", "--no-gpg-sign", "-m", "change"])?;
+        fs::write(dir.join("staged"), "index change\n")?;
+        run_git(dir, &["add", "."])?;
+        fs::write(dir.join("tracked"), "new\n")?;
+        fs::write(dir.join("new file"), "untracked\n")?;
+
+        let view = task_diff(dir, Some(&base))?;
+        assert_eq!(
+            view.summary,
+            DiffSummary {
+                files_changed: 3,
+                insertions: 3,
+                deletions: 1
+            }
+        );
+        for file in ["committed", "staged", "tracked"] {
+            assert!(view.stat_text.contains(file));
+        }
+        for line in ["+committed change", "+index change", "-old", "+new"] {
+            assert!(view.diff_text.lines().any(|l| l == line));
+        }
+        assert_eq!(view.untracked, [PathBuf::from("new file")]);
+        let head = task_diff(dir, None)?;
+        assert_eq!(head.summary.files_changed, 2);
+        assert!(!head.diff_text.contains("committed change"));
+
+        fs::write(dir.join("tracked"), "界".repeat(100_000))?;
+        let large = task_diff(dir, None)?;
+        assert!(large.diff_text.len() <= 256 * 1024);
+        assert!(large.diff_text.contains("truncated"));
+        Ok(())
+    }
 
     #[test]
     fn shortstat_handles_missing_counts() -> Result<()> {

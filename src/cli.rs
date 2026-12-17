@@ -29,6 +29,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
     env::consts::{ARCH, OS},
+    io::{self, Write},
     path::Path,
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -83,7 +84,7 @@ pub enum Commands {
         /// Override the verification timeout (default 300 seconds).
         #[arg(long, value_name = "SECONDS")]
         verify_timeout: Option<u64>,
-        /// Print the final terminal screen without opening the dashboard.
+        /// Stream terminal output without opening the dashboard.
         #[arg(long)]
         no_tui: bool,
         /// Disable sandboxing and omit agent auto-approval flags by default.
@@ -215,6 +216,7 @@ pub fn run_cli() -> Result<()> {
             let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
             let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
             let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
+            let scrollback = config.scrollback;
             let (spec, policy) = prepare_task(
                 &ctx,
                 config,
@@ -225,10 +227,10 @@ pub fn run_cli() -> Result<()> {
                 verify,
             )?;
             if no_tui {
-                run_headless(&ctx, spec, driver.as_ref(), &policy)?;
+                run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback)?;
             } else {
                 let (tx, rx) = mpsc::channel();
-                let mut manager = TaskManager::new(tx.clone());
+                let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
                 let id = spec.id.clone();
                 let error = match manager
                     .watch_signals()
@@ -325,6 +327,15 @@ fn dashboard(
     let start_radar = || ConflictRadar::start(targets.clone(), Duration::from_secs(2), tx.clone());
     let mut radar = start_radar().context(ui::DashboardStartup)?;
     let mut on_action = |action| match action {
+        DashboardAction::LoadDiff(task_id) => {
+            let target = targets
+                .iter()
+                .find(|target| target.id == task_id)
+                .with_context(|| format!("Unknown task {task_id}"))?;
+            let diff = git::diff::task_diff(&target.path, target.base_commit.as_deref())
+                .with_context(|| format!("Loading diff for {task_id}"))?;
+            Ok(ActionOutcome::DiffLoaded { task_id, diff })
+        }
         DashboardAction::OpenTask(id) => open_task(ctx, &id, None).map(ActionOutcome::Message),
         DashboardAction::AcceptTask {
             task_id,
@@ -396,7 +407,7 @@ fn race(
     let disabled = no_sandbox || config.sandbox.disable;
     let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
     let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx.clone());
+    let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
     manager.watch_signals()?;
     let mut created = Vec::new();
     let setup = (|| -> Result<()> {
@@ -621,6 +632,7 @@ fn run_headless(
     spec: TaskSpec,
     driver: &dyn SandboxDriver,
     policy: &SandboxPolicy,
+    scrollback: usize,
 ) -> Result<()> {
     let shutdown = SignalShutdown::new().map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let extra_env = spec.verify_env();
@@ -630,9 +642,17 @@ fn run_headless(
         env: spec.extra_env,
         rows: spec.rows,
         cols: spec.cols,
+        scrollback,
     };
-    let (mut worker, mut guard) = spawn_sandboxed_worker(cfg, driver, policy, || {}, |_| {})
-        .map_err(|error| rollback_startup(ctx, &spec.id, error))?;
+    let (mut worker, mut guard) = spawn_sandboxed_worker(
+        cfg,
+        driver,
+        policy,
+        Some(Box::new(io::stdout())),
+        || {},
+        |_| {},
+    )
+    .map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let code = loop {
         if shutdown.interrupted() {
             let _ = guard.terminate();
@@ -645,14 +665,8 @@ fn run_headless(
         }
     };
     drop(guard);
-    let output = worker
-        .parser()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("PTY parser lock poisoned"))?
-        .screen()
-        .contents();
-    if !output.is_empty() {
-        println!("{output}");
+    if worker.last_output_byte().is_some_and(|byte| byte != b'\n') {
+        writeln!(io::stdout()).context("Finishing PTY output line")?;
     }
     if shutdown.interrupted() {
         bail!("Interrupted by signal");
@@ -765,7 +779,36 @@ mod tests {
             spec,
             &DisabledSandboxDriver,
             &policy,
+            crate::config::DEFAULT_SCROLLBACK,
         )
+    }
+
+    #[test]
+    fn headless_streams_raw_output_beyond_viewport() -> Result<()> {
+        let repo = TempRepo::new()?;
+        const CHILD: &str = "CAGE_STREAM_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return run_local(
+                &repo,
+                r#"i=1; while [ "$i" -le 120 ]; do printf 'LINE-%03d\n' "$i"; i=$((i+1)); done; printf '\033[31mend\033[0m'"#,
+                "true",
+            );
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "cli::tests::headless_streams_raw_output_beyond_viewport",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout)?;
+        for i in 1..=120 {
+            assert_eq!(stdout.matches(&format!("LINE-{i:03}")).count(), 1);
+        }
+        assert!(stdout.contains("LINE-120\r\n\x1b[31mend\x1b[0m\n"));
+        Ok(())
     }
 
     #[test]

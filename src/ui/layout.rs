@@ -1,6 +1,6 @@
 //! TUI layout and rendering.
 
-use super::app::{AppState, InputMode, ModalState};
+use super::app::{AppState, InputMode, ModalState, RightPaneMode};
 use crate::{
     event::VerifyOutcome,
     runner::{ManagedTask, TaskStatus},
@@ -57,6 +57,7 @@ fn header(state: &AppState, count: usize) -> Line<'static> {
 
 fn task_item(task: &ManagedTask) -> ListItem<'_> {
     let status = match task.status {
+        TaskStatus::Idle => "IDLE".gray(),
         TaskStatus::Running => "RUN".cyan(),
         TaskStatus::Exited(0) => "OK".green(),
         TaskStatus::Exited(code) => format!("ERR({code})").red(),
@@ -72,7 +73,11 @@ fn task_item(task: &ManagedTask) -> ListItem<'_> {
         Line::from(vec![
             status.bold(),
             format!(" {} ", task.id).bold(),
-            format!("{}s", task.elapsed().as_secs()).into(),
+            if task.status == TaskStatus::Idle {
+                "-".gray()
+            } else {
+                format!("{}s", task.elapsed().as_secs()).into()
+            },
         ]),
         Line::from(vec![
             if task.has_conflict {
@@ -107,6 +112,23 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
         Color::DarkGray
     };
     let mut block = Block::bordered().title(title).border_style(border);
+    let inner = block.inner(area);
+    let offset = if let Some(parser) = task.parser() {
+        let parser = parser.lock().unwrap_or_else(|err| err.into_inner());
+        frame.render_widget(PseudoTerminal::new(parser.screen()), inner);
+        parser.screen().scrollback()
+    } else {
+        let summary = format!(
+            "Worktree: {}\nBranch: {}\n\nNo active PTY for this worktree.",
+            task.worktree_path.display(),
+            task.branch
+        );
+        frame.render_widget(Paragraph::new(summary).wrap(Wrap { trim: false }), inner);
+        0
+    };
+    if offset > 0 {
+        block = block.title_bottom(format!(" Scrollback +{offset} · G bottom ").cyan());
+    }
     if let Some(outcome) = &task.verify {
         block = block.title_bottom(match outcome {
             VerifyOutcome::Failed { exit_code, .. } => {
@@ -116,19 +138,67 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
             VerifyOutcome::Running | VerifyOutcome::Pending => " Verifying... ".yellow(),
         });
     }
+    frame.render_widget(block, area);
+}
+
+fn diff_line(text: &str) -> Line<'_> {
+    if text.starts_with("diff --git ") || text.starts_with("+++ ") || text.starts_with("--- ") {
+        text.yellow().bold().into()
+    } else if text.starts_with("@@") {
+        text.cyan().into()
+    } else if text.starts_with('+') {
+        text.green().into()
+    } else if text.starts_with('-') {
+        text.red().into()
+    } else {
+        text.into()
+    }
+}
+
+fn diff(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTask]) {
+    let Some(task) = state.selected_task(tasks) else {
+        return;
+    };
+    let block = Block::bordered()
+        .title(format!(" Diff · {} ", task.id))
+        .border_style(Color::Cyan);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if let Some(parser) = task.parser() {
-        let parser = parser.lock().unwrap_or_else(|err| err.into_inner());
-        frame.render_widget(PseudoTerminal::new(parser.screen()), inner);
+    let Some((_, view)) = state.diff_view.as_ref().filter(|(id, _)| *id == task.id) else {
+        let message = if state.diff_loading {
+            "Loading diff..."
+        } else {
+            "Diff unavailable"
+        };
+        frame.render_widget(Paragraph::new(message), inner);
+        return;
+    };
+    let summary = &view.summary;
+    let mut lines = vec![Line::from(vec![
+        format!("Files changed: {}  ", summary.files_changed).bold(),
+        format!("+{} ", summary.insertions).green(),
+        format!("-{}  ", summary.deletions).red(),
+        format!("Untracked: {}", view.untracked.len()).yellow(),
+    ])];
+    // Pin a short summary. Let longer file lists scroll with the patch.
+    let mut files = view.stat_text.lines().map(Line::from).chain(
+        view.untracked
+            .iter()
+            .map(|path| Line::from(format!("?? {}", path.display()).yellow())),
+    );
+    lines.extend(files.by_ref().take(usize::from(inner.height / 3)));
+    let available = usize::from(inner.height).saturating_sub(lines.len());
+    if view.diff_text.is_empty() && view.untracked.is_empty() {
+        lines.push("No changes".gray().into());
     } else {
-        let summary = format!(
-            "Worktree: {}\nBranch: {}\n\nNo active PTY for this worktree.",
-            task.worktree_path.display(),
-            task.branch
+        lines.extend(
+            files
+                .chain(view.diff_text.lines().map(diff_line))
+                .skip(usize::from(state.diff_scroll))
+                .take(available),
         );
-        frame.render_widget(Paragraph::new(summary).wrap(Wrap { trim: false }), inner);
     }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn verify_log(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
@@ -173,13 +243,17 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
         .highlight_symbol("› ");
     let mut selection = ListState::default().with_selected(Some(state.selected));
     frame.render_stateful_widget(list, left, &mut selection);
-    terminal(frame, right, state, tasks);
+    match state.right_pane {
+        RightPaneMode::Terminal => terminal(frame, right, state, tasks),
+        RightPaneMode::Diff => diff(frame, right, state, tasks),
+    }
 
-    let hint = match state.mode {
-        InputMode::Normal => " j/k select  i attach  v verify  o open  m accept  q quit",
-        InputMode::Attach => " Esc or Ctrl+] detach  ·  keys go to the task",
-    };
     let mut footer = Line::default();
+    if state.mode == InputMode::Attach {
+        footer.push_span(" [ATTACH | Ctrl+] to detach]  ".black().on_cyan().bold());
+    } else if state.right_pane == RightPaneMode::Diff {
+        footer.push_span(" j/k/PgUp/PgDn scroll · d/Esc back to terminal  ");
+    }
     if let Some(message) = &state.status_message {
         footer.push_span(message.as_str().yellow());
         footer.push_span("  ");
@@ -192,7 +266,11 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
             }
         }
     }
-    footer.push_span(hint);
+    if state.mode == InputMode::Normal && state.right_pane == RightPaneMode::Terminal {
+        footer.push_span(
+            " j/k select  i attach  v verify  d diff  PgUp/PgDn scroll  o open  m accept  q quit",
+        );
+    }
     frame.render_widget(footer, bottom);
 
     if state.modal == ModalState::VerifyLog {
@@ -289,7 +367,7 @@ mod tests {
             "Tasks: 2",
             "Conflicts: 1",
             "live",
-            "idle",
+            "IDLE idle -",
             "hello PTY",
             "Δ3",
             "[PASS]",
@@ -299,6 +377,9 @@ mod tests {
         ] {
             assert!(screen.contains(text), "missing {text} in {screen}");
         }
+        assert_eq!(manager.tasks()[1].status, TaskStatus::Idle);
+        assert_eq!(terminal.backend().buffer()[(3, 4)].fg, Color::Gray);
+        assert!(!screen.contains("OK idle"));
         state.selected = 1;
         state.modal = ModalState::ConfirmQuit;
         terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
@@ -310,6 +391,77 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains("4001") && screen.contains("Quit"));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_and_attach_hints_render_in_the_right_mode() -> Result<()> {
+        use crate::git::{diff::task_diff, run_git};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        std::fs::write(repo.0.join("tracked.txt"), "before\n")?;
+        run_git(&repo.0, &["add", "."])?;
+        run_git(
+            &repo.0,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+        )?;
+        std::fs::write(repo.0.join("tracked.txt"), "after\n")?;
+        std::fs::write(repo.0.join("extra.txt"), "extra")?;
+        let manager = dashboard_tasks(&repo)?;
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut screen = |state: &AppState| -> Result<String> {
+            terminal.draw(|frame| render(frame, state, tasks))?;
+            Ok(terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect())
+        };
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(screen(&state)?.contains("PgUp/PgDn scroll"));
+        state.handle_key(key('d'), tasks);
+        assert!(screen(&state)?.contains("Loading"));
+        state.diff_view = Some(("live".into(), task_diff(&repo.0, None)?));
+        state.diff_loading = false;
+        let diff = screen(&state)?;
+        for text in [
+            "tracked.txt |",
+            "+1",
+            "-1",
+            "extra.txt",
+            "diff --git",
+            "-before",
+            "+after",
+            "d/Esc back to terminal",
+        ] {
+            assert!(diff.contains(text), "missing {text} in {diff}");
+        }
+        state.handle_key(key('j'), tasks);
+        assert!(!screen(&state)?.contains("diff --git"));
+        state.handle_key(key('d'), tasks);
+        assert!(screen(&state)?.contains("hello PTY"));
+        {
+            let parser = tasks[0].parser().unwrap();
+            let mut parser = parser.lock().unwrap();
+            parser.process(&b"line\r\n".repeat(50));
+            parser.screen_mut().set_scrollback(10);
+        }
+        assert!(screen(&state)?.contains("Scrollback +10 · G bottom"));
+        state.handle_key(key('i'), tasks);
+        assert!(screen(&state)?.contains("[ATTACH | Ctrl+] to detach]"));
         Ok(())
     }
 
