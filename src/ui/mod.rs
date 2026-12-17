@@ -231,14 +231,39 @@ pub fn run_dashboard(
     Ok(())
 }
 
+struct ActionRequest {
+    id: u64,
+    action: DashboardAction,
+}
+
+struct ActionReply {
+    id: u64,
+    outcome: Result<ActionOutcome>,
+}
+
 struct Actions {
-    requests: mpsc::Sender<DashboardAction>,
-    replies: mpsc::Receiver<Result<ActionOutcome>>,
-    executing: bool,
-    pending_diffs: usize,
+    requests: mpsc::Sender<ActionRequest>,
+    replies: mpsc::Receiver<ActionReply>,
+    next_id: u64,
+    latest_diff_id: Option<u64>,
+    pending_blocking_id: Option<u64>,
 }
 
 impl Actions {
+    fn new(requests: mpsc::Sender<ActionRequest>, replies: mpsc::Receiver<ActionReply>) -> Self {
+        Self {
+            requests,
+            replies,
+            next_id: 0,
+            latest_diff_id: None,
+            pending_blocking_id: None,
+        }
+    }
+
+    fn executing(&self) -> bool {
+        self.pending_blocking_id.is_some()
+    }
+
     fn start(
         &mut self,
         action: DashboardAction,
@@ -247,14 +272,8 @@ impl Actions {
     ) -> Result<()> {
         state.dirty = true;
         let message = match &action {
-            DashboardAction::LoadDiff(_) => {
-                self.requests
-                    .send(action)
-                    .context("Dashboard action handler stopped")?;
-                self.pending_diffs += 1;
-                return Ok(());
-            }
-            DashboardAction::OpenTask(_) => "Opening editor...",
+            DashboardAction::LoadDiff(_) => None,
+            DashboardAction::OpenTask(_) => Some("Opening editor..."),
             DashboardAction::AcceptTask {
                 task_id,
                 prune_others,
@@ -269,29 +288,38 @@ impl Actions {
                     ));
                     return Ok(());
                 }
-                "Accepting task..."
+                Some("Accepting task...")
             }
         };
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .context("Dashboard request IDs exhausted")?;
         self.requests
-            .send(action)
+            .send(ActionRequest { id, action })
             .map_err(|_| anyhow!("Dashboard action handler stopped"))?;
-        self.executing = true;
-        state.status_message = Some(message.into());
+        if let Some(message) = message {
+            self.pending_blocking_id = Some(id);
+            state.status_message = Some(message.into());
+        } else {
+            self.latest_diff_id = Some(id);
+        }
         Ok(())
     }
 
     fn poll(&mut self, state: &mut AppState) -> Result<Option<String>> {
         match self.replies.try_recv() {
-            Ok(outcome) => {
-                // Replies arrive in order. Ignore cancelled or superseded diff loads.
-                if self.pending_diffs > 0 {
-                    self.pending_diffs -= 1;
-                    if self.pending_diffs > 0 || !state.diff_loading {
+            Ok(ActionReply { id, outcome }) => {
+                if self.pending_blocking_id == Some(id) {
+                    self.pending_blocking_id = None;
+                } else if self.latest_diff_id == Some(id) {
+                    self.latest_diff_id = None;
+                    if !state.diff_loading {
                         return Ok(None);
                     }
                     state.diff_loading = false;
                 } else {
-                    self.executing = false;
+                    return Ok(None);
                 }
                 state.status_message = match outcome {
                     Ok(ActionOutcome::DiffLoaded { task_id, diff }) => {
@@ -332,17 +360,13 @@ pub fn run_dashboard_with_actions(
                     event_rx,
                     event_tx,
                     sandbox_tier,
-                    Actions {
-                        requests,
-                        replies,
-                        executing: false,
-                        pending_diffs: 0,
-                    },
+                    Actions::new(requests, replies),
                 )
             })
             .context(DashboardStartup)?;
-        for request in incoming {
-            if outgoing.send(on_action(request)).is_err() {
+        for ActionRequest { id, action } in incoming {
+            let outcome = on_action(action);
+            if outgoing.send(ActionReply { id, outcome }).is_err() {
                 break;
             }
         }
@@ -400,7 +424,7 @@ fn dashboard_loop(
         while Instant::now() < next_frame {
             match event_rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
                 Ok(event) => {
-                    if actions.executing && matches!(&event, AppEvent::Input(Event::Key(_))) {
+                    if actions.executing() && matches!(&event, AppEvent::Input(Event::Key(_))) {
                         continue;
                     }
                     let action = match handle_event(&mut state, session.manager, event) {
@@ -513,13 +537,9 @@ mod tests {
         let mut state = AppState::new(SandboxTier::Disabled);
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
-        let mut actions = Actions {
-            requests,
-            replies,
-            executing: false,
-            pending_diffs: 0,
-        };
+        let mut actions = Actions::new(requests, replies);
         let d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        let mut loads = Vec::new();
         for id in ["live", "idle"] {
             assert_eq!(
                 state.handle_key(d, manager.tasks()),
@@ -527,8 +547,10 @@ mod tests {
             );
             let request = DashboardAction::LoadDiff(id.into());
             actions.start(request.clone(), &manager, &mut state)?;
-            assert_eq!(incoming.try_recv()?, request);
-            assert!(!actions.executing);
+            let sent = incoming.try_recv()?;
+            assert_eq!(sent.action, request);
+            loads.push((sent.id, id));
+            assert!(!actions.executing());
             if id == "live" {
                 state.handle_key(d, manager.tasks());
                 state.handle_key(
@@ -537,12 +559,15 @@ mod tests {
                 );
             }
         }
-        for id in ["live", "idle"] {
+        for (request_id, id) in loads {
             outgoing
-                .send(Ok(ActionOutcome::DiffLoaded {
-                    task_id: id.into(),
-                    diff: TaskDiffView::default(),
-                }))
+                .send(ActionReply {
+                    id: request_id,
+                    outcome: Ok(ActionOutcome::DiffLoaded {
+                        task_id: id.into(),
+                        diff: TaskDiffView::default(),
+                    }),
+                })
                 .unwrap();
             actions.poll(&mut state)?;
             assert_eq!(state.diff_loading, id == "live");
@@ -553,18 +578,68 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_diffs_cannot_clear_or_overwrite_blocking_actions() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, replies) = mpsc::channel();
+        let mut actions = Actions::new(requests, replies);
+        for blocking_first in [true, false] {
+            state.diff_loading = true;
+            actions.start(
+                DashboardAction::LoadDiff("live".into()),
+                &manager,
+                &mut state,
+            )?;
+            let diff = ActionReply {
+                id: incoming.try_recv()?.id,
+                outcome: Err(anyhow!("cancelled diff")),
+            };
+            state.diff_loading = false;
+            actions.start(
+                DashboardAction::OpenTask("idle".into()),
+                &manager,
+                &mut state,
+            )?;
+            let open = ActionReply {
+                id: incoming.try_recv()?.id,
+                outcome: Ok(ActionOutcome::Message("opened".into())),
+            };
+            assert_ne!(diff.id, open.id);
+            assert!(actions.executing());
+            let (first, second) = if blocking_first {
+                (open, diff)
+            } else {
+                (diff, open)
+            };
+            outgoing.send(first).unwrap();
+            actions.poll(&mut state)?;
+            assert_eq!(actions.executing(), !blocking_first);
+            assert_eq!(
+                state.status_message.as_deref(),
+                Some(if blocking_first {
+                    "opened"
+                } else {
+                    "Opening editor..."
+                })
+            );
+            outgoing.send(second).unwrap();
+            actions.poll(&mut state)?;
+            assert!(!actions.executing());
+            assert_eq!(state.status_message.as_deref(), Some("opened"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn accept_rejects_active_tasks_and_recovers_from_errors() -> Result<()> {
         let repo = TempRepo::new()?;
         let mut manager = dashboard_tasks(&repo)?;
         let mut state = AppState::new(SandboxTier::Disabled);
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
-        let mut actions = Actions {
-            requests,
-            replies,
-            executing: false,
-            pending_diffs: 0,
-        };
+        let mut actions = Actions::new(requests, replies);
         let accept = |id: &str, prune| DashboardAction::AcceptTask {
             task_id: id.into(),
             squash: true,
@@ -578,7 +653,7 @@ mod tests {
             accept("idle", true),
         ] {
             actions.start(action, &manager, &mut state)?;
-            assert!(!actions.executing);
+            assert!(!actions.executing());
             assert!(incoming.try_recv().is_err());
             assert!(manager.any_running());
             assert!(state
@@ -596,8 +671,14 @@ mod tests {
         actions.start(accept("idle", true), &manager, &mut state)?;
         assert!(incoming.try_recv().is_err());
         actions.start(accept("idle", false), &manager, &mut state)?;
-        assert_eq!(incoming.try_recv()?, accept("idle", false));
-        outgoing.send(Err(anyhow!("dirty checkout"))).unwrap();
+        let sent = incoming.try_recv()?;
+        assert_eq!(sent.action, accept("idle", false));
+        outgoing
+            .send(ActionReply {
+                id: sent.id,
+                outcome: Err(anyhow!("dirty checkout")),
+            })
+            .unwrap();
         assert_eq!(actions.poll(&mut state)?, None);
         assert_eq!(state.status_message.as_deref(), Some("dirty checkout"));
         actions.start(
@@ -605,12 +686,13 @@ mod tests {
             &manager,
             &mut state,
         )?;
-        assert_eq!(
-            incoming.try_recv()?,
-            DashboardAction::OpenTask("idle".into())
-        );
+        let sent = incoming.try_recv()?;
+        assert_eq!(sent.action, DashboardAction::OpenTask("idle".into()));
         outgoing
-            .send(Ok(ActionOutcome::Message("opened".into())))
+            .send(ActionReply {
+                id: sent.id,
+                outcome: Ok(ActionOutcome::Message("opened".into())),
+            })
             .unwrap();
         assert_eq!(actions.poll(&mut state)?, None);
         assert_eq!(state.status_message.as_deref(), Some("opened"));

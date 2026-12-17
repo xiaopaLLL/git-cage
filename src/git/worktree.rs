@@ -224,6 +224,10 @@ pub fn accept_worktree(
         "Main repository has uncommitted changes; commit or stash them before accepting a cage task"
     );
 
+    if !keep && prune_others {
+        idle_cleanup_scope(ctx)?;
+    }
+
     let mut auto_committed = false;
     if path.try_exists().context("Checking task worktree")? {
         // Stale metadata or a branch switch must never snapshot another checkout.
@@ -282,6 +286,12 @@ fn sensitive_file(path: &Path) -> bool {
         return false;
     };
     let name = name.to_string_lossy().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    ) {
+        return false;
+    }
     matches!(
         name.as_str(),
         ".env" | "id_rsa" | "id_ed25519" | "id_ecdsa" | ".npmrc" | ".pypirc" | "credentials.json"
@@ -568,7 +578,13 @@ fn remove_task_files<'a>(ctx: &RepoContext, ids: impl IntoIterator<Item = &'a st
     Ok(())
 }
 
-pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
+struct CleanupScope {
+    tasks: Vec<WorktreeEntry>,
+    branches: Vec<String>,
+    ids: BTreeSet<String>,
+}
+
+fn idle_cleanup_scope(ctx: &RepoContext) -> Result<CleanupScope> {
     check_directory(&ctx.cage_dir)?;
     check_directory(&ctx.worktrees_dir)?;
     let branches = cage_branches(ctx)?;
@@ -577,18 +593,18 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
         .filter(|entry| entry.path.parent() == Some(&ctx.worktrees_dir))
         .collect();
     // Freeze the cleanup scope before any removal, including metadata-only tasks.
-    let mut cleaned = BTreeSet::new();
+    let mut ids = BTreeSet::new();
     for task in &tasks {
         let id = task
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .context("Invalid worktree id")?;
-        cleaned.insert(id.to_owned());
+        ids.insert(id.to_owned());
     }
     for branch in &branches {
         if let Some(id) = branch.strip_prefix("cage/") {
-            cleaned.insert(id.to_owned());
+            ids.insert(id.to_owned());
         }
     }
     for path in metadata_files(ctx)? {
@@ -596,11 +612,24 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
             .file_stem()
             .and_then(|name| name.to_str())
             .context("Invalid metadata id")?;
-        cleaned.insert(id.to_owned());
+        ids.insert(id.to_owned());
     }
-    for id in &cleaned {
+    for id in &ids {
         ensure_task_idle(ctx, id)?;
     }
+    Ok(CleanupScope {
+        tasks,
+        branches,
+        ids,
+    })
+}
+
+pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
+    let CleanupScope {
+        tasks,
+        branches,
+        ids: cleaned,
+    } = idle_cleanup_scope(ctx)?;
     if !force {
         for branch in &branches {
             ensure_merged(ctx, branch)?;
@@ -742,6 +771,34 @@ pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeRecord>> {
 mod tests {
     use super::*;
     use crate::git::{discover, tests::TempRepo};
+
+    #[test]
+    fn sensitive_file_blocks_credentials_but_allows_exact_env_templates() -> Result<()> {
+        let repo = TempRepo::new()?;
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".ENV.custom",
+            ".env.example.local",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            ".npmrc",
+            ".pypirc",
+            "credentials.json",
+            "server.PEM",
+            "private.key",
+            "certificate.p12",
+            "backup.pfx",
+        ] {
+            assert!(sensitive_file(&repo.0.join(name)), "{name}");
+        }
+        for name in [".env.example", ".ENV.Sample", ".env.TEMPLATE", "readme.md"] {
+            assert!(!sensitive_file(&repo.0.join(name)), "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn cleanup_preserves_metadata_and_locks_created_after_the_snapshot() -> Result<()> {

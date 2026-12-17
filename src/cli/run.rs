@@ -1,8 +1,6 @@
+use super::inspect::{accept_task, open_task};
 use crate::{
-    adapter::{
-        self,
-        probe::{open_in_editor, probe_adapters, probe_binary, probe_editors, ProbeResult},
-    },
+    adapter,
     config::CageConfig,
     event::{AppEvent, VerifyOutcome},
     git::{
@@ -19,304 +17,78 @@ use crate::{
         TaskStatus,
     },
     sandbox::{
-        self, create_driver, detect_host_tier,
+        self, create_driver,
         hydrate::{hydrate_worktree, HydrationReport},
         SandboxDriver, SandboxPolicy, SandboxTier,
     },
     ui::{self, ActionOutcome, DashboardAction},
 };
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
 use std::{
-    env::consts::{ARCH, OS},
     io::{self, Write},
     path::Path,
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "cage",
-    version,
-    about = "Manage isolated Git worktrees for concurrent coding agents"
-)]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Commands,
+pub(super) struct RunOptions {
+    pub(super) agent: Option<String>,
+    pub(super) prompt: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) base: Option<String>,
+    pub(super) verify: Option<String>,
+    pub(super) verify_timeout: Option<u64>,
+    pub(super) no_tui: bool,
+    pub(super) no_sandbox: bool,
+    pub(super) unsafe_auto_approve: bool,
+    pub(super) passthrough: Vec<String>,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum Commands {
-    /// Check installed tools and sandbox support.
-    Doctor,
-    /// Prepare the repository for cage worktrees.
-    Init {
-        /// Create .cage.toml with defaults if it does not exist.
-        #[arg(long)]
-        write_config: bool,
-    },
-    /// Create and hydrate a task worktree.
-    Spawn {
-        /// Task name used for the worktree and branch.
-        name: String,
-        /// Start the task branch at this Git revision (default: HEAD).
-        #[arg(long)]
-        base: Option<String>,
-    },
-    /// Run an agent or a command in a new worktree.
-    ///
-    /// Uses the host sandbox tier reported by doctor. Agent auto-approval
-    /// defaults to on only with OS filesystem sandboxing.
-    Run {
-        /// Use a built-in or configured agent adapter.
-        #[arg(short, long)]
-        agent: Option<String>,
-        /// Pass a prompt to the agent.
-        #[arg(short, long)]
-        prompt: Option<String>,
-        /// Set the task ID (default: run-<timestamp>).
-        #[arg(long)]
-        name: Option<String>,
-        /// Run this shell command after success, overriding the configured check.
-        #[arg(long)]
-        verify: Option<String>,
-        /// Override the verification timeout (default 300 seconds).
-        #[arg(long, value_name = "SECONDS")]
-        verify_timeout: Option<u64>,
-        /// Stream terminal output without opening the dashboard.
-        #[arg(long)]
-        no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags by default.
-        #[arg(long)]
-        no_sandbox: bool,
-        /// Enable agent auto-approval flags even without OS filesystem sandboxing
-        #[arg(long)]
-        unsafe_auto_approve: bool,
-        /// Command to run after --, or extra arguments for the selected agent.
-        #[arg(last = true)]
-        passthrough: Vec<String>,
-    },
-    /// Compare agents on the same prompt.
-    Race {
-        /// Comma-separated adapter names (at least one required).
-        #[arg(long, value_delimiter = ',')]
-        agents: Vec<String>,
-        /// Give every contender this prompt.
-        #[arg(short, long)]
-        prompt: String,
-        /// Run this shell command after each successful task, overriding the configured check.
-        #[arg(long)]
-        verify: Option<String>,
-        /// Override the verification timeout (default 300 seconds).
-        #[arg(long, value_name = "SECONDS")]
-        verify_timeout: Option<u64>,
-        /// Print a results table without opening the dashboard.
-        #[arg(long)]
-        no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags by default.
-        #[arg(long)]
-        no_sandbox: bool,
-        /// Enable agent auto-approval flags even without OS filesystem sandboxing
-        #[arg(long)]
-        unsafe_auto_approve: bool,
-    },
-    /// Show the dashboard for existing worktrees.
-    Ui,
-    /// Open a task worktree.
-    Open {
-        /// Task ID to open in an editor.
-        id: String,
-        /// Choose an editor executable (default order: cursor, code, zed).
-        #[arg(long)]
-        with: Option<String>,
-    },
-    /// Merge a task and remove only its worktree and branch by default.
-    Accept {
-        /// Task ID to merge into the current branch.
-        id: String,
-        /// Combine the task changes into one commit.
-        #[arg(long)]
-        squash: bool,
-        /// Keep all task worktrees and branches after merging.
-        #[arg(long)]
-        keep: bool,
-        /// Also discard all other tasks, including uncommitted changes.
-        #[arg(long, conflicts_with = "keep")]
-        prune_others: bool,
-    },
-    /// Remove worktrees and branches for one task or all cage tasks.
-    Clean {
-        /// Remove only this task (default: all tasks).
-        #[arg(long)]
-        id: Option<String>,
-        /// Discard unmerged branches, uncommitted changes and untracked files.
-        #[arg(long)]
-        force: bool,
-    },
-}
-
-pub fn run_cli() -> Result<()> {
-    match Cli::parse().command {
-        Commands::Init { write_config } => {
-            let ctx = git::discover(Path::new("."))?;
-            git::init_cage_dir(&ctx)?;
-            if write_config {
-                let path = CageConfig::write_default_template(&ctx.repo_root)?;
-                println!("Config {}", path.display());
-            }
-            println!("Initialized {}", ctx.cage_dir.display());
-        }
-        Commands::Spawn { name, base } => {
-            let ctx = git::discover(Path::new("."))?;
-            let config = CageConfig::load(&ctx.repo_root)?;
-            let (task, report, _lease) = spawn(
-                &ctx,
-                &config,
-                &worktree::sanitize_id(&name),
-                base.as_deref(),
-                None,
-            )?;
-            println!(
-                "Spawned {} path={} branch={} port={} copied={} symlinked={}",
-                task.id,
-                task.path.display(),
-                task.branch,
-                task.port,
-                report.copied.len(),
-                report.symlinked.len()
-            );
-        }
-        Commands::Clean { id, force } => {
-            let ctx = git::discover(Path::new("."))?;
-            if let Some(id) = id {
-                worktree::remove_worktree(&ctx, &id, force)?;
-                println!("Cleaned {id}");
-            } else {
-                let ids = worktree::clean_all(&ctx, force)?;
-                println!("Cleaned {} tasks {}", ids.len(), ids.join(", "));
-            }
-        }
-        Commands::Doctor => doctor()?,
-        Commands::Run {
-            agent,
-            prompt,
-            name,
-            verify,
-            verify_timeout,
-            no_tui,
-            no_sandbox,
-            unsafe_auto_approve,
-            passthrough,
-        } => {
-            let ctx = git::discover(Path::new("."))?;
-            let config = CageConfig::load(&ctx.repo_root)?;
-            let adapter = adapter::resolve_adapter(agent.as_deref(), &passthrough, &config)?;
-            let disabled = no_sandbox || config.sandbox.disable;
-            let (driver, auto_approve) = launch_driver(disabled, unsafe_auto_approve);
-            let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
-            let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
-            let scrollback = config.scrollback;
-            let (spec, policy, lease, hydration) = prepare_task(
-                &ctx,
-                config,
-                adapter.id(),
-                command,
-                name.as_deref(),
-                disabled,
-                verify,
-            )?;
-            if no_tui {
-                run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback, lease)?;
-            } else {
-                let (tx, rx) = mpsc::channel();
-                let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
-                let id = spec.id.clone();
-                let error = match manager.watch_signals().and_then(|()| {
-                    manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)
-                }) {
-                    Err(error) => error,
-                    Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
-                        Err(error) if error.is::<ui::DashboardStartup>() => error,
-                        result => return result,
-                    },
-                };
-                manager.terminate_all();
-                return Err(rollback_startup(&ctx, &id, error));
-            }
-        }
-        Commands::Race {
-            agents,
-            prompt,
-            verify,
-            verify_timeout,
-            no_tui,
-            no_sandbox,
-            unsafe_auto_approve,
-        } => {
-            race(
-                agents,
-                &prompt,
-                verify,
-                verify_timeout,
-                no_tui,
-                no_sandbox,
-                unsafe_auto_approve,
-            )?;
-        }
-        Commands::Ui => {
-            let ctx = git::discover(Path::new("."))?;
-            let (tx, rx) = mpsc::channel();
-            let config = CageConfig::load(&ctx.repo_root)?;
-            let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
-            for record in worktree::list_metadata(&ctx)? {
-                manager.register_record(record);
-            }
-            dashboard(&ctx, &mut manager, rx, tx, detect_host_tier())?;
-        }
-        Commands::Open { id, with } => {
-            let ctx = git::discover(Path::new("."))?;
-            println!("{}", open_task(&ctx, &id, with.as_deref())?);
-        }
-        Commands::Accept {
-            id,
-            squash,
-            keep,
-            prune_others,
-        } => {
-            let ctx = git::discover(Path::new("."))?;
-            println!("{}", accept_task(&ctx, &id, squash, keep, prune_others)?);
-        }
+pub(super) fn run(mut options: RunOptions) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let config = CageConfig::load(&ctx.repo_root)?;
+    let adapter =
+        adapter::resolve_adapter(options.agent.as_deref(), &options.passthrough, &config)?;
+    let disabled = options.no_sandbox || config.sandbox.disable;
+    let (driver, auto_approve) = launch_driver(disabled, options.unsafe_auto_approve);
+    let command = adapter.build_command(
+        options.prompt.as_deref(),
+        auto_approve,
+        &options.passthrough,
+    )?;
+    let verify = VerifyOptions::resolve(&config, options.verify.take(), options.verify_timeout);
+    let scrollback = config.scrollback;
+    let (spec, policy, lease, hydration) = prepare_task(
+        &ctx,
+        config,
+        adapter.id(),
+        command,
+        &options,
+        disabled,
+        verify,
+    )?;
+    if options.no_tui {
+        run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback, lease)?;
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
+        let id = spec.id.clone();
+        let error = match manager.watch_signals().and_then(|()| {
+            manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)
+        }) {
+            Err(error) => error,
+            Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
+                Err(error) if error.is::<ui::DashboardStartup>() => error,
+                result => return result,
+            },
+        };
+        manager.terminate_all();
+        return Err(rollback_startup(&ctx, &id, error));
     }
     Ok(())
 }
 
-fn open_task(ctx: &RepoContext, id: &str, preferred: Option<&str>) -> Result<String> {
-    let id = worktree::sanitize_id(id);
-    let path = worktree::task_path(ctx, &id)?;
-    let editor = open_in_editor(&path, preferred)?;
-    Ok(format!("Opened {id} in {editor} ({})", path.display()))
-}
-
-fn accept_task(
-    ctx: &RepoContext,
-    id: &str,
-    squash: bool,
-    keep: bool,
-    prune_others: bool,
-) -> Result<String> {
-    let report = worktree::accept_worktree(ctx, id, squash, keep, prune_others)?;
-    Ok(format!(
-        "Merged {} -> {} (squashed={}, auto-committed={}, cleaned={} tasks)",
-        report.branch,
-        report.target_branch,
-        report.squashed,
-        report.auto_committed,
-        report.cleaned.len()
-    ))
-}
-
-fn dashboard(
+pub(super) fn dashboard(
     ctx: &RepoContext,
     manager: &mut TaskManager,
     rx: mpsc::Receiver<AppEvent>,
@@ -389,7 +161,7 @@ impl VerifyOptions {
 
 const HEADLESS_POLL: Duration = Duration::from_millis(30);
 
-fn race(
+pub(super) fn race(
     agents: Vec<String>,
     prompt: &str,
     verify: Option<String>,
@@ -511,39 +283,12 @@ fn finish_race(manager: &mut TaskManager, rx: mpsc::Receiver<AppEvent>) -> Resul
     Ok(())
 }
 
-fn print_probe(probe: ProbeResult) {
-    let path = probe
-        .installed_path
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "not found".into());
-    println!("  {:<20} {path}", probe.id);
-}
-
-fn doctor() -> Result<()> {
-    let config = match git::discover(Path::new(".")) {
-        Ok(ctx) => CageConfig::load(&ctx.repo_root)?,
-        Err(_) => CageConfig::default(),
-    };
-    println!("  {:<20} {OS}/{ARCH}", "OS/Arch");
-    print_probe(probe_binary("git", "git"));
-    println!("  {:<20} {}", "Host Sandbox Tier", detect_host_tier());
-    println!("Agent CLIs");
-    for probe in probe_adapters(&config) {
-        print_probe(probe);
-    }
-    println!("Desktop Editors");
-    for probe in probe_editors() {
-        print_probe(probe);
-    }
-    Ok(())
-}
-
 fn prepare_task(
     ctx: &RepoContext,
     config: CageConfig,
     agent: &str,
     command: adapter::CommandSpec,
-    name: Option<&str>,
+    options: &RunOptions,
     disabled: bool,
     verify: VerifyOptions,
 ) -> Result<(TaskSpec, SandboxPolicy, TaskLease, HydrationReport)> {
@@ -553,7 +298,7 @@ fn prepare_task(
     if absolute {
         check_executable(&command, &ctx.repo_root)?;
     }
-    let id = match name {
+    let id = match options.name.as_deref() {
         Some(raw) => worktree::sanitize_id(raw),
         None => {
             let stamp = SystemTime::now()
@@ -563,7 +308,7 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, hydration, lease) = spawn(ctx, &config, &id, None, Some(agent))?;
+    let (task, hydration, lease) = spawn(ctx, &config, &id, options.base.as_deref(), Some(agent))?;
     let result = (|| {
         if !absolute {
             check_executable(&command, &task.path)?;
@@ -715,7 +460,7 @@ fn run_headless(
     Ok(())
 }
 
-fn spawn(
+pub(super) fn spawn(
     ctx: &RepoContext,
     config: &CageConfig,
     id: &str,
@@ -769,8 +514,8 @@ mod tests {
     fn readme_examples_load_as_config() -> Result<()> {
         let repo = TempRepo::new()?;
         for doc in [
-            include_str!("../README.md"),
-            include_str!("../README_ZH.md"),
+            include_str!("../../README.md"),
+            include_str!("../../README_ZH.md"),
         ] {
             let (_, example) = doc
                 .split_once("```toml\n")
@@ -843,7 +588,7 @@ mod tests {
         }
         let repo = TempRepo::new()?;
         let ctx = git::discover(&repo.0)?;
-        let probe = r#""$CAGE_LEASE_TEST_BIN" --exact cli::tests::headless_lease_covers_both_child_processes"#;
+        let probe = r#""$CAGE_LEASE_TEST_BIN" --exact cli::run::tests::headless_lease_covers_both_child_processes"#;
         let (mut spec, policy) = local_task(&repo, probe, probe);
         spec.extra_env.push((
             PROBE.into(),
@@ -927,7 +672,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "cli::tests::headless_streams_raw_output_beyond_viewport",
+                "cli::run::tests::headless_streams_raw_output_beyond_viewport",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -951,7 +696,7 @@ mod tests {
             let output = Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
-                    "cli::tests::headless_interrupts_pty_and_verification",
+                    "cli::run::tests::headless_interrupts_pty_and_verification",
                 ])
                 .env(CHILD, "1")
                 .output()?;

@@ -328,6 +328,59 @@ fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
 }
 
 #[test]
+fn run_base_starts_at_requested_revision() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let base = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+    fs::write(repo.0.join("tracked"), "newer\n")?;
+    run_git(&repo.0, &["commit", "--no-gpg-sign", "-am", "newer"])?;
+    repo.cage(&[
+        "run",
+        "--name",
+        "older",
+        "--base",
+        "HEAD~1",
+        "--no-tui",
+        "--no-sandbox",
+        "--",
+        "git",
+        "rev-parse",
+        "HEAD",
+    ])?;
+    let ctx = discover(&repo.0)?;
+    let tree = ctx.worktrees_dir.join("older");
+    assert_eq!(run_git(&tree, &["rev-parse", "HEAD"])?, base);
+    assert_eq!(fs::read(tree.join("tracked"))?, b"original\n");
+    assert_ne!(run_git(&repo.0, &["rev-parse", "HEAD"])?, base);
+    Ok(())
+}
+
+#[test]
+fn prune_rejects_another_active_task_before_snapshot_or_merge() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let first = create_task(&ctx, "alpha")?;
+    create_task(&ctx, "beta")?;
+    fs::write(first.join("tracked"), "task change\n")?;
+    let head = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+    let _lease = acquire_task_lease(&ctx, "beta")?;
+    for squash in [false, true] {
+        let error = accept_worktree(&ctx, "alpha", squash, false, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Task 'beta' is currently active"),
+            "{error}"
+        );
+        assert_eq!(run_git(&repo.0, &["rev-parse", "HEAD"])?, head);
+        assert!(status_porcelain(&repo.0)?.is_empty());
+        assert_eq!(fs::read(repo.0.join("tracked"))?, b"original\n");
+        assert_eq!(run_git(&first, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(fs::read(first.join("tracked"))?, b"task change\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn active_lease_prevents_single_and_bulk_cleanup_even_with_force() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
