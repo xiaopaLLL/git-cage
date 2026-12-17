@@ -29,7 +29,6 @@ pub struct WorktreeMetadata {
 pub struct WorktreeEntry {
     pub path: PathBuf,
     pub branch: Option<String>,
-    pub head: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,12 +301,9 @@ pub fn list_worktrees(ctx: &RepoContext) -> Result<Vec<WorktreeEntry>> {
             entries.push(WorktreeEntry {
                 path: path.into(),
                 branch: None,
-                head: None,
             });
         } else if let Some(entry) = entries.last_mut() {
-            if let Some(head) = line.strip_prefix("HEAD ") {
-                entry.head = Some(head.into());
-            } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+            if let Some(branch) = line.strip_prefix("branch refs/heads/") {
                 entry.branch = Some(branch.into());
             }
         }

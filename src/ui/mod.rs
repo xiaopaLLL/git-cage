@@ -125,12 +125,19 @@ impl DashboardSession<'_> {
         let input = thread::Builder::new()
             .name("dashboard-input".into())
             .spawn(move || {
+                let mut last_tick = Instant::now();
                 while !stop.load(Ordering::Acquire) {
                     if event::poll(Duration::from_millis(40)).context("Polling terminal input")? {
                         let ev = event::read().context("Reading terminal input")?;
                         if tx.send(AppEvent::Input(ev)).is_err() {
                             break;
                         }
+                    }
+                    if last_tick.elapsed() >= Duration::from_millis(250) {
+                        if tx.send(AppEvent::Tick).is_err() {
+                            break;
+                        }
+                        last_tick = Instant::now();
                     }
                 }
                 Ok(())
@@ -364,7 +371,6 @@ fn dashboard_loop(
         .context(DashboardStartup)?;
 
     let interval = Duration::from_millis(33);
-    let mut next_frame = Instant::now();
     loop {
         if session.manager.interrupted() {
             return Ok(None);
@@ -379,9 +385,6 @@ fn dashboard_loop(
         if let Some(message) = actions.poll(&mut state)? {
             return Ok(Some(message));
         }
-        if Instant::now() >= next_frame {
-            state.dirty = true;
-        }
         if state.dirty {
             terminal
                 .draw(|frame| {
@@ -391,8 +394,8 @@ fn dashboard_loop(
                 })
                 .context("Drawing dashboard")?;
             state.dirty = false;
-            next_frame = Instant::now() + interval;
         }
+        let next_frame = Instant::now() + interval;
         // Drain queued events until the next frame, even under sustained PTY output.
         while Instant::now() < next_frame {
             match event_rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
@@ -445,6 +448,20 @@ mod tests {
     use crate::{
         event::VerifyOutcome, git::tests::TempRepo, runner::test_support::dashboard_tasks,
     };
+
+    #[test]
+    fn tick_requests_redraw_without_terminal_output() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        state.dirty = false;
+        assert_eq!(
+            handle_event(&mut state, &mut manager, AppEvent::Tick),
+            UiEffect::None
+        );
+        assert!(state.dirty);
+        Ok(())
+    }
 
     #[test]
     fn terminal_scroll_and_attach_resume_live_output() -> Result<()> {

@@ -2,6 +2,7 @@
 name = "git-cage"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Zero-config, Docker-free Git worktree sandbox and TUI orchestrator for concurrent local coding agents"
 license = "MIT"
 

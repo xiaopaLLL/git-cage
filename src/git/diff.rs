@@ -30,10 +30,7 @@ pub struct TaskDiffView {
 
 pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskDiffView> {
     let base = base_commit.unwrap_or("HEAD");
-    let summary = parse_shortstat(&run_git(
-        worktree_dir,
-        &["diff", "--shortstat", "--end-of-options", base, "--"],
-    )?)?;
+    let summary = diff_summary_since(worktree_dir, Some(base))?;
     let stat_text = run_git(
         worktree_dir,
         &[
@@ -95,7 +92,11 @@ fn bounded_diff(dir: &Path, base: &str) -> Result<String> {
     );
     let mut text = String::from_utf8_lossy(&data).into_owned();
     if text.len() > LIMIT {
-        text.truncate(text.floor_char_boundary(LIMIT - NOTICE.len()));
+        let mut end = LIMIT - NOTICE.len();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
         text.push_str(NOTICE);
     }
     Ok(text)
@@ -168,7 +169,14 @@ pub fn changed_files(worktree_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub fn diff_summary(worktree_dir: &Path) -> Result<DiffSummary> {
-    parse_shortstat(&run_git(worktree_dir, &["diff", "--shortstat"])?)
+    diff_summary_since(worktree_dir, None)
+}
+
+fn diff_summary_since(worktree_dir: &Path, base: Option<&str>) -> Result<DiffSummary> {
+    let mut args = vec!["diff", "--shortstat", "--end-of-options"];
+    args.extend(base);
+    args.push("--");
+    parse_shortstat(&run_git(worktree_dir, &args)?)
 }
 
 fn parse_shortstat(output: &str) -> Result<DiffSummary> {
@@ -229,6 +237,8 @@ mod tests {
             assert!(view.diff_text.lines().any(|l| l == line));
         }
         assert_eq!(view.untracked, [PathBuf::from("new file")]);
+        // Without a revision, git diff compares against the index.
+        assert_eq!(diff_summary(dir)?.files_changed, 1);
         let head = task_diff(dir, None)?;
         assert_eq!(head.summary.files_changed, 2);
         assert!(!head.diff_text.contains("committed change"));

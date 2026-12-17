@@ -68,3 +68,15 @@
   - `src/git/diff.rs`, `src/ui/*`, `src/cli.rs`: Built-in `d` Diff comparison view powered by `git::diff::task_diff()` (committed + uncommitted + untracked, `--stat` + colored scrollable patch up to 256 KiB) loaded off the UI thread via `DashboardAction::LoadDiff`.
   - Added 12 new unit & integration tests (scrollback, 120-line headless streaming, large paste, key/paste encoding, Idle/Diff/Attach `TestBackend` rendering, stale-diff guard).
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (100 passed, 0 failed).
+
+### M12: Dead-Code Cleanup, MSRV Declaration, Bilingual Docs Alignment & Release Verification (DONE)
+- **Implemented:**
+  - `src/main.rs`, `src/ui/mod.rs`, `src/git/diff.rs`, `src/git/worktree.rs`: Replaced stale M4 trampoline comment, wired `AppEvent::Tick` heartbeat redraws, unified `diff_summary` with `task_diff`, removed unused `WorktreeEntry.head`, and replaced a Rust 1.91-only API for MSRV compatibility.
+  - `Cargo.toml` & `.github/workflows/ci.yml`: Declared `rust-version = "1.89"` (aligned with `std::io::pipe()` + `ratatui 0.30.2` + `uuid 1.29.3`) and added an `msrv` CI job on `ubuntu-latest` (`toolchain: "1.89"`).
+  - `README.md` & `README_ZH.md`: Synchronized explicit security threat model (Write Fence; no read/network isolation; trusted repos/prompts only), safe defaults (`hydrate.* = []`, `accept` winner-only + `--prune-others`, safe `clean` + `--force`, tier-gated auto-approval + `--unsafe-auto-approve`), `[verify]` table, `scrollback = 4000`, `CustomAdapter` `{prompt}`/`prompt_flag`, `IDLE` status, `d` Diff view, and `Ctrl+]` Attach detach / `Esc` passthrough.
+- **Final Verification:**
+  - `cargo fmt --all -- --check`: passed
+  - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
+  - `cargo test`: **101 passed, 0 failed** (50 unit + 51 integration)
+  - `cargo build --release --locked`: passed (`target/release/cage`, 3.5 MB)
+  - `./target/release/cage --help` & `./target/release/cage doctor`: verified live
