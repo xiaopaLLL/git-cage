@@ -1,6 +1,8 @@
 //! Windows Win32 Job Object process-tree isolation driver.
 
-use super::{SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier};
+use super::{
+    is_windows_process_gone, DisabledGuard, SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
+};
 use crate::adapter::CommandSpec;
 use anyhow::{Context, Result};
 use std::{io, mem, ptr};
@@ -12,7 +14,10 @@ use windows_sys::Win32::{
             TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
-        Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+            PROCESS_TERMINATE,
+        },
     },
 };
 
@@ -61,7 +66,9 @@ impl SandboxDriver for WindowsSandboxDriver {
         })
         .context("Setting kill-on-close for sandbox job")?;
         if let Some(pid) = pid {
-            guard.assign(pid)?;
+            if !guard.assign(pid)? {
+                return Ok(Box::new(DisabledGuard));
+            }
         }
         Ok(Box::new(guard))
     }
@@ -83,18 +90,31 @@ struct WindowsJobGuard {
 unsafe impl Send for WindowsJobGuard {}
 
 impl WindowsJobGuard {
-    fn assign(&self, pid: u32) -> Result<()> {
+    fn assign(&self, pid: u32) -> Result<bool> {
+        const STILL_ACTIVE: u32 = 259;
         // SAFETY: OpenProcess returns an owned handle or null. Capture errors
         // before closing the temporary handle on both assignment paths.
         unsafe {
-            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let process = OpenProcess(access, 0, pid);
             if process.is_null() {
-                return Err(io::Error::last_os_error()).context("Opening PTY process");
+                let err = io::Error::last_os_error();
+                if is_windows_process_gone(err.raw_os_error(), false) {
+                    return Ok(false);
+                }
+                return Err(err).context("Opening PTY process");
             }
-            let assigned = checked(AssignProcessToJobObject(self.job, process));
-            let closed = checked(CloseHandle(process));
-            assigned.context("Assigning PTY process to sandbox job")?;
-            closed.context("Closing PTY process handle")
+            if let Err(err) = checked(AssignProcessToJobObject(self.job, process)) {
+                let mut code = 0;
+                let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE;
+                let _ = CloseHandle(process);
+                if is_windows_process_gone(err.raw_os_error(), exited) {
+                    return Ok(false);
+                }
+                return Err(err).context("Assigning PTY process to sandbox job");
+            }
+            checked(CloseHandle(process)).context("Closing PTY process handle")?;
+            Ok(true)
         }
     }
 }

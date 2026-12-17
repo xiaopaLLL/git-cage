@@ -3,7 +3,7 @@ pub mod pty_worker;
 use crate::{
     adapter::CommandSpec,
     event::{AppEvent, ConflictSnapshot, TaskId, VerifyOutcome},
-    git::worktree::WorktreeMetadata,
+    git::worktree::{TaskLease, WorktreeMetadata},
     observer::{
         conflict::ConflictTarget,
         verifier::{spawn_verify, VerifyHandle, DEFAULT_VERIFY_TIMEOUT},
@@ -114,6 +114,7 @@ pub struct ManagedTask {
     pub has_conflict: bool,
     worker: Option<PtyWorker>,
     guard: Option<Box<dyn SandboxGuard>>,
+    lease: Option<TaskLease>,
 }
 
 impl ManagedTask {
@@ -138,6 +139,7 @@ impl ManagedTask {
             has_conflict: false,
             worker: None,
             guard: None,
+            lease: None,
         }
     }
 
@@ -211,6 +213,7 @@ impl ManagedTask {
             self.verify = None;
             self.finished_at = Some(Instant::now());
         }
+        self.lease = None;
         killed.with_context(|| format!("Stopping task {}", self.id))?;
         guarded.with_context(|| format!("Terminating sandbox for {}", self.id))?;
         Ok(())
@@ -275,11 +278,20 @@ pub(crate) fn spawn_sandboxed_worker(
         crate::sandbox::create_driver(false).attach_guard(worker.pid(), policy)
     } else {
         driver.attach_guard(worker.pid(), policy)
-    }
-    .inspect_err(|_| {
-        let _ = worker.kill();
-    })
-    .context("Attaching sandbox guard")?;
+    };
+    #[cfg(target_os = "windows")]
+    let attached = attached.or_else(|error| {
+        if worker.try_exit_code().is_some() {
+            Ok(Box::new(crate::sandbox::DisabledGuard) as Box<dyn SandboxGuard>)
+        } else {
+            Err(error)
+        }
+    });
+    let attached = attached
+        .inspect_err(|_| {
+            let _ = worker.kill();
+        })
+        .context("Attaching sandbox guard")?;
     *guard.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(attached);
     // A short command can exit before attach_guard returns.
     if worker.try_exit_code().is_some() {
@@ -333,7 +345,7 @@ impl TaskManager {
         spec: TaskSpec,
         guard: Option<Box<dyn SandboxGuard>>,
     ) -> Result<()> {
-        self.spawn(spec, TaskSandbox::Existing(guard))
+        self.spawn(spec, TaskSandbox::Existing(guard), None)
     }
 
     pub fn spawn_sandboxed_task(
@@ -342,10 +354,26 @@ impl TaskManager {
         driver: &dyn SandboxDriver,
         policy: &SandboxPolicy,
     ) -> Result<()> {
-        self.spawn(spec, TaskSandbox::Launch(driver, policy))
+        self.spawn(spec, TaskSandbox::Launch(driver, policy), None)
     }
 
-    fn spawn(&mut self, spec: TaskSpec, sandbox: TaskSandbox<'_>) -> Result<()> {
+    pub(crate) fn spawn_leased_task(
+        &mut self,
+        spec: TaskSpec,
+        driver: &dyn SandboxDriver,
+        policy: &SandboxPolicy,
+        lease: TaskLease,
+    ) -> Result<()> {
+        ensure!(lease.id() == spec.id, "Wrong lease for task {}", spec.id);
+        self.spawn(spec, TaskSandbox::Launch(driver, policy), Some(lease))
+    }
+
+    fn spawn(
+        &mut self,
+        spec: TaskSpec,
+        sandbox: TaskSandbox<'_>,
+        lease: Option<TaskLease>,
+    ) -> Result<()> {
         ensure!(
             self.get(&spec.id).is_none(),
             "Duplicate task id {}",
@@ -403,6 +431,7 @@ impl TaskManager {
             has_conflict: false,
             worker: Some(worker),
             guard,
+            lease,
         });
         Ok(())
     }
@@ -448,9 +477,7 @@ impl TaskManager {
         task.finished_at = Some(Instant::now());
         if exit_code != 0 {
             task.verify = None;
-            return;
-        }
-        if let Some(cmd) = &task.verify_cmd {
+        } else if let Some(cmd) = &task.verify_cmd {
             task.verify = Some(VerifyOutcome::Running);
             match spawn_verify(
                 task.id.clone(),
@@ -469,6 +496,9 @@ impl TaskManager {
                 }
             }
         }
+        if !task.is_verifying() {
+            task.lease = None;
+        }
     }
 
     pub fn apply_verify_finished(&mut self, task_id: &str, outcome: VerifyOutcome) {
@@ -478,6 +508,9 @@ impl TaskManager {
         {
             drop(task.verify_handle.take());
             task.verify = Some(outcome);
+            if !task.is_running() && !task.is_verifying() {
+                task.lease = None;
+            }
         }
     }
 

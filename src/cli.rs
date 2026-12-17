@@ -7,7 +7,7 @@ use crate::{
     event::{AppEvent, VerifyOutcome},
     git::{
         self,
-        worktree::{self, WorktreeMetadata},
+        worktree::{self, TaskLease, WorktreeMetadata},
         RepoContext,
     },
     observer::{
@@ -170,7 +170,7 @@ pub fn run_cli() -> Result<()> {
         Commands::Spawn { name, base } => {
             let ctx = git::discover(Path::new("."))?;
             let config = CageConfig::load(&ctx.repo_root)?;
-            let (task, report) = spawn(
+            let (task, report, _lease) = spawn(
                 &ctx,
                 &config,
                 &worktree::sanitize_id(&name),
@@ -217,7 +217,7 @@ pub fn run_cli() -> Result<()> {
             let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
             let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
             let scrollback = config.scrollback;
-            let (spec, policy) = prepare_task(
+            let (spec, policy, lease) = prepare_task(
                 &ctx,
                 config,
                 adapter.id(),
@@ -227,14 +227,14 @@ pub fn run_cli() -> Result<()> {
                 verify,
             )?;
             if no_tui {
-                run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback)?;
+                run_headless(&ctx, spec, driver.as_ref(), &policy, scrollback, lease)?;
             } else {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
                 let id = spec.id.clone();
                 let error = match manager
                     .watch_signals()
-                    .and_then(|()| manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy))
+                    .and_then(|()| manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease))
                 {
                     Err(error) => error,
                     Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
@@ -269,8 +269,8 @@ pub fn run_cli() -> Result<()> {
             let ctx = git::discover(Path::new("."))?;
             let (tx, rx) = mpsc::channel();
             let mut manager = TaskManager::new(tx.clone());
-            for task in worktree::list_metadata(&ctx)? {
-                manager.register_existing_worktree(task);
+            for record in worktree::list_metadata(&ctx)? {
+                manager.register_existing_worktree(record.task);
             }
             dashboard(&ctx, &mut manager, rx, tx, detect_host_tier())?;
         }
@@ -418,19 +418,19 @@ fn race(
             }
             let id = worktree::sanitize_id(&format!("race-{name}-{}", idx + 1));
             let adapter = adapter::resolve_adapter(Some(&name), &[], &config)?;
-            let (task, _) = spawn(&ctx, &config, &id, None, Some(&name))?;
+            let (task, _, lease) = spawn(&ctx, &config, &id, None, Some(&name))?;
             created.push(id);
             let command = adapter.build_command(Some(prompt), auto_approve, &[])?;
             let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
             let mut spec = task_spec(task, command, verify.clone());
             spec.extra_env.push(("CAGE_RACE_AGENT".into(), name));
-            contenders.push((spec, policy));
+            contenders.push((spec, policy, lease));
         }
-        for (spec, policy) in contenders {
+        for (spec, policy, lease) in contenders {
             if manager.interrupted() {
                 bail!("Interrupted by signal");
             }
-            manager.spawn_sandboxed_task(spec, driver.as_ref(), &policy)?;
+            manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease)?;
         }
         Ok(())
     })();
@@ -538,7 +538,7 @@ fn prepare_task(
     name: Option<&str>,
     disabled: bool,
     verify: VerifyOptions,
-) -> Result<(TaskSpec, SandboxPolicy)> {
+) -> Result<(TaskSpec, SandboxPolicy, TaskLease)> {
     // Check absolute programs before creating anything. Relative paths can
     // depend on files that only exist in the hydrated task checkout.
     let absolute = Path::new(&command.program).is_absolute();
@@ -555,13 +555,15 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, _) = spawn(ctx, &config, &id, None, Some(agent))?;
-    let rollback = |error| rollback_startup(ctx, &id, error);
-    if !absolute {
-        check_executable(&command, &task.path).map_err(rollback)?;
-    }
-    let policy = sandbox_policy(ctx, &task, &config, &command, disabled).map_err(rollback)?;
-    Ok((task_spec(task, command, verify), policy))
+    let (task, _, lease) = spawn(ctx, &config, &id, None, Some(agent))?;
+    let result = (|| {
+        if !absolute {
+            check_executable(&command, &task.path)?;
+        }
+        let policy = sandbox_policy(ctx, &task, &config, &command, disabled)?;
+        Ok((task_spec(task, command, verify), policy, lease))
+    })();
+    result.map_err(|error| rollback_startup(ctx, &id, error))
 }
 
 // A sandbox wrapper can start successfully even when the target is missing.
@@ -633,8 +635,8 @@ fn run_headless(
     driver: &dyn SandboxDriver,
     policy: &SandboxPolicy,
     scrollback: usize,
+    lease: TaskLease,
 ) -> Result<()> {
-    let shutdown = SignalShutdown::new().map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let extra_env = spec.verify_env();
     let cfg = PtySpawnConfig {
         command: spec.command,
@@ -644,15 +646,21 @@ fn run_headless(
         cols: spec.cols,
         scrollback,
     };
-    let (mut worker, mut guard) = spawn_sandboxed_worker(
-        cfg,
-        driver,
-        policy,
-        Some(Box::new(io::stdout())),
-        || {},
-        |_| {},
-    )
-    .map_err(|error| rollback_startup(ctx, &spec.id, error))?;
+    // Keep the lease through verification, but release it before startup rollback.
+    let startup = (|| {
+        let shutdown = SignalShutdown::new()?;
+        let (worker, guard) = spawn_sandboxed_worker(
+            cfg,
+            driver,
+            policy,
+            Some(Box::new(io::stdout())),
+            || {},
+            |_| {},
+        )?;
+        Ok((shutdown, worker, guard, lease))
+    })();
+    let (shutdown, mut worker, mut guard, _lease) =
+        startup.map_err(|error| rollback_startup(ctx, &spec.id, error))?;
     let code = loop {
         if shutdown.interrupted() {
             let _ = guard.terminate();
@@ -703,8 +711,10 @@ fn spawn(
     id: &str,
     base: Option<&str>,
     agent: Option<&str>,
-) -> Result<(WorktreeMetadata, HydrationReport)> {
+) -> Result<(WorktreeMetadata, HydrationReport, TaskLease)> {
     let base_commit = git::run_git(&ctx.repo_root, &["rev-parse", base.unwrap_or("HEAD")])?;
+    // Protect the checkout before it becomes visible to concurrent cleanup.
+    let lease = worktree::acquire_task_lease(ctx, id)?;
     let path = worktree::create_worktree(ctx, id, Some(&base_commit))?;
     let result = (|| {
         let _lock = worktree::lock_port_allocation(ctx)?;
@@ -723,8 +733,12 @@ fn spawn(
             base_commit: Some(base_commit),
             hydrated_copies: report.copied.clone(),
         };
-        worktree::save_metadata(ctx, &task)?;
-        Ok((task, report))
+        let record = worktree::WorktreeRecord {
+            task,
+            hydrated_symlinks: report.symlinked.clone(),
+        };
+        worktree::save_metadata(ctx, &record)?;
+        Ok((record.task, report, lease))
     })();
     result.map_err(|error| rollback_startup(ctx, id, error))
 }
@@ -774,13 +788,96 @@ mod tests {
 
     fn run_local(repo: &TempRepo, agent: &str, check: &str) -> Result<()> {
         let (spec, policy) = local_task(repo, agent, check);
+        let ctx = git::discover(&repo.0)?;
+        let lease = worktree::acquire_task_lease(&ctx, &spec.id)?;
         run_headless(
-            &git::discover(&repo.0)?,
+            &ctx,
             spec,
             &DisabledSandboxDriver,
             &policy,
             crate::config::DEFAULT_SCROLLBACK,
+            lease,
         )
+    }
+
+    #[test]
+    fn headless_lease_covers_both_child_processes() -> Result<()> {
+        const PROBE: &str = "CAGE_LEASE_TEST_BIN";
+        if std::env::var_os(PROBE).is_some() {
+            let ctx = git::discover(Path::new("."))?;
+            let error = worktree::ensure_task_idle(&ctx, "local").unwrap_err();
+            assert!(error.to_string().contains("currently active"));
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(ctx.cage_dir.join("probes"))?
+                .write_all(b"x")?;
+            return Ok(());
+        }
+        let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
+        let probe = r#""$CAGE_LEASE_TEST_BIN" --exact cli::tests::headless_lease_covers_both_child_processes"#;
+        let (mut spec, policy) = local_task(&repo, probe, probe);
+        spec.extra_env.push((
+            PROBE.into(),
+            std::env::current_exe()?.to_string_lossy().into_owned(),
+        ));
+        let lease = worktree::acquire_task_lease(&ctx, &spec.id)?;
+        run_headless(
+            &ctx,
+            spec,
+            &DisabledSandboxDriver,
+            &policy,
+            crate::config::DEFAULT_SCROLLBACK,
+            lease,
+        )?;
+        assert_eq!(std::fs::read(ctx.cage_dir.join("probes"))?, b"xx");
+        worktree::ensure_task_idle(&ctx, "local")
+    }
+
+    #[test]
+    fn manager_releases_lease_only_after_exit_verification_or_stop() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
+        for (command, verify, stop) in [
+            ("true", true, false),
+            ("true", false, false),
+            ("exit 3", true, false),
+            ("read line", false, true),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut manager = TaskManager::new(tx);
+            let (mut spec, policy) = local_task(&repo, command, "true");
+            if !verify {
+                spec.verify_cmd = None;
+            }
+            let lease = worktree::acquire_task_lease(&ctx, "local")?;
+            manager.spawn_leased_task(spec, &DisabledSandboxDriver, &policy, lease)?;
+            assert!(worktree::ensure_task_idle(&ctx, "local").is_err());
+            if stop {
+                manager.terminate_all();
+            } else {
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5))? {
+                        AppEvent::ProcessExited { task_id, exit_code } => {
+                            manager.apply_process_exited(&task_id, exit_code);
+                            if !verify || exit_code != 0 {
+                                break;
+                            }
+                            assert!(manager.tasks()[0].is_verifying());
+                            assert!(worktree::ensure_task_idle(&ctx, "local").is_err());
+                        }
+                        AppEvent::VerifyFinished { task_id, outcome } => {
+                            manager.apply_verify_finished(&task_id, outcome);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            worktree::ensure_task_idle(&ctx, "local")?;
+        }
+        Ok(())
     }
 
     #[test]

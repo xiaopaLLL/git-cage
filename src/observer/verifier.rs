@@ -111,7 +111,20 @@ fn execute(
         bail!("Verification cancelled");
     }
     let (mut child, reader) = spawn_shell(path, command, env)?;
-    let mut guard = crate::sandbox::attach_process_tree(child.id(), path)
+    let attached = crate::sandbox::attach_process_tree(child.id(), path);
+    #[cfg(target_os = "windows")]
+    let attached = attached.or_else(|error| -> Result<Box<dyn crate::sandbox::SandboxGuard>> {
+        if child
+            .try_wait()
+            .context("Checking verification process exit")?
+            .is_some()
+        {
+            Ok(Box::new(crate::sandbox::DisabledGuard))
+        } else {
+            Err(error)
+        }
+    });
+    let mut guard = attached
         .inspect_err(|_| {
             let _ = child.kill();
             let _ = child.wait();

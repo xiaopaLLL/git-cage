@@ -5,8 +5,9 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::BTreeSet,
-    fs,
+    fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -23,6 +24,35 @@ pub struct WorktreeMetadata {
     pub base_commit: Option<String>,
     #[serde(default)]
     pub hydrated_copies: Vec<PathBuf>,
+}
+
+// Keep existing WorktreeMetadata literals valid while extending the flat JSON record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    #[serde(flatten)]
+    pub task: WorktreeMetadata,
+    #[serde(default)]
+    pub hydrated_symlinks: Vec<PathBuf>,
+}
+
+impl std::ops::Deref for WorktreeRecord {
+    type Target = WorktreeMetadata;
+
+    fn deref(&self) -> &Self::Target {
+        &self.task
+    }
+}
+
+impl std::ops::DerefMut for WorktreeRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.task
+    }
+}
+
+impl Borrow<WorktreeMetadata> for WorktreeRecord {
+    fn borrow(&self) -> &WorktreeMetadata {
+        &self.task
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -80,13 +110,87 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct TaskLease {
+    _file: File,
+    id: String,
+}
+
+impl TaskLease {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, delaying close-based unlock.
+        let _ = self._file.unlock();
+    }
+}
+
+fn locks_dir(ctx: &RepoContext) -> Result<PathBuf> {
+    check_directory(&ctx.cage_dir)?;
+    let dir = ctx.cage_dir.join("locks");
+    check_directory(&dir)?;
+    Ok(dir)
+}
+
+fn lock_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    validate_id(id)?;
+    let path = locks_dir(ctx)?.join(format!("{id}.lock"));
+    ensure!(
+        !path.is_symlink(),
+        "Refusing task lock symlink {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn try_lock_task(file: &File, id: &str) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => bail!("Task '{id}' is currently active (running or verifying) in another cage process; stop it first"),
+        Err(TryLockError::Error(err)) => Err(err).with_context(|| format!("Locking task '{id}'")),
+    }
+}
+
+pub fn acquire_task_lease(ctx: &RepoContext, id: &str) -> Result<TaskLease> {
+    let path = lock_path(ctx, id)?;
+    fs::create_dir_all(path.parent().context("Missing task locks directory")?)
+        .context("Creating task locks directory")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("Opening task lock {}", path.display()))?;
+    try_lock_task(&file, id)?;
+    Ok(TaskLease {
+        _file: file,
+        id: id.to_owned(),
+    })
+}
+
+pub fn ensure_task_idle(ctx: &RepoContext, id: &str) -> Result<()> {
+    let path = lock_path(ctx, id)?;
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result.with_context(|| format!("Opening task lock {}", path.display()))?,
+    };
+    try_lock_task(&file, id)?;
+    file.unlock()
+        .with_context(|| format!("Unlocking task '{id}'"))
+}
+
 pub fn branch_name(id: &str) -> String {
     format!("cage/{id}")
 }
 
 pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
     Ok(load_metadata(ctx, id)?
-        .map(|meta| meta.path)
+        .map(|record| record.task.path)
         .unwrap_or_else(|| ctx.worktrees_dir.join(id)))
 }
 
@@ -98,6 +202,7 @@ pub fn accept_worktree(
     prune_others: bool,
 ) -> Result<AcceptReport> {
     let id = sanitize_id(id);
+    ensure_task_idle(ctx, &id)?;
     let branch = branch_name(&id);
     let root = &ctx.repo_root;
     let target_branch = attached_branch(root)?;
@@ -111,10 +216,9 @@ pub fn accept_worktree(
         ],
     )
     .with_context(|| format!("Cannot find task branch {branch}"))?;
-    let (path, copies) = match load_metadata(ctx, &id)? {
-        Some(meta) => (meta.path, meta.hydrated_copies),
-        None => (ctx.worktrees_dir.join(&id), Vec::new()),
-    };
+    let record = load_metadata(ctx, &id)?;
+    let fallback = ctx.worktrees_dir.join(&id);
+    let path = record.as_ref().map_or(&fallback, |meta| &meta.path);
     ensure!(
         status_porcelain(root)?.is_empty(),
         "Main repository has uncommitted changes; commit or stash them before accepting a cage task"
@@ -124,12 +228,21 @@ pub fn accept_worktree(
     if path.try_exists().context("Checking task worktree")? {
         // Stale metadata or a branch switch must never snapshot another checkout.
         ensure!(
-            resolve_git_dir(&path, "--git-common-dir")? == ctx.git_common_dir
-                && current_branch(&path)? == branch,
+            resolve_git_dir(path, "--git-common-dir")? == ctx.git_common_dir
+                && current_branch(path)? == branch,
             "Expected {branch} to be checked out at {}",
             path.display()
         );
-        auto_committed = snapshot(&path, &id, &copies)?;
+        auto_committed = match record.as_ref() {
+            Some(meta) => snapshot(
+                path,
+                &id,
+                &meta.hydrated_copies,
+                &meta.hydrated_symlinks,
+                meta.base_commit.as_deref(),
+            )?,
+            None => snapshot(path, &id, &[], &[], None)?,
+        };
     }
 
     if squash {
@@ -185,22 +298,58 @@ fn staged_paths(path: &Path) -> Result<Vec<u8>> {
     )
 }
 
-fn snapshot(path: &Path, id: &str, copies: &[PathBuf]) -> Result<bool> {
-    let copies: Vec<_> = copies
+fn check_sensitive_paths<'a>(
+    path: &Path,
+    base: &str,
+    files: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+    let mut sensitive = Vec::new();
+    for file in files.filter(|file| sensitive_file(file)) {
+        let name = git_path(file)?;
+        let tracked = git_output(
+            path,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                base,
+                "--",
+                name,
+            ],
+        )?;
+        if !tracked
+            .split(|&byte| byte == 0)
+            .any(|entry| entry == name.as_bytes())
+        {
+            sensitive.push(name);
+        }
+    }
+    if !sensitive.is_empty() {
+        bail!("Refusing to auto-commit sensitive files: {}. Remove them, commit them explicitly, or unstage them and add them to .gitignore", sensitive.join(", "));
+    }
+    Ok(())
+}
+
+fn snapshot(
+    path: &Path,
+    id: &str,
+    copies: &[PathBuf],
+    symlinks: &[PathBuf],
+    base_commit: Option<&str>,
+) -> Result<bool> {
+    let base = base_commit.unwrap_or("HEAD");
+    let excluded: Vec<_> = copies
         .iter()
+        .chain(symlinks)
         .map(|copy| copy.strip_prefix(".").unwrap_or(copy))
         .collect();
-    let hydrated = |file: &Path| copies.iter().any(|copy| file.starts_with(copy));
+    let hydrated = |file: &Path| excluded.iter().any(|prefix| file.starts_with(prefix));
     let mut changes = status_porcelain(path)?;
     changes.retain(|entry| !hydrated(&entry.path));
-    let sensitive: Vec<_> = changes
-        .iter()
-        .filter(|entry| entry.code == "??" && sensitive_file(&entry.path))
-        .map(|entry| entry.path.display().to_string())
-        .collect();
-    if !sensitive.is_empty() {
-        bail!("Refusing to auto-commit sensitive files: {}. Remove them, commit them explicitly, or add them to .gitignore", sensitive.join(", "));
-    }
+    check_sensitive_paths(path, base, changes.iter().map(|entry| entry.path.as_path()))?;
     // Staged deletions are already absent from the index and cannot be added again.
     let to_add = changes
         .iter()
@@ -215,14 +364,15 @@ fn snapshot(path: &Path, id: &str, copies: &[PathBuf]) -> Result<bool> {
 
     // Limit the commit too: a hydrated file might already be staged by the task.
     let staged = staged_paths(path)?;
-    let mut files = std::str::from_utf8(&staged)
+    let files = std::str::from_utf8(&staged)
         .context("Staged paths are not UTF-8")?
         .split_terminator('\0')
         .filter(|file| !hydrated(Path::new(file)))
-        .peekable();
-    if files.peek().is_none() {
+        .collect::<Vec<_>>();
+    if files.is_empty() {
         return Ok(false);
     }
+    check_sensitive_paths(path, base, files.iter().map(Path::new))?;
     let message = format!("cage: snapshot changes from {id}");
     let mut commit = vec![
         "--literal-pathspecs",
@@ -389,8 +539,7 @@ fn delete_branch(ctx: &RepoContext, branch: &str, force: bool) -> Result<()> {
 }
 
 pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
-    validate_id(id)?;
-    check_directory(&ctx.cage_dir)?;
+    ensure_task_idle(ctx, id)?;
     check_directory(&ctx.worktrees_dir)?;
     let branch = branch_name(id);
     let exists = cage_branches(ctx)?.contains(&branch);
@@ -402,11 +551,20 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
     if exists {
         delete_branch(ctx, &branch, force)?;
     }
-    let path = metadata_path(ctx, id)?;
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result.context("Removing task metadata"),
+    remove_task_files(ctx, [id])
+}
+
+fn remove_task_files<'a>(ctx: &RepoContext, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for id in ids {
+        let path = metadata_path(ctx, id)?;
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            result => result.with_context(|| format!("Removing {}", path.display()))?,
+        }
+        // An unlocked file left behind is harmless and can be reused.
+        let _ = fs::remove_file(lock_path(ctx, id)?);
     }
+    Ok(())
 }
 
 pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
@@ -417,6 +575,31 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
         .into_iter()
         .filter(|entry| entry.path.parent() == Some(&ctx.worktrees_dir))
         .collect();
+    // Freeze the cleanup scope before any removal, including metadata-only tasks.
+    let mut cleaned = BTreeSet::new();
+    for task in &tasks {
+        let id = task
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid worktree id")?;
+        cleaned.insert(id.to_owned());
+    }
+    for branch in &branches {
+        if let Some(id) = branch.strip_prefix("cage/") {
+            cleaned.insert(id.to_owned());
+        }
+    }
+    for path in metadata_files(ctx)? {
+        let id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .context("Invalid metadata id")?;
+        cleaned.insert(id.to_owned());
+    }
+    for id in &cleaned {
+        ensure_task_idle(ctx, id)?;
+    }
     if !force {
         for branch in &branches {
             ensure_merged(ctx, branch)?;
@@ -432,31 +615,14 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
             }
         }
     }
-    let mut cleaned = BTreeSet::new();
     for entry in tasks {
         remove_checkout(ctx, &entry.path, force)?;
-        cleaned.insert(
-            entry
-                .path
-                .file_name()
-                .context("Missing worktree id")?
-                .to_string_lossy()
-                .into_owned(),
-        );
     }
     run_git(&ctx.repo_root, &["worktree", "prune"])?;
     for branch in branches {
-        if let Some(id) = branch.strip_prefix("cage/") {
-            delete_branch(ctx, &branch, force)?;
-            cleaned.insert(id.to_owned());
-        }
+        delete_branch(ctx, &branch, force)?;
     }
-    for path in metadata_files(ctx)? {
-        fs::remove_file(&path).with_context(|| format!("Removing {}", path.display()))?;
-        if let Some(id) = path.file_stem() {
-            cleaned.insert(id.to_string_lossy().into_owned());
-        }
-    }
+    remove_task_files(ctx, cleaned.iter().map(String::as_str))?;
     Ok(cleaned.into_iter().collect())
 }
 
@@ -513,14 +679,18 @@ pub(crate) fn lock_port_allocation(ctx: &RepoContext) -> Result<fs::File> {
     Ok(file)
 }
 
-pub fn save_metadata(ctx: &RepoContext, meta: &WorktreeMetadata) -> Result<()> {
-    let path = metadata_path(ctx, &meta.id)?;
+pub fn save_metadata(
+    ctx: &RepoContext,
+    meta: &(impl Borrow<WorktreeMetadata> + Serialize),
+) -> Result<()> {
+    let id = &meta.borrow().id;
+    let path = metadata_path(ctx, id)?;
     fs::create_dir_all(metadata_dir(ctx)?).context("Creating metadata directory")?;
     let data = serde_json::to_vec_pretty(meta).context("Encoding metadata")?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let (tmp, mut file) = loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".{}.{}.{seq}.tmp", meta.id, std::process::id()));
+        let tmp = path.with_file_name(format!(".{id}.{}.{seq}.tmp", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -543,7 +713,7 @@ pub fn save_metadata(ctx: &RepoContext, meta: &WorktreeMetadata) -> Result<()> {
     result.with_context(|| format!("Writing {}", path.display()))
 }
 
-fn read_metadata(path: &Path) -> Result<Option<WorktreeMetadata>> {
+fn read_metadata(path: &Path) -> Result<Option<WorktreeRecord>> {
     let data = match fs::read(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         result => result.with_context(|| format!("Reading {}", path.display()))?,
@@ -553,11 +723,11 @@ fn read_metadata(path: &Path) -> Result<Option<WorktreeMetadata>> {
         .with_context(|| format!("Parsing {}", path.display()))
 }
 
-pub fn load_metadata(ctx: &RepoContext, id: &str) -> Result<Option<WorktreeMetadata>> {
+pub fn load_metadata(ctx: &RepoContext, id: &str) -> Result<Option<WorktreeRecord>> {
     read_metadata(&metadata_path(ctx, id)?)
 }
 
-pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeMetadata>> {
+pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeRecord>> {
     let mut entries = Vec::new();
     for path in metadata_files(ctx)? {
         if let Some(meta) = read_metadata(&path)? {
@@ -570,7 +740,28 @@ pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeMetadata>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::tests::TempRepo;
+    use crate::git::{discover, tests::TempRepo};
+
+    #[test]
+    fn cleanup_preserves_metadata_and_locks_created_after_the_snapshot() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let metadata = ctx.cage_dir.join("meta");
+        let locks = ctx.cage_dir.join("locks");
+        fs::create_dir_all(&metadata)?;
+        fs::create_dir_all(&locks)?;
+        fs::write(metadata.join("old.json"), "old")?;
+        fs::write(locks.join("old.lock"), "")?;
+        let cleaned = BTreeSet::from(["old".to_owned()]);
+        fs::write(metadata.join("new.json"), "new")?;
+        fs::write(locks.join("new.lock"), "")?;
+        remove_task_files(&ctx, cleaned.iter().map(String::as_str))?;
+        assert!(!metadata.join("old.json").exists());
+        assert!(!locks.join("old.lock").exists());
+        assert_eq!(fs::read(metadata.join("new.json"))?, b"new");
+        assert!(locks.join("new.lock").exists());
+        Ok(())
+    }
 
     #[test]
     fn reserved_device_names_and_stems_are_safe_task_ids() -> Result<()> {

@@ -69,6 +69,24 @@ args = ["-c", "exit 7", "_"]
         Ok(String::from_utf8(output.stdout)?)
     }
 
+    fn alpha(&self) -> Result<PathBuf> {
+        let ctx = discover(&self.0)?;
+        let tree = worktree::create_worktree(&ctx, "alpha", None)?;
+        worktree::save_metadata(
+            &ctx,
+            &worktree::WorktreeMetadata {
+                id: "alpha".into(),
+                branch: "cage/alpha".into(),
+                path: tree.clone(),
+                port: 4000,
+                agent: None,
+                base_commit: Some(run_git(&tree, &["rev-parse", "HEAD"])?),
+                hydrated_copies: Vec::new(),
+            },
+        )?;
+        Ok(tree)
+    }
+
     fn assert_clean(&self) -> Result<()> {
         let ctx = discover(&self.0)?;
         assert_eq!(run_git(&self.0, &["branch", "--show-current"])?, "main");
@@ -409,6 +427,122 @@ fn squash_commit_failure_restores_checkout() -> Result<()> {
 }
 
 #[test]
+fn active_lease_blocks_cli_accept_before_snapshot() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = repo.alpha()?;
+    fs::write(tree.join("README.md"), "pending")?;
+    let refs = run_git(&repo.0, &["show-ref"])?;
+    let locks = ctx.cage_dir.join("locks");
+    let lease = worktree::acquire_task_lease(&ctx, "alpha")?;
+    let error = worktree::accept_worktree(&ctx, "alpha", false, false, false).unwrap_err();
+    assert!(error.to_string().contains("currently active"));
+    let refused = repo.output(&["accept", "alpha"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("Task 'alpha' is currently active"));
+    assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
+    assert_eq!(fs::read(tree.join("README.md"))?, b"pending");
+    assert!(worktree::load_metadata(&ctx, "alpha")?.is_some());
+    drop(lease);
+    repo.cage(&["accept", "alpha"])?;
+    assert_eq!(fs::read(repo.0.join("README.md"))?, b"pending");
+    assert!(!locks.join("alpha.lock").exists());
+    repo.assert_clean()
+}
+
+#[test]
+fn snapshot_rejects_staged_and_renamed_sensitive_files_before_adding_other_changes() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = repo.alpha()?;
+    fs::write(tree.join(".env"), "fixture")?;
+    run_git(&tree, &["add", ".env"])?;
+    run_git(&tree, &["mv", "README.md", "secret.pem"])?;
+    fs::write(tree.join("draft"), "pending")?;
+    let refs = run_git(&repo.0, &["show-ref"])?;
+    let before = status_porcelain(&tree)?;
+    let error = worktree::accept_worktree(&ctx, "alpha", false, true, false)
+        .unwrap_err()
+        .to_string();
+    for fragment in [
+        "Refusing to auto-commit sensitive files",
+        ".env",
+        "secret.pem",
+    ] {
+        assert!(error.contains(fragment), "{error}");
+    }
+    assert_eq!(status_porcelain(&tree)?, before);
+    assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
+    assert!(!repo.0.join(".env").exists());
+    Ok(())
+}
+
+#[test]
+fn snapshot_allows_modifying_sensitive_paths_tracked_at_spawn() -> Result<()> {
+    let repo = TempRepo::new()?;
+    fs::write(repo.0.join(".env.example"), "original")?;
+    run_git(&repo.0, &["add", ".env.example"])?;
+    run_git(&repo.0, &["commit", "-m", "add sample"])?;
+    let tree = repo.alpha()?;
+    fs::write(tree.join(".env.example"), "updated")?;
+    repo.cage(&["accept", "alpha"])?;
+    assert_eq!(fs::read(repo.0.join(".env.example"))?, b"updated");
+    Ok(())
+}
+
+#[test]
+fn snapshot_excludes_hydrated_symlinks_even_when_staged() -> Result<()> {
+    for staged in [false, true] {
+        let repo = TempRepo::new()?;
+        fs::write(
+            repo.0.join(".cage.toml"),
+            "[hydrate]\nsymlink = ['shared-cache']\n",
+        )?;
+        run_git(&repo.0, &["commit", "-am", "hydrate cache"])?;
+        fs::create_dir(repo.0.join("shared-cache"))?;
+        repo.cage(&["spawn", "alpha"])?;
+        let tree = discover(&repo.0)?.worktrees_dir.join("alpha");
+        assert!(tree.join("shared-cache").is_symlink());
+        if staged {
+            run_git(&tree, &["add", "shared-cache"])?;
+        }
+        fs::write(tree.join("README.md"), "updated")?;
+        repo.cage(&["accept", "alpha", "--keep"])?;
+        assert_eq!(fs::read(repo.0.join("README.md"))?, b"updated");
+        assert!(run_git(&repo.0, &["ls-files", "--", "shared-cache"])?.is_empty());
+        assert_eq!(
+            !run_git(&tree, &["ls-files", "--", "shared-cache"])?.is_empty(),
+            staged
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_uses_recorded_symlinks_after_config_changes() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = repo.alpha()?;
+    let metadata = ctx.cage_dir.join("meta").join("alpha.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&metadata)?)?;
+    record["hydrated_symlinks"] = serde_json::json!(["shared-cache", "./other"]);
+    fs::write(&metadata, serde_json::to_vec(&record)?)?;
+    for name in ["shared-cache", "other"] {
+        std::os::unix::fs::symlink(repo.0.join("cache"), tree.join(name))?;
+    }
+    run_git(&tree, &["add", "other"])?;
+    fs::write(tree.join("README.md"), "updated")?;
+    repo.cage(&["accept", "alpha", "--keep"])?;
+    assert_eq!(run_git(&repo.0, &["ls-files"])?, ".cage.toml\nREADME.md");
+    assert_eq!(
+        run_git(&tree, &["diff", "--cached", "--name-only"])?,
+        "other"
+    );
+    Ok(())
+}
+
+#[test]
 fn sensitive_untracked_files_block_snapshot_before_staging() -> Result<()> {
     let repo = TempRepo::new()?;
     let tree = worktree::create_worktree(&discover(&repo.0)?, "alpha", None)?;
@@ -464,7 +598,7 @@ fn hydrated_copies_are_excluded_even_when_staged() -> Result<()> {
         meta.hydrated_copies,
         [PathBuf::from(".env"), PathBuf::from(".").join("local")]
     );
-    let tree = meta.path;
+    let tree = meta.task.path;
     fs::remove_file(repo.0.join(".env"))?;
     fs::remove_dir_all(repo.0.join("local"))?;
     assert!(tree.join(".env").is_file());

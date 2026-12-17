@@ -323,6 +323,103 @@ fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
 }
 
 #[test]
+fn active_lease_prevents_single_and_bulk_cleanup_even_with_force() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let first = create_task(&ctx, "alpha")?;
+    let second = create_task(&ctx, "beta")?;
+    let refs = run_git(&repo.0, &["show-ref"])?;
+    let locks = ctx.cage_dir.join("locks");
+    ensure_task_idle(&ctx, "beta")?;
+    assert!(!locks.exists());
+    let lease = acquire_task_lease(&ctx, "beta")?;
+    assert!(acquire_task_lease(&ctx, "beta")
+        .unwrap_err()
+        .to_string()
+        .contains("currently active"));
+    for force in [false, true] {
+        for error in [
+            remove_worktree(&ctx, "beta", force).unwrap_err(),
+            clean_all(&ctx, force).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Task 'beta' is currently active"),
+                "{error}"
+            );
+        }
+        assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
+        assert_eq!(current_branch(&first)?, "cage/alpha");
+        assert_eq!(current_branch(&second)?, "cage/beta");
+        assert_eq!(list_metadata(&ctx)?.len(), 2);
+        assert!(locks.join("beta.lock").is_file());
+    }
+    drop(lease);
+    ensure_task_idle(&ctx, "beta")?;
+    fs::write(locks.join("unrelated.lock"), "")?;
+    assert_eq!(clean_all(&ctx, true)?, ["alpha", "beta"]);
+    assert!(!locks.join("beta.lock").exists());
+    assert!(locks.join("unrelated.lock").exists());
+    assert_clean(&ctx)
+}
+
+#[cfg(unix)]
+#[test]
+fn task_locks_refuse_symlink_paths_and_invalid_ids() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let locks = ctx.cage_dir.join("locks");
+    let refused = || {
+        assert!(acquire_task_lease(&ctx, "alpha").is_err());
+        assert!(ensure_task_idle(&ctx, "alpha").is_err());
+    };
+    assert!(acquire_task_lease(&ctx, "../alpha").is_err());
+    assert!(ensure_task_idle(&ctx, "../alpha").is_err());
+    symlink(&repo.0, &ctx.cage_dir)?;
+    refused();
+    fs::remove_file(&ctx.cage_dir)?;
+    fs::create_dir(&ctx.cage_dir)?;
+    symlink(&repo.0, &locks)?;
+    refused();
+    fs::remove_file(&locks)?;
+    fs::create_dir(&locks)?;
+    symlink(repo.0.join("absent"), locks.join("alpha.lock"))?;
+    refused();
+    assert!(!repo.0.join("absent").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_all_preflights_orphan_branches_and_metadata_before_any_removal() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "alpha")?;
+    run_git(&repo.0, &["branch", "cage/orphan"])?;
+    let metadata = ctx.cage_dir.join("meta").join("stale.json");
+    fs::write(&metadata, "stale")?;
+    let refs = run_git(&repo.0, &["show-ref"])?;
+    for id in ["orphan", "stale"] {
+        let _lease = acquire_task_lease(&ctx, id)?;
+        let error = repo.cage(&["clean", "--force"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Task '{id}' is currently active")),
+            "{error}"
+        );
+        assert!(tree.is_dir());
+        assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
+        assert_eq!(fs::read(&metadata)?, b"stale");
+        assert!(load_metadata(&ctx, "alpha")?.is_some());
+    }
+    assert_eq!(clean_all(&ctx, true)?, ["alpha", "orphan", "stale"]);
+    assert!(fs::read_dir(ctx.cage_dir.join("locks"))?.next().is_none());
+    assert_clean(&ctx)
+}
+
+#[test]
 fn clean_all_checks_for_dirty_tasks_before_removing_any() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
@@ -382,16 +479,23 @@ fn saving_metadata_replaces_the_file_and_preserves_legacy_reads() -> Result<()> 
     let path = dir.join("alpha.json");
     let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     legacy.as_object_mut().unwrap().remove("base_commit");
+    legacy.as_object_mut().unwrap().remove("hydrated_symlinks");
     let original = serde_json::to_vec(&legacy)?;
     fs::write(&path, &original)?;
     let old = ctx.cage_dir.join("previous");
     fs::hard_link(&path, &old)?;
     let mut meta = load_metadata(&ctx, "alpha")?.unwrap();
     assert!(meta.base_commit.is_none());
+    assert!(meta.hydrated_symlinks.is_empty());
+    meta.hydrated_symlinks.push("shared-cache".into());
     meta.port = 4500;
     save_metadata(&ctx, &meta)?;
     assert_eq!(fs::read(old)?, original);
     assert_eq!(load_metadata(&ctx, "alpha")?.unwrap().port, 4500);
+    assert_eq!(
+        load_metadata(&ctx, "alpha")?.unwrap().hydrated_symlinks,
+        [Path::new("shared-cache")]
+    );
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
 
     // Force rename to fail after the temporary file has been written.

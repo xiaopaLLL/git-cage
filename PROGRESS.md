@@ -80,3 +80,11 @@
   - `cargo test`: **101 passed, 0 failed** (50 unit + 51 integration)
   - `cargo build --release --locked`: passed (`target/release/cage`, 3.5 MB)
   - `./target/release/cage --help` & `./target/release/cage doctor`: verified live
+
+### M13: Cross-Process Task Lease Locks, Snapshot Leak Fixes & Windows Fast-Exit Race Fix (DONE)
+- **Implemented:**
+  - `src/git/worktree.rs`, `src/runner/mod.rs`, `src/cli.rs`: Added OS-level exclusive file lock `TaskLease` (`.cage/locks/<id>.lock` via Rust 1.89 `File::try_lock()`), held across PTY execution and `--verify` in `TaskManager`, `run_headless`, and `race`; enforced `ensure_task_idle()` before `accept`, `clean`, and `clean --force`; scoped `clean_all()` metadata/lock deletion strictly to snapshot-cleaned IDs to prevent concurrent spawn races.
+  - `src/git/worktree.rs`: Persisted `hydrated_symlinks` alongside `hydrated_copies` in task metadata JSON (backward-compatible) and excluded both from auto-snapshot staging/commits; expanded sensitive-file guard to block newly introduced untracked, staged, added, renamed, and copied sensitive paths (not tracked in `base_commit`).
+  - `src/sandbox/mod.rs`, `src/sandbox/windows.rs`, `src/runner/mod.rs`, `src/observer/verifier.rs`: Added cross-platform `is_windows_process_gone()` classification (`ERROR_INVALID_PARAMETER` / exited `GetExitCodeProcess`) and graceful no-op guard fallback on Windows fast-exit races without masking live permission/handle errors.
+  - Added 12 new unit & integration tests across `src/` and `tests/{worktree_flow,race_accept_open}.rs`.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (113 passed, 0 failed).

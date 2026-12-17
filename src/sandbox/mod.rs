@@ -36,6 +36,12 @@ pub fn should_auto_approve(tier: SandboxTier, unsafe_auto_approve: bool) -> bool
     tier == SandboxTier::OsFilesystem || unsafe_auto_approve
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_windows_process_gone(raw_os_error: Option<i32>, exited: bool) -> bool {
+    // OpenProcess reports ERROR_INVALID_PARAMETER once the PID has vanished.
+    exited || raw_os_error == Some(87)
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn seatbelt_profile_filename(worktree_id: &str, pid: u32, seq: u64) -> String {
     format!("cage-seatbelt-{worktree_id}-{pid}-{seq}.sb")
@@ -191,7 +197,7 @@ fn terminate_process_group(pid: u32, children: Vec<u32>) -> Result<()> {
 
 pub struct DisabledSandboxDriver;
 
-struct DisabledGuard;
+pub(crate) struct DisabledGuard;
 
 impl SandboxGuard for DisabledGuard {
     fn terminate(&mut self) -> Result<()> {
@@ -353,6 +359,17 @@ mod tests {
             );
             assert_eq!(should_auto_approve(SandboxTier::Disabled, flag), flag);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_fast_exit_does_not_mask_live_process_errors() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        assert!(is_windows_process_gone(Some(87), false));
+        assert!(is_windows_process_gone(Some(5), true));
+        assert!(!is_windows_process_gone(Some(5), false));
+        assert!(!is_windows_process_gone(Some(6), false));
+        assert!(is_windows_process_gone(None, true));
         Ok(())
     }
 
