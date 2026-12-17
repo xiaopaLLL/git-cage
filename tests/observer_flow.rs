@@ -4,7 +4,7 @@ use git_cage::{
     event::{AppEvent, ConflictSnapshot, VerifyOutcome},
     git::{
         self, run_git,
-        worktree::{branch_name, create_worktree, WorktreeMetadata},
+        worktree::{branch_name, create_worktree, WorktreeMetadata, WorktreeRecord},
     },
     observer::conflict::ConflictRadar,
     runner::{TaskManager, TaskSpec, TaskStatus},
@@ -62,14 +62,24 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx.clone());
     for id in ["task-b", "task-a"] {
-        manager.register_existing_worktree(WorktreeMetadata {
-            id: id.into(),
-            branch: branch_name(id),
-            agent: None,
-            base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
-            path: create_worktree(&ctx, id, None)?,
-            port: 4000,
-            hydrated_copies: Vec::new(),
+        let path = create_worktree(&ctx, id, None)?;
+        fs::create_dir(path.join("assets"))?;
+        fs::write(path.join("assets").join("local"), "copy")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("shared.txt", path.join("linked"))?;
+        #[cfg(not(unix))]
+        fs::write(path.join("linked"), "link placeholder")?;
+        manager.register_record(WorktreeRecord {
+            hydrated_symlinks: vec!["linked".into()],
+            task: WorktreeMetadata {
+                id: id.into(),
+                branch: branch_name(id),
+                agent: None,
+                base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
+                path,
+                port: 4000,
+                hydrated_copies: vec![Path::new(".").join("assets")],
+            },
         });
     }
     let _radar = ConflictRadar::start(manager.worktree_targets(), Duration::from_millis(100), tx)?;
@@ -79,7 +89,10 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
         };
         Ok(snapshot)
     };
-    assert_eq!(next()?.changed_counts["task-a"], 0);
+    let initial = next()?;
+    assert!(initial.conflicts.is_empty());
+    assert_eq!(initial.changed_counts["task-a"], 0);
+    assert_eq!(initial.changed_counts["task-b"], 0);
     let shared = Path::new("shared.txt");
     fs::write(
         manager.get("task-a").unwrap().worktree_path.join(shared),
@@ -101,7 +114,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
         .iter()
         .all(|t| t.has_conflict && t.changed_files == 1));
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
-    terminal.draw(|frame| layout::render(frame, &state, manager.tasks()))?;
+    terminal.draw(|frame| layout::render(frame, &mut state, manager.tasks()))?;
     let screen: String = terminal
         .backend()
         .buffer()

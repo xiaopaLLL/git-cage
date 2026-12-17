@@ -16,8 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConflictTarget {
+    pub excluded_paths: Vec<PathBuf>,
     pub id: TaskId,
     pub path: PathBuf,
     pub base_commit: Option<String>,
@@ -28,9 +29,15 @@ pub fn scan_worktrees(worktrees: &[ConflictTarget]) -> ConflictSnapshot {
     let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
     for target in worktrees {
         let id = &target.id;
-        let Ok(files) = changed_files_since(&target.path, target.base_commit.as_deref()) else {
+        let Ok(mut files) = changed_files_since(&target.path, target.base_commit.as_deref()) else {
             continue;
         };
+        files.retain(|file| {
+            !target
+                .excluded_paths
+                .iter()
+                .any(|p| file.starts_with(p.strip_prefix(".").unwrap_or(p)))
+        });
         snapshot.changed_counts.insert(id.clone(), files.len());
         for file in files {
             owners.entry(file).or_default().insert(id);
@@ -115,7 +122,7 @@ mod tests {
         ConflictTarget {
             id: id.into(),
             path,
-            base_commit: None,
+            ..ConflictTarget::default()
         }
     }
 

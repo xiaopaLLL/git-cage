@@ -155,7 +155,12 @@ fn diff_line(text: &str) -> Line<'_> {
     }
 }
 
-fn diff(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTask]) {
+fn clamp_scroll(scroll: &mut u16, total: usize, available: usize) {
+    let max = u16::try_from(total.saturating_sub(available)).unwrap_or(u16::MAX);
+    *scroll = (*scroll).min(max);
+}
+
+fn diff(frame: &mut Frame, area: Rect, state: &mut AppState, tasks: &[ManagedTask]) {
     let Some(task) = state.selected_task(tasks) else {
         return;
     };
@@ -188,7 +193,9 @@ fn diff(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTask]) 
     );
     lines.extend(files.by_ref().take(usize::from(inner.height / 3)));
     let available = usize::from(inner.height).saturating_sub(lines.len());
-    if view.diff_text.is_empty() && view.untracked.is_empty() {
+    let total = files.clone().count() + view.diff_text.lines().count();
+    clamp_scroll(&mut state.diff_scroll, total, available);
+    if total == 0 && view.untracked.is_empty() {
         lines.push("No changes".gray().into());
     } else {
         lines.extend(
@@ -201,7 +208,40 @@ fn diff(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTask]) 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn verify_log(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
+// Wrap once so the scroll limit and displayed rows use the same cell widths.
+fn log_rows(body: &str, width: u16) -> Vec<Line<'_>> {
+    let mut rows = Vec::new();
+    let width = usize::from(width.max(1));
+    for line in body.lines() {
+        let mut start = 0;
+        let mut end = 0;
+        let mut cells = 0;
+        let mut boundary = None;
+        for glyph in Span::raw(line).styled_graphemes(Style::default()) {
+            let size = Span::raw(glyph.symbol).width();
+            if cells > 0 && cells + size > width {
+                let (split, used) = boundary.take().unwrap_or((end, cells));
+                rows.push(Line::from(&line[start..split]));
+                start = split;
+                cells -= used;
+                if cells + size > width && end > start {
+                    rows.push(Line::from(&line[start..end]));
+                    start = end;
+                    cells = 0;
+                }
+            }
+            cells += size;
+            end += glyph.symbol.len();
+            if glyph.symbol.trim().is_empty() {
+                boundary = Some((end, cells));
+            }
+        }
+        rows.push(Line::from(&line[start..]));
+    }
+    rows
+}
+
+fn verify_log(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     let Some(outcome) = state
         .selected_task(tasks)
         .and_then(|task| task.verify.as_ref())
@@ -220,21 +260,26 @@ fn verify_log(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
         .area()
         .centered(Constraint::Percentage(75), Constraint::Percentage(60));
     frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(title)
+        .title_bottom(" Esc / v to close ")
+        .title_bottom(" ↑/↓ scroll ");
+    let inner = block.inner(popup);
+    let rows = log_rows(body, inner.width);
+    clamp_scroll(
+        &mut state.verify_scroll,
+        rows.len(),
+        usize::from(inner.height),
+    );
     frame.render_widget(
-        Paragraph::new(body)
-            .wrap(Wrap { trim: false })
+        Paragraph::new(rows)
             .scroll((state.verify_scroll, 0))
-            .block(
-                Block::bordered()
-                    .title(title)
-                    .title_bottom(" Esc / v to close ")
-                    .title_bottom(" ↑/↓ scroll "),
-            ),
+            .block(block),
         popup,
     );
 }
 
-pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
+pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     let [top, left, right, bottom] = panes(frame.area());
     frame.render_widget(header(state, tasks.len()), top);
     let list = List::new(tasks.iter().map(task_item))
@@ -282,9 +327,9 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
     {
         let prune = if *prune_others { "yes" } else { "no" };
         let warning = if *prune_others {
-            " Stops all tasks and removes all cage worktrees "
+            " Merges finished task and removes all cage worktrees "
         } else {
-            " Stops all tasks and removes only the accepted worktree "
+            " Merges finished task and removes only this worktree "
         };
         let popup = frame
             .area()
@@ -302,16 +347,18 @@ pub fn render(frame: &mut Frame, state: &AppState, tasks: &[ManagedTask]) {
     } else if state.modal == ModalState::ConfirmQuit {
         let popup = frame
             .area()
-            .centered(Constraint::Length(42), Constraint::Length(5));
+            .centered(Constraint::Length(48), Constraint::Length(5));
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new("Stop running tasks and quit?\n\ny / Enter / q  Yes     n / Esc  No")
-                .centered()
-                .block(
-                    Block::bordered()
-                        .title(" Quit ")
-                        .border_style(Color::Yellow),
-                ),
+            Paragraph::new(
+                "Stop active tasks/verifications and quit?\n\ny / Enter / q  Yes     n / Esc  No",
+            )
+            .centered()
+            .block(
+                Block::bordered()
+                    .title(" Quit ")
+                    .border_style(Color::Yellow),
+            ),
             popup,
         );
     }
@@ -353,7 +400,7 @@ mod tests {
             (26, 20998)
         );
         let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
-        terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
+        terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
         let screen: String = terminal
             .backend()
             .buffer()
@@ -382,7 +429,7 @@ mod tests {
         assert!(!screen.contains("OK idle"));
         state.selected = 1;
         state.modal = ModalState::ConfirmQuit;
-        terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
+        terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
         let screen: String = terminal
             .backend()
             .buffer()
@@ -420,7 +467,7 @@ mod tests {
         let tasks = manager.tasks();
         let mut state = AppState::new(SandboxTier::Disabled);
         let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
-        let mut screen = |state: &AppState| -> Result<String> {
+        let mut screen = |state: &mut AppState| -> Result<String> {
             terminal.draw(|frame| render(frame, state, tasks))?;
             Ok(terminal
                 .backend()
@@ -431,12 +478,12 @@ mod tests {
                 .collect())
         };
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        assert!(screen(&state)?.contains("PgUp/PgDn scroll"));
+        assert!(screen(&mut state)?.contains("PgUp/PgDn scroll"));
         state.handle_key(key('d'), tasks);
-        assert!(screen(&state)?.contains("Loading"));
+        assert!(screen(&mut state)?.contains("Loading"));
         state.diff_view = Some(("live".into(), task_diff(&repo.0, None)?));
         state.diff_loading = false;
-        let diff = screen(&state)?;
+        let diff = screen(&mut state)?;
         for text in [
             "tracked.txt |",
             "+1",
@@ -450,18 +497,61 @@ mod tests {
             assert!(diff.contains(text), "missing {text} in {diff}");
         }
         state.handle_key(key('j'), tasks);
-        assert!(!screen(&state)?.contains("diff --git"));
+        assert!(screen(&mut state)?.contains("diff --git"));
+        assert_eq!(state.diff_scroll, 0);
         state.handle_key(key('d'), tasks);
-        assert!(screen(&state)?.contains("hello PTY"));
+        assert!(screen(&mut state)?.contains("hello PTY"));
         {
             let parser = tasks[0].parser().unwrap();
             let mut parser = parser.lock().unwrap();
             parser.process(&b"line\r\n".repeat(50));
             parser.screen_mut().set_scrollback(10);
         }
-        assert!(screen(&state)?.contains("Scrollback +10 · G bottom"));
+        assert!(screen(&mut state)?.contains("Scrollback +10 · G bottom"));
         state.handle_key(key('i'), tasks);
-        assert!(screen(&state)?.contains("[ATTACH | Ctrl+] to detach]"));
+        assert!(screen(&mut state)?.contains("[ATTACH | Ctrl+] to detach]"));
+        Ok(())
+    }
+
+    #[test]
+    fn render_limits_patch_and_wrapped_log_scroll() -> Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        manager.get_mut("live").unwrap().verify = Some(VerifyOutcome::Failed {
+            exit_code: 1,
+            output: format!("{}\n", "界".repeat(60)).repeat(20),
+        });
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        state.right_pane = RightPaneMode::Diff;
+        state.diff_view = Some((
+            "live".into(),
+            crate::git::diff::TaskDiffView {
+                stat_text: "file\n".repeat(12),
+                diff_text: "+line\n".repeat(40),
+                ..Default::default()
+            },
+        ));
+        for _ in 0..100 {
+            state.handle_key(key(KeyCode::PageDown), tasks);
+        }
+        terminal.draw(|frame| render(frame, &mut state, tasks))?;
+        // 52 rows plus summary, 26 inner rows.
+        assert_eq!(state.diff_scroll, 27);
+        state.handle_key(key(KeyCode::Char('k')), tasks);
+        assert_eq!(state.diff_scroll, 26);
+        state.modal = ModalState::VerifyLog;
+        for _ in 0..100 {
+            state.handle_key(key(KeyCode::Char('j')), tasks);
+        }
+        terminal.draw(|frame| render(frame, &mut state, tasks))?;
+        // Each of the 20 lines wraps into two rows, with 16 visible.
+        assert_eq!(state.verify_scroll, 24);
+        state.handle_key(key(KeyCode::Char('k')), tasks);
+        assert_eq!(state.verify_scroll, 23);
         Ok(())
     }
 
@@ -476,7 +566,7 @@ mod tests {
                 task_id: "idle".into(),
                 prune_others,
             };
-            terminal.draw(|frame| render(frame, &state, manager.tasks()))?;
+            terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
             let screen: String = terminal
                 .backend()
                 .buffer()
@@ -484,6 +574,12 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect();
+            let scope = if prune_others {
+                "all cage worktrees"
+            } else {
+                "only this worktree"
+            };
+            assert!(screen.contains(&format!("Merges finished task and removes {scope}")));
             assert!(screen.contains(&format!("[p] Prune other tasks: {label}")));
             assert!(screen.contains("Accept task idle into main branch?"));
             assert!(screen.contains("m / Enter  Merge     s  Squash merge     n / Esc  Cancel"));
@@ -518,7 +614,7 @@ mod tests {
         manager.apply_conflict_snapshot(&snapshot);
         state.apply_conflict_snapshot(&snapshot);
         let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
-        let mut screen = |state: &AppState| -> Result<String> {
+        let mut screen = |state: &mut AppState| -> Result<String> {
             terminal.draw(|frame| render(frame, state, manager.tasks()))?;
             Ok(terminal
                 .backend()
@@ -528,7 +624,7 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect())
         };
-        let dashboard = screen(&state)?;
+        let dashboard = screen(&mut state)?;
         for text in [
             "! Δ1 [FAIL]",
             "Verify FAILED (exit 7)",
@@ -545,7 +641,7 @@ mod tests {
         ] {
             state.handle_key(v, manager.tasks());
             assert_eq!(state.modal, ModalState::VerifyLog);
-            let log = screen(&state)?;
+            let log = screen(&mut state)?;
             for text in ["Failed (exit 7)", "boom-log", "Esc / v to close"] {
                 assert!(log.contains(text));
             }

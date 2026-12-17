@@ -1,6 +1,6 @@
 # git-cage Development Progress
 
-## All Milestones Completed (M0 → M7)
+## All Milestones Completed (M0 → M15)
 
 ### M0: Environment Check & Project Scaffold (DONE)
 - Verified Linux WSL2 (`6.18.58.1`), `rustc 1.100.1`, `cargo 1.100.1`, `git 2.34.1`, `codex-cli 0.177.4`.
@@ -97,3 +97,18 @@
   - `src/sandbox/mod.rs`, `src/config.rs`, `src/cli.rs`: Added `resolve_config_rw_dir()` requiring absolute or `~/` paths and rejecting relative `rw_config_dirs` at both config load and sandbox preparation (preventing main-checkout pollution).
   - Added 6 new unit & integration tests across `src/` and `tests/race_accept_open.rs`.
 - **Verification:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` (zero warnings), `cargo test` (119 passed, 0 failed).
+
+### M15: UX Consistency Polish, Docs Alignment & v0.1.0 Release Gates (DONE)
+- **Implemented:**
+  - `src/cli.rs`: Reused `config.scrollback` in `cage ui`.
+  - `src/observer/conflict.rs` & `src/runner/mod.rs`: Filtered `hydrated_copies` and `hydrated_symlinks` out of `ConflictRadar` scans to prevent false cross-worktree conflicts.
+  - `src/ui/layout.rs`, `src/ui/app.rs`, `src/ui/mod.rs`: Clamped `diff_scroll` and `verify_scroll` to rendered content bounds; expanded `q` quit confirmation to cover `Verifying` tasks; aligned `ConfirmAccept` popup wording with actual merge/prune behavior.
+  - `src/runner/mod.rs`: Registered `signal_hook::flag::register_conditional_default` ahead of `register` so a second `SIGINT`/`SIGTERM`/`SIGHUP` immediately terminates if cleanup/git blocks.
+  - `README.md` & `README_ZH.md`: Aligned `Disabled` tier wording (process-tree guard retained), snapshot/conflict/lease/signal docs, and explicit Known Limitations section.
+  - Updated `PROGRESS.md` header and milestone log to M0 → M15.
+- **Final v0.1.0 Release Verification:**
+  - `cargo fmt --all -- --check`: passed
+  - `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
+  - `cargo test`: **122 passed, 0 failed** (62 unit + 60 integration)
+  - `cargo build --release --locked`: passed (`target/release/cage`, 3.5 MB)
+  - `./target/release/cage --help` & `./target/release/cage doctor`: verified live

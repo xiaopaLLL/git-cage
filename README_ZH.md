@@ -59,7 +59,7 @@ cage accept race-codex-1 --squash
 | `run` | `-a, --agent <name>`、`-p, --prompt <text>`、`--name <id>`、`-- <cmd...>` | 指定适配器或透传命令。指定助手时，`--` 后的参数追加到助手命令末尾。提示词可省略。默认 ID 为 `run-<Unix 毫秒时间戳>`。 |
 | `race` | `--agents <a,b,...>`、`-p, --prompt <text>` | 必须提供至少一个适配器和一条共用提示词。任务 ID 为 `race-<助手名>-<序号>`，从 1 开始。 |
 | `run`、`race` | `--verify <command>`、`--verify-timeout <SECONDS>` | 分别覆盖验证命令和超时时间，默认超时为 300 秒。 |
-| `run`、`race` | `--no-tui`、`--no-sandbox`、`--unsafe-auto-approve` | 分别用于跳过仪表盘、禁用沙箱、在没有写入围栏时也启用助手自动批准。 |
+| `run`、`race` | `--no-tui`、`--no-sandbox`、`--unsafe-auto-approve` | 分别用于跳过仪表盘、跳过文件系统写入围栏、在没有写入围栏时也启用助手自动批准。 |
 | `ui` | — | 已有工作树显示中性的 `IDLE` 标记，不恢复先前的 PTY 会话和验证结果。 |
 | `open <id>` | `--with <editor>` | 启动指定的可执行文件，默认依次查找 `cursor`、`code`、`zed`。 |
 | `accept <id>` | `--squash`、`--keep`、`--prune-others` | 合并到当前分支。用 `--squash` 将改动压成一次提交。 |
@@ -67,7 +67,7 @@ cage accept race-codex-1 --squash
 
 ### 审查与清理
 
-`accept` 要求主工作区干净，并拒绝在 HEAD 分离时合并。它会为任务中尚未提交的改动创建快照，排除已记录的环境复制文件。快照会拒绝自动提交未跟踪的敏感文件，例如 `.env`、`.env.*`、`*.pem`、`*.key` 和 `id_rsa`。文件名检查无法保护已经暂存的密钥。普通合并或压缩合并发生冲突时，Cage 会自动中止操作并恢复主工作区。
+`accept` 要求主工作区干净，并拒绝在 HEAD 分离时合并。它会为任务中尚未提交的改动创建快照，排除环境准备时记录的复制文件和符号链接。快照会拒绝自动提交未跟踪的敏感文件（`??`），也会拒绝通过暂存新增、重命名或复制引入且在 `base_commit` 中未被跟踪的敏感路径，例如 `.env`、`.env.*`、`*.pem`、`*.key` 和 `id_rsa`。普通合并或压缩合并发生冲突时，Cage 会自动中止操作并恢复主工作区。
 
 合并成功后，默认**只删除所选任务的工作树和分支**。用 `--keep` 保留全部任务，或用 `--prune-others` 丢弃全部任务，包括尚未保存的改动。两者互斥。
 
@@ -90,11 +90,11 @@ cage accept race-codex-1 --squash
 | 普通 | `v` | 打开验证日志。用 `j`/`k` 或上下键滚动，`Home` 回到顶部，`v`、`q`、`Enter` 或 `Esc` 关闭。 |
 | 普通 | `o` | 在编辑器中打开所选工作树。 |
 | 普通 | `m` | 打开合并确认框。按 `m` 或 `Enter` 合并，按 `s` 压缩合并。在合并确认框（ConfirmAccept）中按 `p` 切换是否清理其他任务，默认关闭。 |
-| 普通 | `q` / `Ctrl+C` | 退出。仍有任务运行时，`q` 需要按 `y`、`q` 或 `Enter` 确认。`Ctrl+C` 立即退出。 |
+| 普通 | `q` / `Ctrl+C` | 退出。仍有任务运行或正在验证时，`q` 需要按 `y`、`q` 或 `Enter` 确认。`Ctrl+C` 立即退出。 |
 
 在合并或退出确认框中按 `n` 或 `Esc` 取消。
 
-连接时底栏显示 `[ATTACH | Ctrl+] to detach]`。在 Unix 上，`run` 和 `race` 收到 `SIGTERM`、`SIGHUP` 或 `SIGINT` 后会恢复仪表盘终端并清理受保护的进程树。
+连接时底栏显示 `[ATTACH | Ctrl+] to detach]`。在 Unix 上，`run`、`race` 和 `ui` 收到 `SIGTERM`、`SIGHUP` 或 `SIGINT` 后会开始正常退出，恢复仪表盘终端（如已打开）并清理受保护的进程树。再次收到上述任一信号时，Cage 会立即终止，清理可能中断。
 
 ## 配置
 
@@ -138,13 +138,15 @@ CLI -> TaskManager -> SandboxDriver -> PTY worker threads
                                          |
                                          v
                          in-thread vt100::Parser -> TerminalDirty --+
-ConflictRadar (git status 每 2 秒) -----------> ConflictSnapshot --+-> AppEvent (mpsc)
+ConflictRadar (Git 每 2 秒) -----------> ConflictSnapshot --+-> AppEvent (mpsc)
 Verifier (任务成功退出后) ------------------------> VerifyFinished --+         |
                                                                               v
                                                                      ratatui / tui-term
 ```
 
-每个 PTY 工作线程就地更新自己的共享解析器，仪表盘重绘时读取解析后的屏幕。通道只传递轻量事件。ConflictRadar 每两秒检查一次 Git 状态，标记多个工作树同时改动的路径。
+每个 PTY 工作线程就地更新自己的共享解析器，仪表盘重绘时读取解析后的屏幕。通道只传递轻量事件。ConflictRadar 每两秒检查一次各任务相对基线的已提交和未提交改动，排除环境准备时记录的复制文件和符号链接，并标记多个工作树共同改动的路径。
+
+跨进程任务租约锁 `.cage/locks/<id>.lock` 可防止其他进程对活动任务并发执行 `accept` 或 `clean`。
 
 ## 沙箱级别
 
@@ -155,10 +157,16 @@ Verifier (任务成功退出后) ------------------------> VerifyFinished --+   
 | Linux | OS Filesystem | Cage 通过 `__sandbox-exec` 重新执行自身，应用内核 Landlock 规则后用目标命令替换当前进程。`/` 默认只允许读取和执行。除下列授权路径外，主工作区禁止写入。清理时通过 `/proc` 递归查找后代进程并向进程组发信号。内核不支持 Landlock 时降级为 Process Tree Only。 |
 | macOS | OS Filesystem | `/usr/bin/sandbox-exec` 加载动态生成的 Seatbelt `.sb` 策略。RAII 守卫负责删除策略文件并终止进程组。工具缺失时降级为 Process Tree Only。 |
 | Windows | Process Tree Only | Win32 匿名 Job Object 设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，关闭时终止已绑定的进程及其后代，释放它们持有的工作树文件锁。无文件系统限制。 |
-| `--no-sandbox` 或 `sandbox.disable = true` | Disabled | 跳过沙箱包装和进程树保护。 |
+| `--no-sandbox` 或 `sandbox.disable = true` | Disabled | 跳过操作系统的文件系统写入围栏，保留进程树保护，以便在正常退出或收到信号时清理进程。 |
 
 可写白名单包括任务工作树、`/tmp` 等临时目录、适配器配置路径、`extra_rw_paths`、必要的设备、Git 对象、任务的 Git 元数据，以及上文所述的 cage 引用和 reflog。若某项授权会覆盖整个主工作区，Cage 会跳过该项。
 
 **仅当实际启用 OS Filesystem 级别时，才默认开启自动批准。** Cage 向 Codex 传入 `--full-auto`，向 Claude 传入 `--dangerously-skip-permissions`，向 Aider 传入 `--yes-always`。Process Tree Only 和 Disabled 默认省略这些参数。可在 `run` 或 `race` 中使用 `--unsafe-auto-approve` 强制开启自动批准，该选项不会增加写入围栏。
+
+## 已知限制
+
+- 在未使用 cgroups 的 Unix 系统上，如果孙进程调用 `setsid()` 脱离进程组，且父进程自然退出后它仍在运行，Cage 可能无法回收它。
+- 在 Windows 上，进程启动到加入 Job Object 之间有短暂间隔。命令在此期间快速退出时，Cage 不会误报失败。
+- 对 `.git/refs/heads/cage` 的有限写入授权面向 Git 标准的 `files` 引用后端，尚未专门适配 `reftable`。
 
 [MIT 许可证](LICENSE)

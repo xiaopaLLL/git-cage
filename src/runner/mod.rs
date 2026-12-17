@@ -3,12 +3,12 @@ pub mod pty_worker;
 use crate::{
     adapter::CommandSpec,
     event::{AppEvent, ConflictSnapshot, TaskId, VerifyOutcome},
-    git::worktree::{TaskLease, WorktreeMetadata},
+    git::worktree::{TaskLease, WorktreeMetadata, WorktreeRecord},
     observer::{
         conflict::ConflictTarget,
         verifier::{spawn_verify, VerifyHandle, DEFAULT_VERIFY_TIMEOUT},
     },
-    sandbox::{SandboxDriver, SandboxGuard, SandboxPolicy},
+    sandbox::{hydrate::HydrationReport, SandboxDriver, SandboxGuard, SandboxPolicy},
 };
 use anyhow::{ensure, Context, Result};
 use pty_worker::{PtySpawnConfig, PtyWorker};
@@ -35,6 +35,14 @@ impl SignalShutdown {
             use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
             let mut guard = Self::default();
             for signal in [SIGTERM, SIGHUP, SIGINT] {
+                // Check the previous flag value before marking this signal as received.
+                guard.ids.push(
+                    signal_hook::flag::register_conditional_default(
+                        signal,
+                        Arc::clone(&guard.flag),
+                    )
+                    .context("Registering forced shutdown signal")?,
+                );
                 guard.ids.push(
                     signal_hook::flag::register(signal, Arc::clone(&guard.flag))
                         .context("Registering shutdown signal")?,
@@ -96,6 +104,7 @@ impl TaskSpec {
 }
 
 pub struct ManagedTask {
+    excluded_paths: Vec<PathBuf>,
     extra_env: Vec<(String, String)>,
     pub id: TaskId,
     pub agent_label: String,
@@ -122,6 +131,7 @@ impl ManagedTask {
         let now = Instant::now();
         Self {
             extra_env: Vec::new(),
+            excluded_paths: meta.hydrated_copies,
             id: meta.id,
             agent_label: meta.agent.unwrap_or_else(|| "worktree".into()),
             branch: meta.branch,
@@ -345,7 +355,7 @@ impl TaskManager {
         spec: TaskSpec,
         guard: Option<Box<dyn SandboxGuard>>,
     ) -> Result<()> {
-        self.spawn(spec, TaskSandbox::Existing(guard), None)
+        self.spawn(spec, TaskSandbox::Existing(guard), None, Vec::new())
     }
 
     pub fn spawn_sandboxed_task(
@@ -354,7 +364,7 @@ impl TaskManager {
         driver: &dyn SandboxDriver,
         policy: &SandboxPolicy,
     ) -> Result<()> {
-        self.spawn(spec, TaskSandbox::Launch(driver, policy), None)
+        self.spawn(spec, TaskSandbox::Launch(driver, policy), None, Vec::new())
     }
 
     pub(crate) fn spawn_leased_task(
@@ -363,9 +373,19 @@ impl TaskManager {
         driver: &dyn SandboxDriver,
         policy: &SandboxPolicy,
         lease: TaskLease,
+        hydration: HydrationReport,
     ) -> Result<()> {
         ensure!(lease.id() == spec.id, "Wrong lease for task {}", spec.id);
-        self.spawn(spec, TaskSandbox::Launch(driver, policy), Some(lease))
+        self.spawn(
+            spec,
+            TaskSandbox::Launch(driver, policy),
+            Some(lease),
+            hydration
+                .copied
+                .into_iter()
+                .chain(hydration.symlinked)
+                .collect(),
+        )
     }
 
     fn spawn(
@@ -373,6 +393,7 @@ impl TaskManager {
         spec: TaskSpec,
         sandbox: TaskSandbox<'_>,
         lease: Option<TaskLease>,
+        excluded_paths: Vec<PathBuf>,
     ) -> Result<()> {
         ensure!(
             self.get(&spec.id).is_none(),
@@ -413,6 +434,7 @@ impl TaskManager {
         }
         .with_context(|| format!("Starting task {}", spec.id))?;
         self.tasks.push(ManagedTask {
+            excluded_paths,
             extra_env,
             id: spec.id,
             agent_label: spec.agent_label,
@@ -434,6 +456,12 @@ impl TaskManager {
             lease,
         });
         Ok(())
+    }
+
+    pub fn register_record(&mut self, record: WorktreeRecord) {
+        let mut task = ManagedTask::from_metadata(record.task);
+        task.excluded_paths.extend(record.hydrated_symlinks);
+        self.tasks.push(task);
     }
 
     pub fn register_existing_worktree(&mut self, meta: WorktreeMetadata) {
@@ -460,6 +488,7 @@ impl TaskManager {
         self.tasks
             .iter()
             .map(|task| ConflictTarget {
+                excluded_paths: task.excluded_paths.clone(),
                 id: task.id.clone(),
                 path: task.worktree_path.clone(),
                 base_commit: task.base_commit.clone(),
@@ -555,6 +584,41 @@ impl Drop for TaskManager {
 pub(crate) mod test_support {
     use super::*;
     use crate::git::{tests::TempRepo, worktree::branch_name};
+
+    #[cfg(unix)]
+    #[test]
+    fn second_signal_terminates_child() -> Result<()> {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+        const CHILD: &str = "CAGE_TEST_SIGNAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let old = SignalShutdown::new()?;
+            let previous = Arc::clone(&old.flag);
+            let ids = old.ids.clone();
+            assert_eq!(ids.len(), 6);
+            drop(old);
+            for id in ids {
+                assert!(!signal_hook::low_level::unregister(id));
+            }
+            let guard = SignalShutdown::new()?;
+            signal_hook::low_level::raise(SIGTERM)?;
+            assert!(guard.interrupted());
+            assert!(!previous.load(Ordering::Acquire));
+            signal_hook::low_level::raise(SIGHUP)?;
+            panic!("second signal did not terminate child");
+        }
+        let repo = TempRepo::new()?;
+        let status = Command::new(std::env::current_exe()?)
+            .current_dir(&repo.0)
+            .args([
+                "--exact",
+                "runner::test_support::second_signal_terminates_child",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        assert_eq!(status.signal(), Some(SIGHUP));
+        Ok(())
+    }
 
     pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
         let (tx, rx) = mpsc::channel();

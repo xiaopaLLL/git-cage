@@ -240,7 +240,10 @@ impl AppState {
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => return UiEffect::Quit,
             KeyCode::Char('q') => {
-                if !tasks.iter().any(ManagedTask::is_running) {
+                if !tasks
+                    .iter()
+                    .any(|task| task.is_running() || task.is_verifying())
+                {
                     return UiEffect::Quit;
                 }
                 self.modal = ModalState::ConfirmQuit;
@@ -454,7 +457,7 @@ mod tests {
             assert_eq!(state.handle_key(press(code), tasks), UiEffect::None);
             assert_eq!(state.mode, InputMode::Normal);
             assert_eq!(state.status_message.as_deref(), Some(message));
-            terminal.draw(|frame| crate::ui::layout::render(frame, &state, tasks))?;
+            terminal.draw(|frame| crate::ui::layout::render(frame, &mut state, tasks))?;
             let screen: String = terminal
                 .backend()
                 .buffer()
@@ -579,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn quit_requires_confirmation_only_while_running() -> Result<()> {
+    fn quit_requires_confirmation_while_running_or_verifying() -> Result<()> {
         let repo = TempRepo::new()?;
         let mut manager = dashboard_tasks(&repo)?;
         let mut state = AppState::new(SandboxTier::Disabled);
@@ -596,6 +599,11 @@ mod tests {
         manager.terminate_all();
         let mut idle = AppState::new(SandboxTier::Disabled);
         assert_eq!(idle.handle_key(q, manager.tasks()), UiEffect::Quit);
+        let task = manager.get_mut("live").unwrap();
+        task.verify = Some(crate::event::VerifyOutcome::Running);
+        assert!(!task.is_running() && task.is_verifying());
+        assert_eq!(idle.handle_key(q, manager.tasks()), UiEffect::None);
+        assert_eq!(idle.modal, ModalState::ConfirmQuit);
         Ok(())
     }
 

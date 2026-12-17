@@ -59,7 +59,7 @@ Use `cage --version` (`-V`), `cage help <command>` or `cage <command> --help` (`
 | `run` | `-a, --agent <name>`, `-p, --prompt <text>`, `--name <id>`, `-- <cmd...>` | Select an adapter or supply a command. With a named agent, arguments after `--` are appended. The prompt is optional. The default ID is `run-<Unix milliseconds>`. |
 | `race` | `--agents <a,b,...>`, `-p, --prompt <text>` | Requires at least one adapter and a shared prompt. IDs are `race-<agent>-<index>`, starting at 1. |
 | `run`, `race` | `--verify <command>`, `--verify-timeout <SECONDS>` | Override the check and its timeout independently. The default timeout is 300 seconds. |
-| `run`, `race` | `--no-tui`, `--no-sandbox`, `--unsafe-auto-approve` | Skip the dashboard, disable sandboxing, or enable agent auto-approval even without a write fence. |
+| `run`, `race` | `--no-tui`, `--no-sandbox`, `--unsafe-auto-approve` | Skip the dashboard, skip the filesystem write fence, or enable agent auto-approval even without a write fence. |
 | `ui` | — | Show saved worktrees with a neutral `IDLE` badge. Previous PTYs and check results are not restored. |
 | `open <id>` | `--with <editor>` | Launch the given executable or try `cursor`, `code`, then `zed`. |
 | `accept <id>` | `--squash`, `--keep`, `--prune-others` | Merge into the current branch. Use `--squash` for a single commit. |
@@ -67,7 +67,7 @@ Use `cage --version` (`-V`), `cage help <command>` or `cage <command> --help` (`
 
 ### Review and cleanup
 
-`accept` requires a clean main checkout and refuses detached HEAD. It snapshots outstanding task changes, excluding recorded hydration copies. The snapshot refuses untracked sensitive filenames such as `.env`, `.env.*`, `*.pem`, `*.key` and `id_rsa`. This filename check does not protect already staged secrets. On merge or squash conflicts Cage automatically aborts the operation and restores the main checkout.
+`accept` requires a clean main checkout and refuses detached HEAD. It snapshots outstanding task changes, excluding recorded hydration copies and symlinks. The snapshot rejects untracked (`??`) sensitive files and newly staged additions, renames or copies whose sensitive paths were absent at `base_commit`. Examples include `.env`, `.env.*`, `*.pem`, `*.key` and `id_rsa`. On merge or squash conflicts Cage automatically aborts the operation and restores the main checkout.
 
 After success, **only the accepted worktree and branch are removed**. Use `--keep` to retain all tasks or `--prune-others` to discard all tasks, including unsaved changes. These options are mutually exclusive.
 
@@ -90,11 +90,11 @@ With `--no-tui`, `run` streams PTY output. `race` prints a table and succeeds if
 | Normal | `v` | Open the verification log. Scroll with `j`/`k` or arrows, jump to the top with `Home`, close with `v`, `q`, `Enter` or `Esc`. |
 | Normal | `o` | Open the selected worktree in an editor. |
 | Normal | `m` | Open the accept dialog. `m` or `Enter` merges, `s` squashes. In ConfirmAccept, `p` toggles pruning other tasks (off by default). |
-| Normal | `q` / `Ctrl+C` | Quit. With running tasks, `q` asks for confirmation (`y`, `q` or `Enter`). `Ctrl+C` quits immediately. |
+| Normal | `q` / `Ctrl+C` | Quit. While tasks or verifications are running, `q` asks for confirmation (`y`, `q` or `Enter`). `Ctrl+C` quits immediately. |
 
 Cancel either confirmation with `n` or `Esc`.
 
-The attach footer reads `[ATTACH | Ctrl+] to detach]`. On Unix, `run` and `race` handle `SIGTERM`, `SIGHUP` and `SIGINT` by restoring the dashboard terminal and tearing down guarded process trees.
+The attach footer reads `[ATTACH | Ctrl+] to detach]`. On Unix, `run`, `race` and `ui` start graceful shutdown on `SIGTERM`, `SIGHUP` or `SIGINT`. Cage restores the terminal when the dashboard is open and tears down guarded process trees. A second signal from this set terminates Cage immediately, which can interrupt cleanup.
 
 ## Configuration
 
@@ -138,13 +138,15 @@ CLI -> TaskManager -> SandboxDriver -> PTY worker threads
                                          |
                                          v
                          in-thread vt100::Parser -> TerminalDirty --+
-ConflictRadar (git status every 2 s) -----------> ConflictSnapshot --+-> AppEvent (mpsc)
+ConflictRadar (Git every 2 s) -----------> ConflictSnapshot --+-> AppEvent (mpsc)
 Verifier (after success) ------------------------> VerifyFinished --+         |
                                                                               v
                                                                      ratatui / tui-term
 ```
 
-Workers update a shared parser per PTY. The dashboard reads the parsed screen on redraw. Only lightweight events cross the channel. ConflictRadar flags paths changed in multiple worktrees.
+Workers update a shared parser per PTY. The dashboard reads the parsed screen on redraw. Only lightweight events cross the channel. Every two seconds, ConflictRadar checks committed and uncommitted changes since each task’s base and flags paths changed in multiple worktrees. It excludes recorded hydration copies and symlinks.
+
+Cross-process task leases at `.cage/locks/<id>.lock` prevent concurrent `accept` or `clean` operations on active tasks.
 
 ## Sandbox tiers
 
@@ -155,10 +157,16 @@ Workers update a shared parser per PTY. The dashboard reads the parsed screen on
 | Linux | OS Filesystem | Cage re-executes itself as `__sandbox-exec`, applies kernel Landlock and execs the command. `/` is read/execute by default. The main checkout is write-denied except for grants below. Cleanup recursively finds descendants via `/proc` and signals the process group. Without Landlock, falls back to Process Tree Only. |
 | macOS | OS Filesystem | `/usr/bin/sandbox-exec` applies a generated Seatbelt `.sb` profile. The RAII guard removes the profile and terminates the process group. Falls back to Process Tree Only if the tool is unavailable. |
 | Windows | Process Tree Only | An anonymous Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates assigned processes and their descendants on close, releasing their worktree locks. No filesystem restrictions. |
-| `--no-sandbox` or `sandbox.disable = true` | Disabled | Skips sandbox wrapping and process-tree guards. |
+| `--no-sandbox` or `sandbox.disable = true` | Disabled | Skips the OS filesystem write fence and keeps the process-tree guard for normal teardown and signal cleanup. |
 
 The write allowlist includes the task worktree, temporary directories such as `/tmp`, adapter configuration paths, `extra_rw_paths`, required devices, Git objects, the task’s Git metadata and the cage refs and reflogs described above. Cage skips broad grants that would expose the entire main checkout.
 
 **Auto-approval defaults to on only at the active OS Filesystem tier.** Cage passes `--full-auto` to Codex, `--dangerously-skip-permissions` to Claude and `--yes-always` to Aider. Process Tree Only and Disabled omit these flags by default. Use `--unsafe-auto-approve` on `run` or `race` to override this protection without adding a write fence.
+
+## Known limitations
+
+- On Unix without cgroups, a grandchild that calls `setsid()` to leave the process group and outlives a parent that exits naturally may escape cleanup.
+- On Windows, a brief gap separates process creation from Job Object assignment. Cage handles fast exits during this gap without reporting a spurious failure.
+- The narrow write grant for `.git/refs/heads/cage` targets Git’s standard `files` ref backend. Cage has no specific support for `reftable` yet.
 
 [MIT License](LICENSE)

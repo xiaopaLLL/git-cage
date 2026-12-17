@@ -390,7 +390,7 @@ fn dashboard_loop(
                 .draw(|frame| {
                     // Ratatui can observe a new size before an input resize event arrives.
                     resize(&mut state, session.manager, frame.area());
-                    layout::render(frame, &state, session.manager.tasks());
+                    layout::render(frame, &mut state, session.manager.tasks());
                 })
                 .context("Drawing dashboard")?;
             state.dirty = false;

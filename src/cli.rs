@@ -217,7 +217,7 @@ pub fn run_cli() -> Result<()> {
             let command = adapter.build_command(prompt.as_deref(), auto_approve, &passthrough)?;
             let verify = VerifyOptions::resolve(&config, verify, verify_timeout);
             let scrollback = config.scrollback;
-            let (spec, policy, lease) = prepare_task(
+            let (spec, policy, lease, hydration) = prepare_task(
                 &ctx,
                 config,
                 adapter.id(),
@@ -232,10 +232,9 @@ pub fn run_cli() -> Result<()> {
                 let (tx, rx) = mpsc::channel();
                 let mut manager = TaskManager::new(tx.clone()).with_scrollback(scrollback);
                 let id = spec.id.clone();
-                let error = match manager
-                    .watch_signals()
-                    .and_then(|()| manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease))
-                {
+                let error = match manager.watch_signals().and_then(|()| {
+                    manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)
+                }) {
                     Err(error) => error,
                     Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
                         Err(error) if error.is::<ui::DashboardStartup>() => error,
@@ -268,9 +267,10 @@ pub fn run_cli() -> Result<()> {
         Commands::Ui => {
             let ctx = git::discover(Path::new("."))?;
             let (tx, rx) = mpsc::channel();
-            let mut manager = TaskManager::new(tx.clone());
+            let config = CageConfig::load(&ctx.repo_root)?;
+            let mut manager = TaskManager::new(tx.clone()).with_scrollback(config.scrollback);
             for record in worktree::list_metadata(&ctx)? {
-                manager.register_existing_worktree(record.task);
+                manager.register_record(record);
             }
             dashboard(&ctx, &mut manager, rx, tx, detect_host_tier())?;
         }
@@ -427,18 +427,18 @@ fn race(
                 bail!("Interrupted by signal");
             }
             let id = worktree::sanitize_id(&format!("race-{name}-{}", idx + 1));
-            let (task, _, lease) = spawn(&ctx, &config, &id, None, Some(&name))?;
+            let (task, hydration, lease) = spawn(&ctx, &config, &id, None, Some(&name))?;
             created.push(id);
             let policy = sandbox_policy(&ctx, &task, &config, &command, disabled)?;
             let mut spec = task_spec(task, command, verify.clone());
             spec.extra_env.push(("CAGE_RACE_AGENT".into(), name));
-            contenders.push((spec, policy, lease));
+            contenders.push((spec, policy, lease, hydration));
         }
-        for (spec, policy, lease) in contenders {
+        for (spec, policy, lease, hydration) in contenders {
             if manager.interrupted() {
                 bail!("Interrupted by signal");
             }
-            manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease)?;
+            manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)?;
         }
         Ok(())
     })();
@@ -546,7 +546,7 @@ fn prepare_task(
     name: Option<&str>,
     disabled: bool,
     verify: VerifyOptions,
-) -> Result<(TaskSpec, SandboxPolicy, TaskLease)> {
+) -> Result<(TaskSpec, SandboxPolicy, TaskLease, HydrationReport)> {
     // Check absolute programs before creating anything. Relative paths can
     // depend on files that only exist in the hydrated task checkout.
     let absolute = Path::new(&command.program).is_absolute();
@@ -563,13 +563,13 @@ fn prepare_task(
             format!("run-{stamp}")
         }
     };
-    let (task, _, lease) = spawn(ctx, &config, &id, None, Some(agent))?;
+    let (task, hydration, lease) = spawn(ctx, &config, &id, None, Some(agent))?;
     let result = (|| {
         if !absolute {
             check_executable(&command, &task.path)?;
         }
         let policy = sandbox_policy(ctx, &task, &config, &command, disabled)?;
-        Ok((task_spec(task, command, verify), policy, lease))
+        Ok((task_spec(task, command, verify), policy, lease, hydration))
     })();
     result.map_err(|error| rollback_startup(ctx, &id, error))
 }
@@ -765,6 +765,23 @@ mod tests {
     use super::*;
     use crate::{git::tests::TempRepo, sandbox::DisabledSandboxDriver};
 
+    #[test]
+    fn readme_examples_load_as_config() -> Result<()> {
+        let repo = TempRepo::new()?;
+        for doc in [
+            include_str!("../README.md"),
+            include_str!("../README_ZH.md"),
+        ] {
+            let (_, example) = doc
+                .split_once("```toml\n")
+                .context("Missing TOML example")?;
+            let (config, _) = example.split_once("```").context("Unclosed TOML example")?;
+            std::fs::write(repo.0.join(".cage.toml"), config)?;
+            CageConfig::load(&repo.0)?;
+        }
+        Ok(())
+    }
+
     fn local_task(repo: &TempRepo, agent: &str, check: &str) -> (TaskSpec, SandboxPolicy) {
         let policy = SandboxPolicy {
             worktree_path: repo.0.clone(),
@@ -862,7 +879,13 @@ mod tests {
                 spec.verify_cmd = None;
             }
             let lease = worktree::acquire_task_lease(&ctx, "local")?;
-            manager.spawn_leased_task(spec, &DisabledSandboxDriver, &policy, lease)?;
+            manager.spawn_leased_task(
+                spec,
+                &DisabledSandboxDriver,
+                &policy,
+                lease,
+                HydrationReport::default(),
+            )?;
             assert!(worktree::ensure_task_idle(&ctx, "local").is_err());
             if stop {
                 manager.terminate_all();
