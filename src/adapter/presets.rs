@@ -106,6 +106,27 @@ impl AgentAdapter for CodexAdapter {
         }
         Ok(command(self, builtin_args(args, tail, None, prompt)))
     }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut args = if prompt.is_some() {
+            vec!["exec".into(), "resume".into(), "--last".into()]
+        } else {
+            vec![
+                "resume".into(),
+                "--last".into(),
+                "--include-non-interactive".into(),
+            ]
+        };
+        if auto_approve {
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+        Ok(command(self, builtin_args(args, tail, None, prompt)))
+    }
 }
 
 impl ClaudeAdapter {
@@ -156,6 +177,17 @@ impl AgentAdapter for ClaudeAdapter {
         let args = builtin_args(args, tail, Some("-p"), prompt);
         Ok(self.configured_command(args, env::var_os("CLAUDE_CONFIG_DIR").as_deref()))
     }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut spec = self.build_command(prompt, auto_approve, tail)?;
+        spec.args.insert(0, "--continue".into());
+        Ok(spec)
+    }
 }
 
 impl AgentAdapter for AiderAdapter {
@@ -183,6 +215,17 @@ impl AgentAdapter for AiderAdapter {
             builtin_args(args, tail, Some("--message"), prompt),
         ))
     }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut spec = self.build_command(prompt, auto_approve, tail)?;
+        spec.args.insert(0, "--restore-chat-history".into());
+        Ok(spec)
+    }
 }
 
 impl AgentAdapter for DshAdapter {
@@ -209,6 +252,25 @@ impl AgentAdapter for DshAdapter {
             args.extend(["--approval-policy".into(), "never".into()]);
         }
         Ok(command(self, builtin_args(args, tail, None, prompt)))
+    }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let has_flag = |flag: &str| {
+            tail.iter()
+                .any(|arg| arg == flag || arg.split_once('=').is_some_and(|(key, _)| key == flag))
+        };
+        if prompt.is_some() && !has_flag("--session-id") {
+            bail!("dsh requires an explicit session id to resume; pass -- --session-id <id>");
+        }
+        if prompt.is_none() && !has_flag("--resume") {
+            bail!("dsh requires an explicit session id to resume; pass -- --resume <id> (interactive tui) or --prompt <text> -- --session-id <id>");
+        }
+        self.build_command(prompt, auto_approve, tail)
     }
 }
 
@@ -240,6 +302,17 @@ impl AgentAdapter for GeminiAdapter {
             self,
             builtin_args(args, tail, Some("--prompt"), prompt),
         ))
+    }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut spec = self.build_command(prompt, auto_approve, tail)?;
+        spec.args.splice(..0, ["--resume".into(), "latest".into()]);
+        Ok(spec)
     }
 }
 
@@ -279,6 +352,19 @@ impl AgentAdapter for OpenCodeAdapter {
         }
         Ok(command(self, builtin_args(args, tail, None, prompt)))
     }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        let mut spec = self.build_command(prompt, auto_approve, tail)?;
+        // The prompted command starts with the run subcommand.
+        spec.args
+            .insert(usize::from(prompt.is_some()), "--continue".into());
+        Ok(spec)
+    }
 }
 
 impl AgentAdapter for GenericAdapter {
@@ -302,6 +388,18 @@ impl AgentAdapter for GenericAdapter {
             rw_config_dirs: vec![],
         })
     }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        if tail.is_empty() {
+            bail!("Generic tasks cannot be resumed without -- <cmd...>; pass --agent <name> or -- <cmd...>");
+        }
+        self.build_command(prompt, auto_approve, tail)
+    }
 }
 
 pub struct CustomAdapter {
@@ -313,25 +411,14 @@ impl CustomAdapter {
     pub fn new(id: String, cfg: CustomAdapterConfig) -> Self {
         Self { id, cfg }
     }
-}
 
-impl AgentAdapter for CustomAdapter {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn binary_name(&self) -> &str {
-        &self.cfg.program
-    }
-    fn config_rw_paths(&self) -> Vec<PathBuf> {
-        self.cfg.rw_config_dirs.clone()
-    }
-    fn build_command(
+    fn expand(
         &self,
+        mut args: Vec<String>,
         prompt: Option<&str>,
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
-        let mut args = self.cfg.args.clone();
         let mut substituted = false;
         for arg in &mut args {
             if arg.contains("{prompt}") {
@@ -357,6 +444,41 @@ impl AgentAdapter for CustomAdapter {
     }
 }
 
+impl AgentAdapter for CustomAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn binary_name(&self) -> &str {
+        &self.cfg.program
+    }
+    fn config_rw_paths(&self) -> Vec<PathBuf> {
+        self.cfg.rw_config_dirs.clone()
+    }
+    fn build_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        self.expand(self.cfg.args.clone(), prompt, auto_approve, tail)
+    }
+
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        tail: &[String],
+    ) -> Result<CommandSpec> {
+        if self.cfg.resume_args.is_empty() {
+            bail!(
+                "Custom adapter '{}' does not configure resume_args in .cage.toml",
+                self.id
+            );
+        }
+        self.expand(self.cfg.resume_args.clone(), prompt, auto_approve, tail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +487,158 @@ mod tests {
         config::CageConfig,
         git::tests::TempRepo,
     };
+
+    #[test]
+    fn builtin_resume_commands() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let cases = [
+            (
+                "codex",
+                vec![
+                    "exec",
+                    "resume",
+                    "--last",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "tail",
+                    "do more",
+                ],
+                vec!["resume", "--last", "--include-non-interactive", "tail"],
+            ),
+            (
+                "claude",
+                vec![
+                    "--continue",
+                    "--dangerously-skip-permissions",
+                    "tail",
+                    "-p",
+                    "do more",
+                ],
+                vec!["--continue", "tail"],
+            ),
+            (
+                "aider",
+                vec![
+                    "--restore-chat-history",
+                    "--yes-always",
+                    "tail",
+                    "--message",
+                    "do more",
+                ],
+                vec!["--restore-chat-history", "tail"],
+            ),
+            (
+                "gemini",
+                vec![
+                    "--resume",
+                    "latest",
+                    "--approval-mode",
+                    "yolo",
+                    "tail",
+                    "--prompt",
+                    "do more",
+                ],
+                vec!["--resume", "latest", "tail"],
+            ),
+            (
+                "opencode",
+                vec!["run", "--continue", "--auto", "tail", "do more"],
+                vec!["--continue", "tail"],
+            ),
+        ];
+        let tail = ["tail".into()];
+        for (id, prompted, interactive) in cases {
+            let adapter = resolve_adapter(Some(id), &[], &CageConfig::default())?;
+            let spec = adapter.resume_command(Some("do more"), true, &tail)?;
+            assert_eq!(spec.program, id);
+            assert_eq!(spec.args, prompted);
+            assert_eq!(spec.rw_config_dirs, adapter.config_rw_paths());
+            assert_eq!(
+                spec.extra_env,
+                adapter.build_command(None, false, &[])?.extra_env
+            );
+            assert_eq!(
+                adapter.resume_command(None, false, &tail)?.args,
+                interactive
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dsh_resume_requires_mode_specific_session_flags() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        for (prompt, flag, wrong) in [
+            (None, "--resume", "--session-id"),
+            (Some("more"), "--session-id", "--resume"),
+        ] {
+            for tail in [vec![], vec![wrong.into(), "123".into()]] {
+                assert!(DshAdapter
+                    .resume_command(prompt, true, &tail)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(flag));
+            }
+            for tail in [vec![flag.into(), "123".into()], vec![format!("{flag}=123")]] {
+                let mut expected = if prompt.is_some() {
+                    vec!["headless", "--approval-policy", "never"]
+                } else {
+                    vec!["tui"]
+                };
+                expected.extend(tail.iter().map(String::as_str));
+                expected.extend(prompt);
+                assert_eq!(
+                    DshAdapter.resume_command(prompt, true, &tail)?.args,
+                    expected
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_and_custom_resume_require_explicit_commands() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let spec =
+            GenericAdapter.resume_command(None, true, &["git".into(), "--version".into()])?;
+        assert_eq!(spec.program, "git");
+        assert_eq!(spec.args, ["--version"]);
+        assert!(GenericAdapter
+            .resume_command(None, false, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("--agent"));
+        let cfg = toml::from_str(
+            r#"
+            program = "local"
+            args = ["start"]
+            auto_approve_args = ["--yes"]
+            prompt_flag = "-p"
+        "#,
+        )?;
+        let mut adapter = CustomAdapter::new("local".into(), cfg);
+        let tail = ["tail".into()];
+        assert!(adapter
+            .resume_command(None, false, &tail)
+            .unwrap_err()
+            .to_string()
+            .contains("resume_args"));
+        adapter.cfg.resume_args = vec!["resume".into()];
+        assert_eq!(
+            adapter.resume_command(Some("more"), true, &tail)?.args,
+            ["resume", "--yes", "-p", "more", "tail"]
+        );
+        assert_eq!(
+            adapter.resume_command(None, false, &tail)?.args,
+            ["resume", "tail"]
+        );
+        adapter.cfg.resume_args.push("text={prompt}".into());
+        assert_eq!(
+            adapter.resume_command(Some("more"), true, &tail)?.args,
+            ["resume", "text=more", "--yes", "tail"]
+        );
+        assert!(adapter.resume_command(None, false, &tail).is_err());
+        Ok(())
+    }
 
     #[test]
     fn builtin_commands() -> Result<()> {

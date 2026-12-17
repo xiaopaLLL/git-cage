@@ -211,6 +211,27 @@ pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
         .unwrap_or_else(|| ctx.worktrees_dir.join(id)))
 }
 
+pub(crate) fn load_resume_record(ctx: &RepoContext, id: &str) -> Result<WorktreeRecord> {
+    let record = load_metadata(ctx, id)?.with_context(|| format!("Unknown task '{id}'"))?;
+    ensure!(record.id == id, "Mismatched metadata for task '{id}'");
+    let path = &record.path;
+    ensure!(
+        path.is_dir(),
+        "Missing worktree for task '{id}' at {}",
+        path.display()
+    );
+    // Never grant sandbox access to the main checkout or a substituted worktree.
+    ensure!(
+        canonicalize_path(path)? == ctx.worktrees_dir.join(id)
+            && resolve_git_dir(path, "--git-common-dir")? == ctx.git_common_dir
+            && current_branch(path)? == record.branch,
+        "Expected {} to be checked out at {}",
+        record.branch,
+        path.display()
+    );
+    Ok(record)
+}
+
 pub fn accept_worktree(
     ctx: &RepoContext,
     id: &str,
@@ -791,9 +812,8 @@ fn update_record(
 pub fn record_task_exit(ctx: &RepoContext, id: &str, exit_code: i32) -> Result<()> {
     update_record(ctx, id, |record| {
         record.last_exit_code = Some(exit_code);
-        if exit_code != 0 {
-            record.last_verify = None;
-        }
+        // A previous session's check never describes this exit.
+        record.last_verify = None;
     })
 }
 
@@ -834,6 +854,23 @@ pub fn read_log(ctx: &RepoContext, id: &str) -> Result<Option<Vec<u8>>> {
             .map(Some)
             .with_context(|| format!("Reading log {}", path.display())),
     }
+}
+
+pub const RESUME_LOG_SEPARATOR: &[u8] = b"\r\n\x1b[90m--- cage resume ---\x1b[0m\r\n";
+
+pub(crate) fn open_resume_log(
+    ctx: &RepoContext,
+    id: &str,
+    max_bytes: u64,
+) -> Result<(TaskLogWriter, Vec<u8>)> {
+    let mut history = read_log(ctx, id)?.unwrap_or_default();
+    let mut log = open_log_writer(ctx, id, max_bytes, true)?;
+    if !history.is_empty() {
+        log.write_all(RESUME_LOG_SEPARATOR)
+            .context("Writing resume separator")?;
+        history.extend_from_slice(RESUME_LOG_SEPARATOR);
+    }
+    Ok((log, history))
 }
 
 pub struct TaskLogWriter {

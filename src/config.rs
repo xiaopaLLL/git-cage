@@ -84,6 +84,8 @@ pub struct CustomAdapterConfig {
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
+    pub resume_args: Vec<String>,
+    #[serde(default)]
     pub prompt_flag: Option<String>,
     #[serde(default)]
     pub auto_approve_args: Vec<String>,
@@ -149,6 +151,8 @@ symlink = []
 # [adapters.local]
 # program = "my-agent"
 # args = ["run"]
+# Set resume_args to enable cage resume and the dashboard r key.
+# resume_args = ["resume"]
 # By default the prompt is positional. Set prompt_flag to pass it after a flag,
 # or put {prompt} in args to control its placement (takes priority).
 # prompt_flag = "-p"

@@ -23,6 +23,12 @@ pub trait AgentAdapter: Send + Sync {
         auto_approve: bool,
         passthrough_args: &[String],
     ) -> Result<CommandSpec>;
+    fn resume_command(
+        &self,
+        prompt: Option<&str>,
+        auto_approve: bool,
+        passthrough_args: &[String],
+    ) -> Result<CommandSpec>;
     fn config_rw_paths(&self) -> Vec<PathBuf>;
 }
 

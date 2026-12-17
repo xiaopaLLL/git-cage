@@ -4,11 +4,11 @@ pub mod layout;
 use crate::{
     event::{AppEvent, TaskId},
     git::diff::TaskDiffView,
-    runner::TaskManager,
+    runner::{ResumedTask, TaskManager},
     sandbox::SandboxTier,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use app::{AppState, InputMode, UiEffect};
+use app::{AppState, InputMode, RightPaneMode, UiEffect};
 use crossterm::{
     cursor::Show,
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
@@ -30,6 +30,11 @@ use std::{
 pub enum DashboardAction {
     LoadDiff(TaskId),
     OpenTask(TaskId),
+    ResumeTask {
+        task_id: TaskId,
+        rows: u16,
+        cols: u16,
+    },
     AcceptTask {
         task_id: TaskId,
         squash: bool,
@@ -37,8 +42,8 @@ pub enum DashboardAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
+    TaskResumed(Box<ResumedTask>),
     DiffLoaded { task_id: TaskId, diff: TaskDiffView },
     Message(String),
     Exit(String),
@@ -247,6 +252,7 @@ struct Actions {
     next_id: u64,
     latest_diff_id: Option<u64>,
     pending_blocking_id: Option<u64>,
+    pending_resume: Option<(TaskId, Option<i32>)>,
 }
 
 impl Actions {
@@ -257,6 +263,7 @@ impl Actions {
             next_id: 0,
             latest_diff_id: None,
             pending_blocking_id: None,
+            pending_resume: None,
         }
     }
 
@@ -274,6 +281,18 @@ impl Actions {
         let message = match &action {
             DashboardAction::LoadDiff(_) => None,
             DashboardAction::OpenTask(_) => Some("Opening editor..."),
+            DashboardAction::ResumeTask { task_id, .. } => {
+                if manager
+                    .get(task_id)
+                    .is_some_and(|task| task.is_running() || task.is_verifying())
+                {
+                    state.status_message =
+                        Some(format!("Task '{task_id}' is still running or verifying."));
+                    return Ok(());
+                }
+                self.pending_resume = Some((task_id.clone(), None));
+                Some("Resuming task...")
+            }
             DashboardAction::AcceptTask {
                 task_id,
                 prune_others,
@@ -307,11 +326,27 @@ impl Actions {
         Ok(())
     }
 
-    fn poll(&mut self, state: &mut AppState) -> Result<Option<String>> {
+    // The PTY waiter and action replies use independent channels. A short-lived
+    // process may exit before the dashboard receives its worker.
+    fn defer_resume_exit(&mut self, event: &AppEvent) -> bool {
+        if let (Some((id, code)), AppEvent::ProcessExited { task_id, exit_code }) =
+            (&mut self.pending_resume, event)
+        {
+            if id == task_id {
+                *code = Some(*exit_code);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn poll(&mut self, state: &mut AppState, manager: &mut TaskManager) -> Result<Option<String>> {
         match self.replies.try_recv() {
             Ok(ActionReply { id, outcome }) => {
+                let mut early_exit = None;
                 if self.pending_blocking_id == Some(id) {
                     self.pending_blocking_id = None;
+                    early_exit = self.pending_resume.take().and_then(|(_, code)| code);
                 } else if self.latest_diff_id == Some(id) {
                     self.latest_diff_id = None;
                     if !state.diff_loading {
@@ -325,6 +360,19 @@ impl Actions {
                     Ok(ActionOutcome::DiffLoaded { task_id, diff }) => {
                         state.diff_view = Some((task_id, diff));
                         None
+                    }
+                    Ok(ActionOutcome::TaskResumed(resumed)) => {
+                        let id = resumed.task_id.clone();
+                        manager.attach_resumed_task(*resumed)?;
+                        state.right_pane = RightPaneMode::Terminal;
+                        state.diff_loading = false;
+                        state.diff_view = None;
+                        if let Some(code) = early_exit {
+                            manager.apply_process_exited(&id, code);
+                            Some(format!("Task {id} exited with code {code}"))
+                        } else {
+                            Some(format!("Resumed {id}; press i/Enter to attach"))
+                        }
                     }
                     Ok(ActionOutcome::Message(message)) => Some(message),
                     Ok(ActionOutcome::Exit(message)) => return Ok(Some(message)),
@@ -406,7 +454,7 @@ fn dashboard_loop(
         if !TERMINAL_ACTIVE.load(Ordering::Acquire) {
             bail!("Terminal restored after a background panic");
         }
-        if let Some(message) = actions.poll(&mut state)? {
+        if let Some(message) = actions.poll(&mut state, session.manager)? {
             return Ok(Some(message));
         }
         if state.dirty {
@@ -424,6 +472,9 @@ fn dashboard_loop(
         while Instant::now() < next_frame {
             match event_rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
                 Ok(event) => {
+                    if actions.defer_resume_exit(&event) {
+                        continue;
+                    }
                     if actions.executing() && matches!(&event, AppEvent::Input(Event::Key(_))) {
                         continue;
                     }
@@ -444,6 +495,17 @@ fn dashboard_loop(
                         }
                         UiEffect::LoadDiff(id) => DashboardAction::LoadDiff(id),
                         UiEffect::OpenTask(id) => DashboardAction::OpenTask(id),
+                        UiEffect::ResumeTask(task_id) => {
+                            let (rows, cols) = match state.last_pty_size {
+                                (0, _) | (_, 0) => (24, 80),
+                                size => size,
+                            };
+                            DashboardAction::ResumeTask {
+                                task_id,
+                                rows,
+                                cols,
+                            }
+                        }
                         UiEffect::AcceptTask {
                             task_id,
                             squash,
@@ -472,6 +534,113 @@ mod tests {
     use crate::{
         event::VerifyOutcome, git::tests::TempRepo, runner::test_support::dashboard_tasks,
     };
+
+    #[test]
+    fn resume_rejects_running_and_verifying_tasks() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut manager = dashboard_tasks(&repo)?;
+        manager.get_mut("idle").unwrap().verify = Some(VerifyOutcome::Running);
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let (requests, incoming) = mpsc::channel();
+        let (_outgoing, replies) = mpsc::channel();
+        let mut actions = Actions::new(requests, replies);
+        for id in ["live", "idle"] {
+            let action = DashboardAction::ResumeTask {
+                task_id: id.into(),
+                rows: 24,
+                cols: 80,
+            };
+            actions.start(action, &manager, &mut state)?;
+            assert!(!actions.executing());
+            assert!(incoming.try_recv().is_err());
+            assert!(state
+                .status_message
+                .take()
+                .unwrap()
+                .contains("running or verifying"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_reply_attaches_live_pty_in_place() -> Result<()> {
+        use crate::{
+            adapter::CommandSpec,
+            git::{discover, worktree},
+            runner::pty_worker::{PtySpawnConfig, PtyWorker},
+            sandbox::DisabledGuard,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let mut manager = dashboard_tasks(&repo)?;
+        let mut state = AppState::new(SandboxTier::Disabled);
+        state.selected = 1;
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, replies) = mpsc::channel();
+        let mut actions = Actions::new(requests, replies);
+        let action = DashboardAction::ResumeTask {
+            task_id: "idle".into(),
+            rows: 24,
+            cols: 80,
+        };
+        actions.start(action, &manager, &mut state)?;
+        assert!(actions.executing());
+        let request = incoming.try_recv()?;
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/d", "/c", "set /p line="])
+        } else {
+            ("sh", vec!["-c", "read line"])
+        };
+        let worker = PtyWorker::spawn(
+            PtySpawnConfig {
+                command: CommandSpec {
+                    program: program.into(),
+                    args: args.into_iter().map(str::to_owned).collect(),
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                cwd: repo.0.clone(),
+                env: vec![],
+                rows: 24,
+                cols: 80,
+                scrollback: 100,
+                initial_output: b"old history\r\n".to_vec(),
+            },
+            || {},
+            |_| {},
+        )?;
+        let resumed = ResumedTask {
+            task_id: "idle".into(),
+            agent_label: "local".into(),
+            worker,
+            guard: Box::new(DisabledGuard),
+            lease: worktree::acquire_task_lease(&ctx, "idle")?,
+            verify_cmd: Some("echo checked".into()),
+            verify_timeout: Duration::from_secs(10),
+            extra_env: vec![],
+        };
+        outgoing
+            .send(ActionReply {
+                id: request.id,
+                outcome: Ok(ActionOutcome::TaskResumed(Box::new(resumed))),
+            })
+            .unwrap();
+        actions.poll(&mut state, &mut manager)?;
+        assert!(!actions.executing());
+        assert_eq!(manager.tasks().len(), 2);
+        let task = state.selected_task(manager.tasks()).unwrap();
+        assert!(task.is_running() && task.has_pty());
+        assert_eq!(task.agent_label, "local");
+        assert_eq!(task.verify, Some(VerifyOutcome::Pending));
+        assert!(worktree::is_task_active(&ctx, "idle")?);
+        for code in [KeyCode::Char('i'), KeyCode::Enter] {
+            state.mode = InputMode::Normal;
+            state.handle_key(KeyEvent::new(code, KeyModifiers::NONE), manager.tasks());
+            assert_eq!(state.mode, InputMode::Attach);
+        }
+        Ok(())
+    }
 
     #[test]
     fn tick_requests_redraw_without_terminal_output() -> Result<()> {
@@ -533,7 +702,7 @@ mod tests {
     fn late_diff_replies_do_not_replace_a_new_selection() -> Result<()> {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
+        let mut manager = dashboard_tasks(&repo)?;
         let mut state = AppState::new(SandboxTier::Disabled);
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
@@ -569,7 +738,7 @@ mod tests {
                     }),
                 })
                 .unwrap();
-            actions.poll(&mut state)?;
+            actions.poll(&mut state, &mut manager)?;
             assert_eq!(state.diff_loading, id == "live");
             assert_eq!(state.diff_view.is_some(), id == "idle");
         }
@@ -580,7 +749,7 @@ mod tests {
     #[test]
     fn cancelled_diffs_cannot_clear_or_overwrite_blocking_actions() -> Result<()> {
         let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
+        let mut manager = dashboard_tasks(&repo)?;
         let mut state = AppState::new(SandboxTier::Disabled);
         let (requests, incoming) = mpsc::channel();
         let (outgoing, replies) = mpsc::channel();
@@ -614,7 +783,7 @@ mod tests {
                 (diff, open)
             };
             outgoing.send(first).unwrap();
-            actions.poll(&mut state)?;
+            actions.poll(&mut state, &mut manager)?;
             assert_eq!(actions.executing(), !blocking_first);
             assert_eq!(
                 state.status_message.as_deref(),
@@ -625,7 +794,7 @@ mod tests {
                 })
             );
             outgoing.send(second).unwrap();
-            actions.poll(&mut state)?;
+            actions.poll(&mut state, &mut manager)?;
             assert!(!actions.executing());
             assert_eq!(state.status_message.as_deref(), Some("opened"));
         }
@@ -679,7 +848,7 @@ mod tests {
                 outcome: Err(anyhow!("dirty checkout")),
             })
             .unwrap();
-        assert_eq!(actions.poll(&mut state)?, None);
+        assert_eq!(actions.poll(&mut state, &mut manager)?, None);
         assert_eq!(state.status_message.as_deref(), Some("dirty checkout"));
         actions.start(
             DashboardAction::OpenTask("idle".into()),
@@ -694,7 +863,7 @@ mod tests {
                 outcome: Ok(ActionOutcome::Message("opened".into())),
             })
             .unwrap();
-        assert_eq!(actions.poll(&mut state)?, None);
+        assert_eq!(actions.poll(&mut state, &mut manager)?, None);
         assert_eq!(state.status_message.as_deref(), Some("opened"));
         Ok(())
     }

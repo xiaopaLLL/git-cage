@@ -44,6 +44,7 @@ pub enum UiEffect {
     },
     LoadDiff(TaskId),
     OpenTask(TaskId),
+    ResumeTask(TaskId),
     AcceptTask {
         task_id: TaskId,
         squash: bool,
@@ -282,6 +283,11 @@ impl AppState {
                     self.status_message = Some("No verify output for selected task".into());
                 }
             }
+            KeyCode::Char('r') => {
+                if let Some(task) = selected {
+                    return UiEffect::ResumeTask(task.id.clone());
+                }
+            }
             KeyCode::Char('o') => {
                 if let Some(task) = selected {
                     return UiEffect::OpenTask(task.id.clone());
@@ -368,6 +374,34 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn resume_key_only_targets_a_selected_normal_terminal() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let manager = dashboard_tasks(&repo)?;
+        let tasks = manager.tasks();
+        let mut state = AppState::new(SandboxTier::Disabled);
+        let r = press(KeyCode::Char('r'));
+        assert_eq!(state.handle_key(r, &[]), UiEffect::None);
+        state.handle_key(press(KeyCode::Down), tasks);
+        assert_eq!(
+            state.handle_key(r, tasks),
+            UiEffect::ResumeTask("idle".into())
+        );
+        state.handle_key(press(KeyCode::Char('d')), tasks);
+        assert_eq!(state.handle_key(r, tasks), UiEffect::None);
+        state.handle_key(press(KeyCode::Esc), tasks);
+        state.handle_key(press(KeyCode::Up), tasks);
+        state.handle_key(press(KeyCode::Enter), tasks);
+        assert_eq!(
+            state.handle_key(r, tasks),
+            UiEffect::SendInput {
+                task_id: "live".into(),
+                bytes: vec![b'r']
+            }
+        );
+        Ok(())
     }
 
     #[test]

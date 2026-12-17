@@ -5,12 +5,12 @@ use crate::{
     config::CageConfig,
     git::{self, worktree},
     runner::TaskManager,
-    sandbox::detect_host_tier,
+    sandbox::{self, create_driver},
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use inspect::{accept_task, clean, doctor, open_task};
-use run::{dashboard, race, run, spawn, RunOptions};
+use run::{dashboard, race, resume, run, spawn, RunOptions};
 use std::{path::Path, sync::mpsc};
 
 #[derive(Debug, Parser)]
@@ -59,6 +59,35 @@ pub enum Commands {
         /// Start the task branch at this Git revision (default: HEAD).
         #[arg(long, value_name = "REF")]
         base: Option<String>,
+        /// Run this shell command after success, overriding the configured check.
+        #[arg(long)]
+        verify: Option<String>,
+        /// Override the verification timeout (default 300 seconds).
+        #[arg(long, value_name = "SECONDS")]
+        verify_timeout: Option<u64>,
+        /// Stream terminal output without opening the dashboard.
+        #[arg(long)]
+        no_tui: bool,
+        /// Disable sandboxing and omit agent auto-approval flags by default.
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Enable agent auto-approval flags even without OS filesystem sandboxing
+        #[arg(long)]
+        unsafe_auto_approve: bool,
+        /// Command to run after --, or extra arguments for the selected agent.
+        #[arg(last = true)]
+        passthrough: Vec<String>,
+    },
+    /// Continue an agent session in an existing task worktree.
+    Resume {
+        /// Task ID from cage list.
+        id: String,
+        /// Use a built-in or configured agent adapter.
+        #[arg(short, long)]
+        agent: Option<String>,
+        /// Pass a prompt to the agent.
+        #[arg(short, long)]
+        prompt: Option<String>,
         /// Run this shell command after success, overriding the configured check.
         #[arg(long)]
         verify: Option<String>,
@@ -213,6 +242,31 @@ pub fn run_cli() -> Result<()> {
             unsafe_auto_approve,
             passthrough,
         })?,
+        Commands::Resume {
+            id,
+            agent,
+            prompt,
+            verify,
+            verify_timeout,
+            no_tui,
+            no_sandbox,
+            unsafe_auto_approve,
+            passthrough,
+        } => resume(
+            &id,
+            RunOptions {
+                name: None,
+                base: None,
+                agent,
+                prompt,
+                verify,
+                verify_timeout,
+                no_tui,
+                no_sandbox,
+                unsafe_auto_approve,
+                passthrough,
+            },
+        )?,
         Commands::Race {
             agents,
             prompt,
@@ -245,7 +299,9 @@ pub fn run_cli() -> Result<()> {
             for record in worktree::list_metadata(&ctx)? {
                 manager.register_record(record);
             }
-            dashboard(&ctx, &mut manager, rx, tx, detect_host_tier())?;
+            let driver = create_driver(config.sandbox.disable);
+            let auto_approve = sandbox::should_auto_approve(driver.tier(), false);
+            dashboard(&ctx, &mut manager, rx, tx, driver.as_ref(), auto_approve)?;
         }
         Commands::Open { id, with } => {
             let ctx = git::discover(Path::new("."))?;

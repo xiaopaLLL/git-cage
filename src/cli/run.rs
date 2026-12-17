@@ -13,8 +13,8 @@ use crate::{
         verifier::{run_verify_with_options, DEFAULT_VERIFY_TIMEOUT},
     },
     runner::{
-        pty_worker::PtySpawnConfig, spawn_sandboxed_worker, SignalShutdown, TaskManager, TaskSpec,
-        TaskStatus,
+        pty_worker::PtySpawnConfig, spawn_sandboxed_worker, task_callbacks, ResumedTask,
+        SignalShutdown, TaskManager, TaskSpec, TaskStatus,
     },
     sandbox::{
         self, create_driver,
@@ -31,6 +31,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Default)]
 pub(super) struct RunOptions {
     pub(super) agent: Option<String>,
     pub(super) prompt: Option<String>,
@@ -67,7 +68,15 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
         verify,
     )?;
     if options.no_tui {
-        run_headless(&ctx, spec, driver.as_ref(), &policy, &config, lease)?;
+        run_headless(
+            &ctx,
+            spec,
+            driver.as_ref(),
+            &policy,
+            &config,
+            lease,
+            TaskOrigin::New,
+        )?;
     } else {
         let (tx, rx) = mpsc::channel();
         let mut manager = task_manager(tx.clone(), &ctx, &config);
@@ -76,7 +85,7 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
             manager.spawn_leased_task(spec, driver.as_ref(), &policy, lease, hydration)
         }) {
             Err(error) => error,
-            Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
+            Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.as_ref(), auto_approve) {
                 Err(error) if error.is::<ui::DashboardStartup>() => error,
                 result => return result,
             },
@@ -85,6 +94,147 @@ pub(super) fn run(mut options: RunOptions) -> Result<()> {
         return Err(rollback_startup(&ctx, &id, error));
     }
     Ok(())
+}
+
+pub(super) fn resume(id: &str, options: RunOptions) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let config = CageConfig::load(&ctx.repo_root)?;
+    let disabled = options.no_sandbox || config.sandbox.disable;
+    let (driver, auto_approve) = launch_driver(disabled, options.unsafe_auto_approve);
+    let id = worktree::sanitize_id(id);
+    let no_tui = options.no_tui;
+    let prepared = prepare_resume(&ctx, &id, &config, options, driver.as_ref(), auto_approve)?;
+    if no_tui {
+        let spec = task_spec(prepared.record.task, prepared.command, prepared.verify);
+        return run_headless(
+            &ctx,
+            spec,
+            driver.as_ref(),
+            &prepared.policy,
+            &config,
+            prepared.lease,
+            TaskOrigin::Resume,
+        );
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let mut manager = task_manager(tx.clone(), &ctx, &config);
+    manager.watch_signals()?;
+    manager.register_resume_target(&prepared.record);
+    let resumed = prepared.spawn(&ctx, &config, driver.as_ref(), &tx, (24, 80))?;
+    manager.attach_resumed_task(resumed)?;
+    dashboard(&ctx, &mut manager, rx, tx, driver.as_ref(), auto_approve)
+}
+
+struct PreparedResume {
+    record: worktree::WorktreeRecord,
+    command: adapter::CommandSpec,
+    policy: SandboxPolicy,
+    lease: TaskLease,
+    verify: VerifyOptions,
+}
+
+fn prepare_resume(
+    ctx: &RepoContext,
+    id: &str,
+    config: &CageConfig,
+    options: RunOptions,
+    driver: &dyn SandboxDriver,
+    auto_approve: bool,
+) -> Result<PreparedResume> {
+    let snapshot =
+        worktree::load_metadata(ctx, id)?.with_context(|| format!("Unknown task '{id}'"))?;
+    if !snapshot.path.is_dir() {
+        bail!(
+            "Missing worktree for task '{id}' at {}",
+            snapshot.path.display()
+        );
+    }
+    let agent = options
+        .agent
+        .as_deref()
+        .or_else(|| snapshot.agent.as_deref().filter(|name| *name != "generic"));
+    if agent.is_none() && options.passthrough.is_empty() {
+        bail!("Task '{id}' has no resumable agent. Use cage resume {id} --agent <name> or cage resume {id} -- <cmd...>");
+    }
+    let adapter = adapter::resolve_adapter(agent, &options.passthrough, config)?;
+    let command = adapter.resume_command(
+        options.prompt.as_deref(),
+        auto_approve,
+        &options.passthrough,
+    )?;
+    check_executable(&command, &snapshot.path)?;
+    // Cleanup or another resume could have changed the task during preflight.
+    let lease = worktree::acquire_task_lease(ctx, id)?;
+    let mut record = worktree::load_resume_record(ctx, id)?;
+    if record.path != snapshot.path || record.agent != snapshot.agent {
+        bail!("Task '{id}' changed while preparing to resume. Retry the command.");
+    }
+    let policy = sandbox_policy(
+        ctx,
+        &record,
+        config,
+        &command,
+        driver.tier() == SandboxTier::Disabled,
+    )?;
+    if options.agent.is_some() && record.agent != options.agent {
+        record.agent = options.agent;
+        worktree::save_metadata(ctx, &record)?;
+    }
+    if record.agent.is_none() {
+        // A spawned checkout can run a one-off generic command without an agent override.
+        record.agent = Some(adapter.id().to_owned());
+    }
+    let verify = VerifyOptions::resolve(config, options.verify, options.verify_timeout);
+    Ok(PreparedResume {
+        record,
+        command,
+        policy,
+        lease,
+        verify,
+    })
+}
+
+impl PreparedResume {
+    fn spawn(
+        self,
+        ctx: &RepoContext,
+        config: &CageConfig,
+        driver: &dyn SandboxDriver,
+        tx: &mpsc::Sender<AppEvent>,
+        (rows, cols): (u16, u16),
+    ) -> Result<ResumedTask> {
+        let spec = task_spec(self.record.task, self.command, self.verify);
+        let extra_env = spec.verify_env();
+        let (sink, initial_output) = if config.persist_logs {
+            let (log, history) = worktree::open_resume_log(ctx, &spec.id, config.max_log_bytes)?;
+            (Some(Box::new(log) as Box<dyn Write + Send>), history)
+        } else {
+            (None, Vec::new())
+        };
+        let cfg = PtySpawnConfig {
+            command: spec.command,
+            cwd: spec.worktree_path,
+            env: spec.extra_env,
+            rows,
+            cols,
+            scrollback: config.scrollback,
+            initial_output,
+        };
+        let (on_dirty, on_exit) = task_callbacks(tx, &spec.id);
+        let (worker, guard) =
+            spawn_sandboxed_worker(cfg, driver, &self.policy, sink, on_dirty, on_exit)?;
+        Ok(ResumedTask {
+            task_id: spec.id,
+            agent_label: spec.agent_label,
+            worker,
+            guard,
+            lease: self.lease,
+            verify_cmd: spec.verify_cmd,
+            verify_timeout: spec.verify_timeout,
+            extra_env,
+        })
+    }
 }
 
 fn task_manager(tx: mpsc::Sender<AppEvent>, ctx: &RepoContext, config: &CageConfig) -> TaskManager {
@@ -99,7 +249,8 @@ pub(super) fn dashboard(
     manager: &mut TaskManager,
     rx: mpsc::Receiver<AppEvent>,
     tx: mpsc::Sender<AppEvent>,
-    tier: SandboxTier,
+    driver: &dyn SandboxDriver,
+    auto_approve: bool,
 ) -> Result<()> {
     manager
         .start_dashboard_persistence()
@@ -117,6 +268,23 @@ pub(super) fn dashboard(
                 .with_context(|| format!("Loading diff for {task_id}"))?;
             Ok(ActionOutcome::DiffLoaded { task_id, diff })
         }
+        DashboardAction::ResumeTask {
+            task_id,
+            rows,
+            cols,
+        } => {
+            let config = CageConfig::load(&ctx.repo_root)?;
+            let prepared = prepare_resume(
+                ctx,
+                &task_id,
+                &config,
+                RunOptions::default(),
+                driver,
+                auto_approve,
+            )?;
+            let resumed = prepared.spawn(ctx, &config, driver, &tx, (rows, cols))?;
+            Ok(ActionOutcome::TaskResumed(Box::new(resumed)))
+        }
         DashboardAction::OpenTask(id) => open_task(ctx, &id, None).map(ActionOutcome::Message),
         DashboardAction::AcceptTask {
             task_id,
@@ -132,7 +300,7 @@ pub(super) fn dashboard(
         }
     };
     if let Some(message) =
-        ui::run_dashboard_with_actions(manager, rx, tx.clone(), tier, &mut on_action)?
+        ui::run_dashboard_with_actions(manager, rx, tx.clone(), driver.tier(), &mut on_action)?
     {
         println!("{message}");
     }
@@ -227,7 +395,7 @@ pub(super) fn race(
     let mut error = match setup {
         Err(error) => error,
         Ok(()) if no_tui => return finish_race(&mut manager, rx),
-        Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.tier()) {
+        Ok(()) => match dashboard(&ctx, &mut manager, rx, tx, driver.as_ref(), auto_approve) {
             Err(error) if error.is::<ui::DashboardStartup>() => error,
             result => return result,
         },
@@ -411,6 +579,12 @@ impl Write for TeeWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TaskOrigin {
+    New,
+    Resume,
+}
+
 fn run_headless(
     ctx: &RepoContext,
     spec: TaskSpec,
@@ -418,6 +592,7 @@ fn run_headless(
     policy: &SandboxPolicy,
     config: &CageConfig,
     lease: TaskLease,
+    origin: TaskOrigin,
 ) -> Result<()> {
     let extra_env = spec.verify_env();
     let cfg = PtySpawnConfig {
@@ -427,6 +602,7 @@ fn run_headless(
         rows: spec.rows,
         cols: spec.cols,
         scrollback: config.scrollback,
+        initial_output: Vec::new(),
     };
     // Keep the lease through verification, but release it before startup rollback.
     let startup = (|| {
@@ -434,7 +610,14 @@ fn run_headless(
         let sink: Box<dyn Write + Send> = if config.persist_logs {
             Box::new(TeeWriter {
                 stdout: io::stdout(),
-                log: worktree::open_log_writer(ctx, &spec.id, config.max_log_bytes, false)?,
+                log: match origin {
+                    TaskOrigin::New => {
+                        worktree::open_log_writer(ctx, &spec.id, config.max_log_bytes, false)?
+                    }
+                    TaskOrigin::Resume => {
+                        worktree::open_resume_log(ctx, &spec.id, config.max_log_bytes)?.0
+                    }
+                },
             })
         } else {
             Box::new(io::stdout())
@@ -443,8 +626,10 @@ fn run_headless(
             spawn_sandboxed_worker(cfg, driver, policy, Some(sink), || {}, |_| {})?;
         Ok((shutdown, worker, guard, lease))
     })();
-    let (shutdown, mut worker, mut guard, _lease) =
-        startup.map_err(|error| rollback_startup(ctx, &spec.id, error))?;
+    let (shutdown, mut worker, mut guard, _lease) = startup.map_err(|error| match origin {
+        TaskOrigin::New => rollback_startup(ctx, &spec.id, error),
+        TaskOrigin::Resume => error,
+    })?;
     let code = loop {
         if shutdown.interrupted() {
             let _ = guard.terminate();
@@ -571,7 +756,15 @@ fn local_runs_persist_results_with_and_without_logs() -> Result<()> {
         let verify = VerifyOptions::resolve(&config, Some("echo checked".into()), None);
         let spec = task_spec(task, command, verify);
         if id == "headless" {
-            run_headless(&ctx, spec, &DisabledSandboxDriver, &policy, &config, lease)?;
+            run_headless(
+                &ctx,
+                spec,
+                &DisabledSandboxDriver,
+                &policy,
+                &config,
+                lease,
+                TaskOrigin::New,
+            )?;
         } else {
             let (tx, rx) = mpsc::channel();
             let mut manager = task_manager(tx, &ctx, &config);
@@ -670,6 +863,7 @@ mod tests {
             &policy,
             &CageConfig::default(),
             lease,
+            TaskOrigin::New,
         )
     }
 
@@ -703,6 +897,7 @@ mod tests {
             &policy,
             &CageConfig::default(),
             lease,
+            TaskOrigin::New,
         )?;
         assert_eq!(std::fs::read(ctx.cage_dir.join("probes"))?, b"xx");
         worktree::ensure_task_idle(&ctx, "local")

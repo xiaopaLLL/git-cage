@@ -750,3 +750,243 @@ fn saving_metadata_replaces_the_file_and_preserves_legacy_reads() -> Result<()> 
     assert_eq!(fs::read_dir(dir)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
+    use std::io::Write;
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "again")?;
+    let mut before = load_metadata(&ctx, "again")?.unwrap();
+    before.base_commit = Some(run_git(&tree, &["rev-parse", "HEAD"])?);
+    before.agent = Some("generic".into());
+    before.hydrated_copies.push("local".into());
+    before.hydrated_symlinks.push("assets".into());
+    before.last_exit_code = Some(7);
+    save_metadata(&ctx, &before)?;
+    fs::write(tree.join("local"), "unsaved")?;
+    open_log_writer(&ctx, "again", 4096, false)?.write_all(b"first run")?;
+    let verify = if cfg!(windows) {
+        "echo %CAGE_TASK_ID%-%CAGE_PORT%"
+    } else {
+        "echo $CAGE_TASK_ID-$CAGE_PORT"
+    };
+    let stdout = repo.cage(&[
+        "resume",
+        "again",
+        "--no-tui",
+        "--no-sandbox",
+        "--verify",
+        verify,
+        "--verify-timeout",
+        "10",
+        "--",
+        "git",
+        "branch",
+        "--show-current",
+    ])?;
+    assert!(stdout.contains("cage/again") && stdout.contains("again-4000"));
+    assert!(!stdout.contains("first run"));
+    let after = load_metadata(&ctx, "again")?.unwrap();
+    assert_eq!(after.path, tree);
+    assert_eq!(after.branch, before.branch);
+    assert_eq!(after.port, before.port);
+    assert_eq!(after.base_commit, before.base_commit);
+    assert_eq!(after.hydrated_copies, before.hydrated_copies);
+    assert_eq!(after.hydrated_symlinks, before.hydrated_symlinks);
+    assert_eq!(fs::read(tree.join("local"))?, b"unsaved");
+    assert_eq!(after.last_exit_code, Some(0));
+    assert_eq!(
+        after.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "again-4000".into()
+        })
+    );
+    let log = fs::read_to_string(log_path(&ctx, "again")?)?;
+    let (old, new) = log.split_once("--- cage resume ---").unwrap();
+    assert!(old.contains("first run") && new.contains("cage/again"));
+
+    fs::write(
+        repo.0.join(".cage.toml"),
+        "[adapters.local]\nprogram='git'\nresume_args=['--version']",
+    )?;
+    for args in [&["-a", "local"][..], &[]] {
+        let mut cmd = vec!["resume", "again", "--no-tui", "--no-sandbox"];
+        cmd.extend_from_slice(args);
+        assert!(repo.cage(&cmd)?.contains("git version"));
+        let record = load_metadata(&ctx, "again")?.unwrap();
+        assert_eq!(record.agent.as_deref(), Some("local"));
+        assert_eq!(record.hydrated_symlinks, before.hydrated_symlinks);
+        assert!(record.last_verify.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_failure_and_active_lease_leave_worktree_intact() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let error = repo
+        .cage(&["resume", "missing", "--no-tui", "--", "git", "--version"])
+        .unwrap_err();
+    assert!(error.to_string().contains("Unknown task"));
+    assert!(!ctx.cage_dir.exists());
+    let tree = create_task(&ctx, "busy")?;
+    fs::write(tree.join("tracked"), "keep me")?;
+    let resume = |args: &[&str]| {
+        let mut cmd = vec!["resume", "busy", "--no-tui", "--no-sandbox"];
+        cmd.extend_from_slice(args);
+        repo.cage(&cmd).unwrap_err().to_string()
+    };
+    assert!(resume(&[]).contains("--agent"));
+    assert!(resume(&["--", "cage-missing-program"]).contains("Cannot find executable"));
+    let lease = acquire_task_lease(&ctx, "busy")?;
+    assert!(resume(&["--", "git", "--version"]).contains("currently active"));
+    drop(lease);
+    // Force a startup failure after executable validation and lease acquisition.
+    fs::create_dir_all(log_path(&ctx, "busy")?)?;
+    assert!(resume(&["--", "git", "--version"]).contains("regular log file"));
+    ensure_task_idle(&ctx, "busy")?;
+    assert_eq!(fs::read(tree.join("tracked"))?, b"keep me");
+    assert_eq!(current_branch(&tree)?, "cage/busy");
+    assert_eq!(load_metadata(&ctx, "busy")?.unwrap().path, tree);
+    Ok(())
+}
+
+#[test]
+fn resume_without_logs_persists_failed_check_and_nonzero_exit() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let tree = create_task(&ctx, "quiet")?;
+    fs::write(repo.0.join(".cage.toml"), "persist_logs = false")?;
+    for (args, check_failed) in [
+        (vec!["git", "--version"], true),
+        (
+            vec!["git", "rev-parse", "--verify", "refs/heads/no-such-branch"],
+            false,
+        ),
+    ] {
+        let mut cmd = vec![
+            "resume",
+            "quiet",
+            "--no-tui",
+            "--no-sandbox",
+            "--verify",
+            "exit 5",
+            "--",
+        ];
+        cmd.extend(args);
+        assert!(repo.cage(&cmd).is_err());
+        let record = load_metadata(&ctx, "quiet")?.unwrap();
+        if check_failed {
+            assert_eq!(record.last_exit_code, Some(0));
+            assert!(matches!(
+                record.last_verify,
+                Some(VerifyOutcome::Failed { exit_code: 5, .. })
+            ));
+        } else {
+            assert_ne!(record.last_exit_code.unwrap(), 0);
+            assert!(record.last_verify.is_none());
+        }
+        assert!(!log_path(&ctx, "quiet")?.exists());
+        assert!(tree.is_dir());
+        ensure_task_idle(&ctx, "quiet")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_from_idle_dashboard_replays_log_and_persists_fast_exit() -> Result<()> {
+    use git_cage::{
+        adapter::CommandSpec,
+        runner::pty_worker::{PtySpawnConfig, PtyWorker},
+    };
+    use std::{
+        io::Write,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    create_task(&ctx, "quick")?;
+    let mut record = load_metadata(&ctx, "quick")?.unwrap();
+    record.agent = Some("local".into());
+    save_metadata(&ctx, &record)?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        r#"
+        verify = "echo checked"
+        [sandbox]
+        disable = true
+        [adapters.local]
+        program = "git"
+        resume_args = ["--version"]
+    "#,
+    )?;
+    open_log_writer(&ctx, "quick", 4096, false)?.write_all(b"previous run\r\n")?;
+
+    for args in [vec!["ui".into()], vec!["resume".into(), "quick".into()]] {
+        let press_resume = args.len() == 1;
+        let (tx, rx) = mpsc::channel();
+        let mut dashboard = PtyWorker::spawn(
+            PtySpawnConfig {
+                command: CommandSpec {
+                    program: env!("CARGO_BIN_EXE_cage").into(),
+                    args,
+                    extra_env: vec![],
+                    rw_config_dirs: vec![],
+                },
+                cwd: repo.0.clone(),
+                env: vec![],
+                rows: 30,
+                cols: 120,
+                scrollback: 100,
+                initial_output: vec![],
+            },
+            move || {
+                let _ = tx.send(());
+            },
+            |_| {},
+        )?;
+        let screen = dashboard.parser();
+        let wait_for = |markers: &[&str]| -> Result<String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let text = screen.lock().unwrap().screen().contents();
+                if markers.iter().all(|marker| text.contains(marker)) {
+                    return Ok(text);
+                }
+                ensure!(
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_ok(),
+                    "Missing {markers:?} in {text}"
+                );
+            }
+        };
+        if press_resume {
+            wait_for(&["r resume", "previous run"])?;
+            dashboard.write_input(b"r")?;
+        }
+        wait_for(&["Verify PASSED", "git version"])?;
+        // ConPTY can clear the viewport on startup.
+        #[cfg(unix)]
+        wait_for(&["previous run", "--- cage resume ---"])?;
+        dashboard.write_input(b"q")?;
+        assert_eq!(dashboard.wait_timeout(Duration::from_secs(10))?, Some(0));
+        let finished = load_metadata(&ctx, "quick")?.unwrap();
+        assert_eq!(finished.last_exit_code, Some(0));
+        assert_eq!(
+            finished.last_verify,
+            Some(VerifyOutcome::Passed {
+                summary: "checked".into()
+            })
+        );
+        ensure_task_idle(&ctx, "quick")?;
+    }
+    let log = fs::read_to_string(log_path(&ctx, "quick")?)?;
+    assert_eq!(log.matches("previous run").count(), 1);
+    assert_eq!(log.matches("--- cage resume ---").count(), 2);
+    assert_eq!(log.matches("git version").count(), 2);
+    Ok(())
+}

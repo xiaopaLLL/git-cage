@@ -18,6 +18,7 @@ pub struct PtySpawnConfig {
     pub rows: u16,
     pub cols: u16,
     pub scrollback: usize,
+    pub initial_output: Vec<u8>,
 }
 
 struct WriteQueue {
@@ -270,11 +271,11 @@ impl PtyWorker {
         drop(pair.slave);
         let pid = child.process_id();
         let mut killer = child.clone_killer();
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            cfg.rows,
-            cfg.cols,
-            cfg.scrollback,
-        )));
+        let mut parser = vt100::Parser::new(cfg.rows, cfg.cols, cfg.scrollback);
+        if !cfg.initial_output.is_empty() {
+            parser.process(&cfg.initial_output);
+        }
+        let parser = Arc::new(Mutex::new(parser));
         let output = Arc::clone(&parser);
         let exit_code = Arc::new(Mutex::new(None));
         let status = Arc::clone(&exit_code);
@@ -472,6 +473,7 @@ mod tests {
             rows: 24,
             cols: 80,
             scrollback: crate::config::DEFAULT_SCROLLBACK,
+            initial_output: Vec::new(),
         }
     }
 

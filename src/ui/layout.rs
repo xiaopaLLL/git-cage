@@ -313,7 +313,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     }
     if state.mode == InputMode::Normal && state.right_pane == RightPaneMode::Terminal {
         footer.push_span(
-            " j/k select  i attach  v verify  d diff  PgUp/PgDn scroll  o open  m accept  q quit",
+            " j/k select  i attach  r resume  v verify  d diff  PgUp/PgDn scroll  o open  m accept  q quit",
         );
     }
     frame.render_widget(footer, bottom);

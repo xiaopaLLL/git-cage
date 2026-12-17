@@ -106,6 +106,17 @@ impl TaskSpec {
     }
 }
 
+pub struct ResumedTask {
+    pub task_id: TaskId,
+    pub agent_label: String,
+    pub worker: PtyWorker,
+    pub guard: Box<dyn SandboxGuard>,
+    pub lease: TaskLease,
+    pub verify_cmd: Option<String>,
+    pub verify_timeout: Duration,
+    pub extra_env: Vec<(String, String)>,
+}
+
 pub struct ManagedTask {
     excluded_paths: Vec<PathBuf>,
     extra_env: Vec<(String, String)>,
@@ -281,6 +292,26 @@ impl Drop for TaskGuard {
     }
 }
 
+pub(crate) fn task_callbacks(
+    tx: &mpsc::Sender<AppEvent>,
+    id: &str,
+) -> (impl Fn() + Send + 'static, impl Fn(i32) + Send + 'static) {
+    let dirty_tx = tx.clone();
+    let dirty_id = id.to_owned();
+    let exit_tx = tx.clone();
+    let exit_id = id.to_owned();
+    let on_dirty = move || {
+        let _ = dirty_tx.send(AppEvent::TerminalDirty(dirty_id.clone()));
+    };
+    let on_exit = move |exit_code| {
+        let _ = exit_tx.send(AppEvent::ProcessExited {
+            task_id: exit_id.clone(),
+            exit_code,
+        });
+    };
+    (on_dirty, on_exit)
+}
+
 pub(crate) fn spawn_sandboxed_worker(
     mut config: PtySpawnConfig,
     driver: &dyn SandboxDriver,
@@ -400,9 +431,10 @@ impl TaskManager {
     }
 
     pub(crate) fn start_dashboard_persistence(&mut self) -> Result<()> {
-        let Some(ctx) = self.repo_ctx.clone().filter(|_| self.any_running()) else {
+        let (Some(ctx), None) = (&self.repo_ctx, &self.metadata_worker) else {
             return Ok(());
         };
+        let ctx = ctx.clone();
         // Serialize exit and verify updates off the dashboard thread, including fsync.
         let (tx, rx) = mpsc::channel::<MetadataUpdate>();
         let handle = std::thread::Builder::new()
@@ -523,21 +555,10 @@ impl TaskManager {
             rows: spec.rows,
             cols: spec.cols,
             scrollback: self.scrollback,
+            initial_output: Vec::new(),
         };
-        let dirty_tx = self.event_tx.clone();
-        let dirty_id = spec.id.clone();
-        let exit_tx = self.event_tx.clone();
-        let exit_id = spec.id.clone();
+        let (on_dirty, on_exit) = task_callbacks(&self.event_tx, &spec.id);
         let started_at = Instant::now();
-        let on_dirty = move || {
-            let _ = dirty_tx.send(AppEvent::TerminalDirty(dirty_id.clone()));
-        };
-        let on_exit = move |exit_code| {
-            let _ = exit_tx.send(AppEvent::ProcessExited {
-                task_id: exit_id.clone(),
-                exit_code,
-            });
-        };
         let (worker, guard) = match sandbox {
             TaskSandbox::Existing(guard) => {
                 PtyWorker::spawn_with_sink(config, on_dirty, on_exit, sink)
@@ -573,6 +594,38 @@ impl TaskManager {
             lease: lease.map(Arc::new),
         });
         Ok(())
+    }
+
+    pub fn attach_resumed_task(&mut self, resumed: ResumedTask) -> Result<()> {
+        let id = &resumed.task_id;
+        ensure!(resumed.lease.id() == id, "Wrong lease for task {id}");
+        let task = self
+            .get_mut(id)
+            .with_context(|| format!("Unknown task {id}"))?;
+        ensure!(
+            !task.is_running() && !task.is_verifying(),
+            "Task {id} is still running or verifying"
+        );
+        task.agent_label = resumed.agent_label;
+        task.worker = Some(resumed.worker);
+        task.replay_parser = None;
+        task.guard = Some(resumed.guard);
+        task.lease = Some(Arc::new(resumed.lease));
+        task.extra_env = resumed.extra_env;
+        task.verify = resumed.verify_cmd.as_ref().map(|_| VerifyOutcome::Pending);
+        task.verify_cmd = resumed.verify_cmd;
+        task.verify_timeout = resumed.verify_timeout;
+        task.started_at = Instant::now();
+        task.finished_at = None;
+        task.status = TaskStatus::Running;
+        Ok(())
+    }
+
+    pub(crate) fn register_resume_target(&mut self, record: &WorktreeRecord) {
+        let mut task = ManagedTask::from_metadata(record.task.clone());
+        task.excluded_paths
+            .extend_from_slice(&record.hydrated_symlinks);
+        self.tasks.push(task);
     }
 
     pub fn register_record(&mut self, record: WorktreeRecord) {
@@ -714,6 +767,22 @@ impl Drop for TaskManager {
 pub(crate) mod test_support {
     use super::*;
     use crate::git::{tests::TempRepo, worktree::branch_name};
+
+    #[test]
+    fn idle_dashboard_starts_one_metadata_writer() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = crate::git::discover(&repo.0)?;
+        let (tx, _rx) = mpsc::channel();
+        let mut manager = TaskManager::new(tx).with_repo_context(ctx);
+        manager.start_dashboard_persistence()?;
+        let writer = manager.metadata_worker.as_ref().unwrap().1.thread().id();
+        manager.start_dashboard_persistence()?;
+        assert_eq!(
+            manager.metadata_worker.as_ref().unwrap().1.thread().id(),
+            writer
+        );
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
