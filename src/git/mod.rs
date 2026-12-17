@@ -39,10 +39,39 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(stdout.trim().to_owned())
 }
 
+#[cfg(any(windows, test))]
+fn strip_verbatim_str(raw: &str) -> Option<String> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    if let Some(drive) = raw.strip_prefix(r"\\?\") {
+        if drive.as_bytes().get(1) == Some(&b':') {
+            return Some(drive.to_owned());
+        }
+    }
+    None
+}
+
+/// Strips Windows' `\\?\` verbatim prefix from canonicalized drive/UNC paths so
+/// Git for Windows and path comparisons against Git output stay consistent.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(strip_verbatim_str) {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+pub(crate) fn canonicalize_path(path: &Path) -> Result<PathBuf> {
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("Resolving {}", path.display()))?;
+    Ok(strip_verbatim_prefix(resolved))
+}
+
 fn resolve_git_dir(cwd: &Path, flag: &str) -> Result<PathBuf> {
     let path = cwd.join(run_git(cwd, &["rev-parse", flag])?);
-    path.canonicalize()
-        .with_context(|| format!("Resolving {}", path.display()))
+    canonicalize_path(&path)
 }
 
 pub fn discover(start_dir: &Path) -> Result<RepoContext> {
@@ -56,15 +85,12 @@ pub fn discover(start_dir: &Path) -> Result<RepoContext> {
             .lines()
             .find_map(|field| field.strip_prefix("worktree "))
             .context("Missing main worktree in git worktree list")?;
-        Path::new(main)
-            .canonicalize()
+        canonicalize_path(Path::new(main))
             .with_context(|| format!("Resolving main worktree {main}"))?
     };
     let cage_dir = repo_root.join(".cage");
     let worktrees_dir = cage_dir.join("worktrees");
-    let start = start_dir
-        .canonicalize()
-        .context("Resolving cage starting directory")?;
+    let start = canonicalize_path(start_dir).context("Resolving cage starting directory")?;
     ensure!(
         !start.starts_with(&worktrees_dir) && !current_toplevel.starts_with(&worktrees_dir),
         "Cannot run cage inside a cage worktree. Run cage from the main repository at {}",
@@ -156,5 +182,20 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn strip_verbatim_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_verbatim_str(r"\\?\C:\Users\runneradmin\repo").as_deref(),
+            Some(r"C:\Users\runneradmin\repo")
+        );
+        assert_eq!(
+            strip_verbatim_str(r"\\?\UNC\server\share\repo").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+        assert_eq!(strip_verbatim_str(r"C:\Users\runneradmin\repo"), None);
+        assert_eq!(strip_verbatim_str("/tmp/repo"), None);
+        assert_eq!(strip_verbatim_str(r"\\?\Volume{1234}\repo"), None);
     }
 }

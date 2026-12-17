@@ -1,6 +1,6 @@
 use super::{
-    attached_branch, check_directory, current_branch, diff::status_porcelain, git_output,
-    init_cage_dir, resolve_git_dir, run_git, RepoContext,
+    attached_branch, canonicalize_path, check_directory, current_branch, diff::status_porcelain,
+    git_output, init_cage_dir, resolve_git_dir, run_git, RepoContext,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -448,8 +448,9 @@ pub fn list_worktrees(ctx: &RepoContext) -> Result<Vec<WorktreeEntry>> {
     let mut entries = Vec::new();
     for line in output.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
+            let raw = PathBuf::from(path);
             entries.push(WorktreeEntry {
-                path: path.into(),
+                path: canonicalize_path(&raw).unwrap_or(raw),
                 branch: None,
             });
         } else if let Some(entry) = entries.last_mut() {

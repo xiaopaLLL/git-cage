@@ -121,10 +121,8 @@ fn hydrate_files(
     config: &CageConfig,
     port: u16,
 ) -> Result<HydrationReport> {
-    let root = repo_root
-        .canonicalize()
-        .context("Resolving hydration root")?;
-    let worktree = worktree_path.canonicalize().context("Resolving worktree")?;
+    let root = crate::git::canonicalize_path(repo_root).context("Resolving hydration root")?;
+    let worktree = crate::git::canonicalize_path(worktree_path).context("Resolving worktree")?;
     let mut report = HydrationReport {
         port,
         ..Default::default()
@@ -142,9 +140,8 @@ fn hydrate_files(
             {
                 continue;
             }
-            let resolved = source
-                .canonicalize()
-                .context("Resolving hydration source")?;
+            let resolved =
+                crate::git::canonicalize_path(&source).context("Resolving hydration source")?;
             let local = resolved
                 .strip_prefix(&root)
                 .context("Hydration source escapes repository")?;

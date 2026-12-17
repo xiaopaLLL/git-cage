@@ -80,7 +80,7 @@ fn cage_namespaces(git: &Path) -> [PathBuf; 2] {
 }
 
 fn resolved(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    crate::git::canonicalize_path(path).unwrap_or_else(|_| path.to_owned())
 }
 
 fn protected_home(path: &Path) -> bool {
