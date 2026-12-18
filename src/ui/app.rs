@@ -15,18 +15,25 @@ pub enum RightPaneMode {
     Diff,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputMode {
-    Normal,
-    Attach,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     None,
-    ConfirmQuit,
-    ConfirmAccept { task_id: TaskId, prune_others: bool },
-    ConfirmClean { task_id: TaskId, force: bool },
+    ConfirmAccept {
+        task_id: TaskId,
+        prune_others: bool,
+    },
+    ConfirmClean {
+        task_id: TaskId,
+        force: bool,
+    },
+    ConfirmStop {
+        task_id: TaskId,
+    },
+    FollowUpPrompt {
+        task_id: TaskId,
+        input: String,
+        cursor: usize,
+    },
     VerifyLog,
 }
 
@@ -34,10 +41,6 @@ pub enum ModalState {
 pub enum UiEffect {
     None,
     Quit,
-    SendInput {
-        task_id: TaskId,
-        bytes: Vec<u8>,
-    },
     ScrollTerminal {
         task_id: TaskId,
         // Positive offsets go into history, zero resumes live output.
@@ -45,7 +48,11 @@ pub enum UiEffect {
     },
     LoadDiff(TaskId),
     OpenTask(TaskId),
-    ResumeTask(TaskId),
+    ResumeTask {
+        task_id: TaskId,
+        prompt: String,
+    },
+    StopTask(TaskId),
     CleanTask {
         task_id: TaskId,
         force: bool,
@@ -59,7 +66,6 @@ pub enum UiEffect {
 
 pub struct AppState {
     pub selected: usize,
-    pub mode: InputMode,
     pub right_pane: RightPaneMode,
     pub diff_view: Option<(TaskId, TaskDiffView)>,
     pub diff_scroll: u16,
@@ -74,11 +80,34 @@ pub struct AppState {
     pub last_pty_size: (u16, u16),
 }
 
+fn page_delta(code: KeyCode, ctrl: bool) -> Option<i16> {
+    match code {
+        KeyCode::PageUp => Some(10),
+        KeyCode::PageDown => Some(-10),
+        KeyCode::Char('u') if ctrl => Some(10),
+        KeyCode::Char('d') if ctrl => Some(-10),
+        _ => None,
+    }
+}
+
+fn prev_boundary(text: &str, cursor: usize) -> usize {
+    text[..cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+fn next_boundary(text: &str, cursor: usize) -> usize {
+    text[cursor..]
+        .chars()
+        .next()
+        .map_or(cursor, |ch| cursor + ch.len_utf8())
+}
+
 impl AppState {
     pub fn new(sandbox_tier: SandboxTier) -> Self {
         Self {
             selected: 0,
-            mode: InputMode::Normal,
             right_pane: RightPaneMode::Terminal,
             diff_view: None,
             diff_scroll: 0,
@@ -112,28 +141,96 @@ impl AppState {
         self.dirty = true;
     }
 
-    pub fn handle_paste(&mut self, text: &str, tasks: &[ManagedTask]) -> UiEffect {
-        if self.mode != InputMode::Attach {
-            return UiEffect::None;
-        }
-        let Some(task) = self.selected_task(tasks) else {
-            return UiEffect::None;
-        };
-        let Some(parser) = task.parser() else {
-            return UiEffect::None;
-        };
-        let bracketed = parser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .screen()
-            .bracketed_paste();
-        UiEffect::SendInput {
-            task_id: task.id.clone(),
-            bytes: paste_to_bytes(text, bracketed),
+    fn insert_prompt_text(&mut self, text: &str) {
+        if let ModalState::FollowUpPrompt { input, cursor, .. } = &mut self.modal {
+            if *cursor > input.len() {
+                *cursor = input.len();
+            }
+            input.insert_str(*cursor, text);
+            *cursor += text.len();
         }
     }
 
-    fn handle_diff_key(&mut self, code: KeyCode) {
+    pub fn handle_paste(&mut self, text: &str) -> UiEffect {
+        if !matches!(self.modal, ModalState::FollowUpPrompt { .. }) {
+            return UiEffect::None;
+        }
+        self.insert_prompt_text(text);
+        self.dirty = true;
+        UiEffect::None
+    }
+
+    fn handle_follow_up_key(&mut self, key: KeyEvent) -> UiEffect {
+        let ModalState::FollowUpPrompt {
+            task_id,
+            input,
+            cursor,
+        } = &mut self.modal
+        else {
+            return UiEffect::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = ModalState::None;
+                UiEffect::None
+            }
+            KeyCode::Enter => {
+                if input.trim().is_empty() {
+                    return UiEffect::None;
+                }
+                let task_id = std::mem::take(task_id);
+                let prompt = std::mem::take(input);
+                self.modal = ModalState::None;
+                UiEffect::ResumeTask { task_id, prompt }
+            }
+            KeyCode::Backspace => {
+                if *cursor > 0 {
+                    let previous = prev_boundary(input, *cursor);
+                    input.replace_range(previous..*cursor, "");
+                    *cursor = previous;
+                }
+                UiEffect::None
+            }
+            KeyCode::Delete => {
+                if *cursor < input.len() {
+                    let next = next_boundary(input, *cursor);
+                    input.replace_range(*cursor..next, "");
+                }
+                UiEffect::None
+            }
+            KeyCode::Left => {
+                *cursor = prev_boundary(input, *cursor);
+                UiEffect::None
+            }
+            KeyCode::Right => {
+                *cursor = next_boundary(input, *cursor);
+                UiEffect::None
+            }
+            KeyCode::Home => {
+                *cursor = 0;
+                UiEffect::None
+            }
+            KeyCode::End => {
+                *cursor = input.len();
+                UiEffect::None
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                input.insert(*cursor, ch);
+                *cursor += ch.len_utf8();
+                UiEffect::None
+            }
+            _ => UiEffect::None,
+        }
+    }
+
+    fn handle_diff_key(&mut self, code: KeyCode, ctrl: bool) -> UiEffect {
+        if let Some(delta) = page_delta(code, ctrl) {
+            self.diff_scroll = self.diff_scroll.saturating_add_signed(-delta);
+            return UiEffect::None;
+        }
         match code {
             KeyCode::Esc | KeyCode::Char('d') => {
                 self.right_pane = RightPaneMode::Terminal;
@@ -147,8 +244,10 @@ impl AppState {
                 self.diff_scroll = self.diff_scroll.saturating_sub(1)
             }
             KeyCode::Home | KeyCode::Char('g') => self.diff_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.diff_scroll = u16::MAX,
             _ => {}
         }
+        UiEffect::None
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, tasks: &[ManagedTask]) -> UiEffect {
@@ -156,6 +255,20 @@ impl AppState {
             return UiEffect::None;
         }
         self.dirty = true;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            return UiEffect::Quit;
+        }
+        if self.modal != ModalState::None {
+            return self.handle_modal_key(key);
+        }
+        self.handle_dashboard_key(key, tasks, ctrl)
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> UiEffect {
+        if matches!(self.modal, ModalState::FollowUpPrompt { .. }) {
+            return self.handle_follow_up_key(key);
+        }
         if self.modal == ModalState::VerifyLog {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('v' | 'q') | KeyCode::Enter => {
@@ -172,11 +285,19 @@ impl AppState {
             }
             return UiEffect::None;
         }
+        if let ModalState::ConfirmStop { task_id } = &self.modal {
+            let effect = match key.code {
+                KeyCode::Char('x' | 'X' | 'y' | 'Y') | KeyCode::Enter => {
+                    UiEffect::StopTask(task_id.clone())
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => UiEffect::None,
+                _ => return UiEffect::None,
+            };
+            self.modal = ModalState::None;
+            return effect;
+        }
         if let ModalState::ConfirmClean { task_id, force } = &mut self.modal {
             let effect = match key.code {
-                KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    UiEffect::Quit
-                }
                 KeyCode::Char('f') => {
                     *force = !*force;
                     return UiEffect::None;
@@ -212,68 +333,38 @@ impl AppState {
             self.modal = ModalState::None;
             return effect;
         }
-        if self.modal == ModalState::ConfirmQuit {
-            match key.code {
-                KeyCode::Char('y' | 'q') | KeyCode::Enter => return UiEffect::Quit,
-                KeyCode::Char('n') | KeyCode::Esc => self.modal = ModalState::None,
-                _ => {}
-            }
-            return UiEffect::None;
-        }
 
+        UiEffect::None
+    }
+
+    fn handle_dashboard_key(
+        &mut self,
+        key: KeyEvent,
+        tasks: &[ManagedTask],
+        ctrl: bool,
+    ) -> UiEffect {
         self.clamp_selection(tasks.len());
         self.status_message = None;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let selected = self.selected_task(tasks);
-        if self.mode == InputMode::Attach {
-            // Crossterm decodes the legacy Ctrl+] byte (0x1d) as Ctrl+5 on Unix.
-            if key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char(']' | '5'))
-            {
-                self.mode = InputMode::Normal;
-            } else if let (Some(task), Some(bytes)) = (selected, key_event_to_bytes(key)) {
-                return UiEffect::SendInput {
-                    task_id: task.id.clone(),
-                    bytes,
-                };
-            }
-            return UiEffect::None;
+        if key.code == KeyCode::Char('q') {
+            return UiEffect::Quit;
+        }
+        if self.right_pane == RightPaneMode::Diff {
+            return self.handle_diff_key(key.code, ctrl);
         }
 
-        let page: Option<i16> = match key.code {
-            KeyCode::PageUp => Some(10),
-            KeyCode::PageDown => Some(-10),
-            KeyCode::Char('u') if ctrl => Some(10),
-            KeyCode::Char('d') if ctrl => Some(-10),
-            _ => None,
-        };
         let scroll = |delta| {
             selected
-                .filter(|task| task.has_pty())
+                .filter(|task| task.has_terminal())
                 .map_or(UiEffect::None, |task| UiEffect::ScrollTerminal {
                     task_id: task.id.clone(),
                     delta,
                 })
         };
-        if let Some(delta) = page {
-            if self.right_pane == RightPaneMode::Terminal {
-                return scroll(delta.into());
-            }
-            self.diff_scroll = self.diff_scroll.saturating_add_signed(-delta);
-            return UiEffect::None;
+        if let Some(delta) = page_delta(key.code, ctrl) {
+            return scroll(delta.into());
         }
         match key.code {
-            KeyCode::Char('c' | 'C') if ctrl => return UiEffect::Quit,
-            KeyCode::Char('q') => {
-                if !tasks
-                    .iter()
-                    .any(|task| task.is_running() || task.is_verifying())
-                {
-                    return UiEffect::Quit;
-                }
-                self.modal = ModalState::ConfirmQuit;
-            }
-            code if self.right_pane == RightPaneMode::Diff => self.handle_diff_key(code),
             KeyCode::End | KeyCode::Char('G') => return scroll(0),
             KeyCode::Char('d') => {
                 if let Some(task) = selected {
@@ -288,17 +379,6 @@ impl AppState {
                 self.selected += 1;
                 self.clamp_selection(tasks.len());
             }
-            KeyCode::Char('i') | KeyCode::Enter => {
-                if selected.is_some_and(ManagedTask::is_running) {
-                    self.mode = InputMode::Attach;
-                    return scroll(0);
-                }
-                self.status_message = Some(if selected.is_some() {
-                    "Task is not running; press d for diff or scroll output in Normal mode.".into()
-                } else {
-                    "No task selected.".into()
-                });
-            }
             KeyCode::Char('v') => {
                 if selected.is_some_and(|task| task.verify.is_some()) {
                     self.modal = ModalState::VerifyLog;
@@ -309,7 +389,30 @@ impl AppState {
             }
             KeyCode::Char('r') => {
                 if let Some(task) = selected {
-                    return UiEffect::ResumeTask(task.id.clone());
+                    if task.is_running() || task.is_verifying() {
+                        self.status_message =
+                            Some(format!("Task '{}' is still running or verifying.", task.id));
+                    } else if task.agent.as_deref().is_none_or(|agent| agent == "generic") {
+                        self.status_message =
+                            Some(format!("Task '{}' has no resumable agent.", task.id));
+                    } else {
+                        self.modal = ModalState::FollowUpPrompt {
+                            task_id: task.id.clone(),
+                            input: String::new(),
+                            cursor: 0,
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(task) = selected {
+                    if task.is_running() || task.is_verifying() {
+                        self.modal = ModalState::ConfirmStop {
+                            task_id: task.id.clone(),
+                        };
+                    } else {
+                        self.status_message = Some(format!("Task '{}' is not running.", task.id));
+                    }
                 }
             }
             KeyCode::Char('o') => {
@@ -339,442 +442,5 @@ impl AppState {
     }
 }
 
-pub fn paste_to_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.as_bytes().to_vec()
-    }
-}
-
-pub fn key_event_to_bytes(key: KeyEvent) -> Option<Vec<u8>> {
-    let bytes: &[u8] = match key.code {
-        KeyCode::Char(c) => {
-            let mut bytes = Vec::with_capacity(5);
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                bytes.push(0x1b);
-            }
-            if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() {
-                bytes.push(c.to_ascii_lowercase() as u8 - b'a' + 1);
-            } else {
-                bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-            }
-            return Some(bytes);
-        }
-        KeyCode::Esc => b"\x1b",
-        KeyCode::PageUp => b"\x1b[5~",
-        KeyCode::PageDown => b"\x1b[6~",
-        KeyCode::BackTab => b"\x1b[Z",
-        KeyCode::Insert => b"\x1b[2~",
-        KeyCode::F(n @ 1..=12) => {
-            const SEQUENCES: [&[u8]; 12] = [
-                b"\x1bOP",
-                b"\x1bOQ",
-                b"\x1bOR",
-                b"\x1bOS",
-                b"\x1b[15~",
-                b"\x1b[17~",
-                b"\x1b[18~",
-                b"\x1b[19~",
-                b"\x1b[20~",
-                b"\x1b[21~",
-                b"\x1b[23~",
-                b"\x1b[24~",
-            ];
-            SEQUENCES[usize::from(n - 1)]
-        }
-        KeyCode::Enter => b"\r",
-        KeyCode::Backspace => b"\x7f",
-        KeyCode::Tab => b"\t",
-        KeyCode::Up => b"\x1b[A",
-        KeyCode::Down => b"\x1b[B",
-        KeyCode::Right => b"\x1b[C",
-        KeyCode::Left => b"\x1b[D",
-        KeyCode::Home => b"\x1b[H",
-        KeyCode::End => b"\x1b[F",
-        KeyCode::Delete => b"\x1b[3~",
-        _ => return None,
-    };
-    Some(bytes.to_vec())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{git::tests::TempRepo, runner::test_support::dashboard_tasks};
-    use anyhow::Result;
-
-    fn press(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    #[test]
-    fn clean_requires_a_selected_terminal_and_explicit_confirmation() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let clean = press(KeyCode::Char('c'));
-        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(state.handle_key(quit, tasks), UiEffect::Quit);
-        assert_eq!(state.handle_key(clean, &[]), UiEffect::None);
-        assert_eq!(state.modal, ModalState::None);
-        state.handle_key(press(KeyCode::Char('d')), tasks);
-        assert_eq!(state.handle_key(clean, tasks), UiEffect::None);
-        assert_eq!(state.modal, ModalState::None);
-        state.handle_key(press(KeyCode::Esc), tasks);
-        state.handle_key(press(KeyCode::Down), tasks);
-        for (code, force) in [
-            (KeyCode::Char('n'), None),
-            (KeyCode::Esc, None),
-            (KeyCode::Char('c'), Some(false)),
-            (KeyCode::Enter, Some(true)),
-        ] {
-            assert_eq!(state.handle_key(clean, tasks), UiEffect::None);
-            let modal = |force| ModalState::ConfirmClean {
-                task_id: "idle".into(),
-                force,
-            };
-            assert_eq!(state.modal, modal(false));
-            assert_eq!(
-                state.handle_key(press(KeyCode::Char('q')), tasks),
-                UiEffect::None
-            );
-            assert_eq!(state.modal, modal(false));
-            let toggle = press(KeyCode::Char('f'));
-            assert_eq!(state.handle_key(toggle, tasks), UiEffect::None);
-            assert_eq!(state.modal, modal(true));
-            if force == Some(false) {
-                assert_eq!(state.handle_key(toggle, tasks), UiEffect::None);
-            }
-            assert_eq!(
-                state.handle_key(press(code), tasks),
-                force.map_or(UiEffect::None, |force| UiEffect::CleanTask {
-                    task_id: "idle".into(),
-                    force
-                })
-            );
-            assert_eq!(state.modal, ModalState::None);
-        }
-        state.handle_key(clean, tasks);
-        assert_eq!(state.handle_key(quit, tasks), UiEffect::Quit);
-        Ok(())
-    }
-
-    #[test]
-    fn resume_key_only_targets_a_selected_normal_terminal() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let r = press(KeyCode::Char('r'));
-        assert_eq!(state.handle_key(r, &[]), UiEffect::None);
-        state.handle_key(press(KeyCode::Down), tasks);
-        assert_eq!(
-            state.handle_key(r, tasks),
-            UiEffect::ResumeTask("idle".into())
-        );
-        state.handle_key(press(KeyCode::Char('d')), tasks);
-        assert_eq!(state.handle_key(r, tasks), UiEffect::None);
-        state.handle_key(press(KeyCode::Esc), tasks);
-        state.handle_key(press(KeyCode::Up), tasks);
-        state.handle_key(press(KeyCode::Enter), tasks);
-        assert_eq!(
-            state.handle_key(r, tasks),
-            UiEffect::SendInput {
-                task_id: "live".into(),
-                bytes: vec![b'r']
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn selection_and_dormant_actions() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        for (code, index) in [
-            (KeyCode::Char('j'), 1),
-            (KeyCode::Up, 0),
-            (KeyCode::Down, 1),
-            (KeyCode::Char('k'), 0),
-        ] {
-            assert_eq!(state.handle_key(press(code), tasks), UiEffect::None);
-            assert_eq!(state.selected, index);
-        }
-        let mut release = press(KeyCode::Down);
-        release.kind = KeyEventKind::Release;
-        state.handle_key(release, tasks);
-        assert_eq!(state.selected, 0);
-        state.handle_key(press(KeyCode::Down), tasks);
-        state.handle_key(press(KeyCode::Enter), tasks);
-        assert_eq!(state.mode, InputMode::Normal);
-        assert_eq!(
-            state.status_message.as_deref(),
-            Some("Task is not running; press d for diff or scroll output in Normal mode.")
-        );
-        assert_eq!(
-            state.handle_key(press(KeyCode::Char('o')), tasks),
-            UiEffect::OpenTask("idle".into())
-        );
-        for (key, squash) in [
-            (KeyCode::Char('m'), Some(false)),
-            (KeyCode::Enter, Some(false)),
-            (KeyCode::Char('s'), Some(true)),
-            (KeyCode::Esc, None),
-            (KeyCode::Char('n'), None),
-        ] {
-            assert_eq!(
-                state.handle_key(press(KeyCode::Char('m')), tasks),
-                UiEffect::None
-            );
-            assert_eq!(
-                state.modal,
-                ModalState::ConfirmAccept {
-                    task_id: "idle".into(),
-                    prune_others: false,
-                }
-            );
-            let prune_others = key != KeyCode::Char('m');
-            if prune_others {
-                assert_eq!(
-                    state.handle_key(press(KeyCode::Char('p')), tasks),
-                    UiEffect::None
-                );
-            }
-            assert_eq!(
-                state.handle_key(press(key), tasks),
-                squash.map_or(UiEffect::None, |squash| UiEffect::AcceptTask {
-                    task_id: "idle".into(),
-                    squash,
-                    prune_others,
-                })
-            );
-            assert_eq!(state.modal, ModalState::None);
-        }
-        state.clamp_selection(0);
-        assert_eq!(state.selected, 0);
-        assert!(state.selected_task(&[]).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn exited_task_keeps_scrollback_without_allowing_attach() -> Result<()> {
-        use ratatui::{backend::TestBackend, Terminal};
-        let repo = TempRepo::new()?;
-        let mut manager = dashboard_tasks(&repo)?;
-        manager.apply_process_exited("live", 0);
-        let tasks = manager.tasks();
-        assert_eq!(tasks[0].status, crate::runner::TaskStatus::Exited(0));
-        assert!(tasks[0].has_pty());
-        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
-        let message = "Task is not running; press d for diff or scroll output in Normal mode.";
-        for code in [KeyCode::Char('i'), KeyCode::Enter] {
-            let mut state = AppState::new(SandboxTier::Disabled);
-            assert_eq!(state.handle_key(press(code), tasks), UiEffect::None);
-            assert_eq!(state.mode, InputMode::Normal);
-            assert_eq!(state.status_message.as_deref(), Some(message));
-            terminal.draw(|frame| crate::ui::layout::render(frame, &mut state, tasks))?;
-            let screen: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(screen.contains(" NORMAL ") && screen.contains(message));
-            state.handle_key(press(code), &[]);
-            assert_eq!(state.mode, InputMode::Normal);
-            assert_eq!(state.status_message.as_deref(), Some("No task selected."));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn attach_routes_keys_including_ctrl_c_until_detached() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        state.handle_key(press(KeyCode::Char('i')), tasks);
-        assert_eq!(state.mode, InputMode::Attach);
-        assert_eq!(
-            state.handle_key(ctrl_c, tasks),
-            UiEffect::SendInput {
-                task_id: "live".into(),
-                bytes: vec![3]
-            }
-        );
-        assert_eq!(
-            state.handle_key(press(KeyCode::Esc), tasks),
-            UiEffect::SendInput {
-                task_id: "live".into(),
-                bytes: vec![0x1b]
-            }
-        );
-        assert_eq!(state.mode, InputMode::Attach);
-        for detach in [']', '5'] {
-            state.handle_key(press(KeyCode::Enter), tasks);
-            assert_eq!(state.mode, InputMode::Attach);
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char(detach), KeyModifiers::CONTROL),
-                tasks,
-            );
-            assert_eq!(state.mode, InputMode::Normal);
-        }
-        assert_eq!(state.handle_key(ctrl_c, tasks), UiEffect::Quit);
-        Ok(())
-    }
-
-    #[test]
-    fn paste_follows_attached_terminal_mode() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let text = "a\n界";
-        assert_eq!(state.handle_paste(text, tasks), UiEffect::None);
-        state.handle_key(press(KeyCode::Enter), tasks);
-        for (bracketed, expected) in [(false, text), (true, "\x1b[200~a\n界\x1b[201~")] {
-            if bracketed {
-                tasks[0]
-                    .parser()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .process(b"\x1b[?2004h");
-            }
-            assert_eq!(paste_to_bytes(text, bracketed), expected.as_bytes());
-            assert_eq!(
-                state.handle_paste(text, tasks),
-                UiEffect::SendInput {
-                    task_id: "live".into(),
-                    bytes: expected.as_bytes().to_vec()
-                }
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn diff_navigation_keeps_selection_and_distinguishes_ctrl_d() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let manager = dashboard_tasks(&repo)?;
-        let tasks = manager.tasks();
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let d = press(KeyCode::Char('d'));
-        for close in [d, press(KeyCode::Esc)] {
-            assert_eq!(
-                state.handle_key(d, tasks),
-                UiEffect::LoadDiff("live".into())
-            );
-            assert_eq!(state.right_pane, RightPaneMode::Diff);
-            assert!(state.diff_loading);
-            assert_eq!(state.diff_scroll, 0);
-            for (key, offset) in [
-                (press(KeyCode::Char('j')), 1),
-                (press(KeyCode::PageDown), 11),
-                (press(KeyCode::Char('k')), 10),
-                (press(KeyCode::PageUp), 0),
-                (KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 10),
-                (press(KeyCode::Down), 11),
-                (press(KeyCode::Up), 10),
-                (KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 0),
-                (press(KeyCode::PageDown), 10),
-                (press(KeyCode::Home), 0),
-                (press(KeyCode::Down), 1),
-                (press(KeyCode::Char('g')), 0),
-            ] {
-                assert_eq!(state.handle_key(key, tasks), UiEffect::None);
-                assert_eq!(state.diff_scroll, offset);
-                assert_eq!(state.selected, 0);
-                assert_eq!(state.right_pane, RightPaneMode::Diff);
-            }
-            state.handle_key(close, tasks);
-            assert_eq!(state.right_pane, RightPaneMode::Terminal);
-            assert!(!state.diff_loading);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn quit_requires_confirmation_while_running_or_verifying() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let mut manager = dashboard_tasks(&repo)?;
-        let mut state = AppState::new(SandboxTier::Disabled);
-        let q = press(KeyCode::Char('q'));
-        assert_eq!(state.handle_key(q, manager.tasks()), UiEffect::None);
-        assert_eq!(state.modal, ModalState::ConfirmQuit);
-        state.handle_key(press(KeyCode::Char('n')), manager.tasks());
-        assert_eq!(state.modal, ModalState::None);
-        state.handle_key(q, manager.tasks());
-        assert_eq!(
-            state.handle_key(press(KeyCode::Char('y')), manager.tasks()),
-            UiEffect::Quit
-        );
-        manager.terminate_all();
-        let mut idle = AppState::new(SandboxTier::Disabled);
-        assert_eq!(idle.handle_key(q, manager.tasks()), UiEffect::Quit);
-        let task = manager.get_mut("live").unwrap();
-        task.verify = Some(crate::event::VerifyOutcome::Running);
-        assert!(!task.is_running() && task.is_verifying());
-        assert_eq!(idle.handle_key(q, manager.tasks()), UiEffect::None);
-        assert_eq!(idle.modal, ModalState::ConfirmQuit);
-        Ok(())
-    }
-
-    #[test]
-    fn terminal_key_sequences() -> Result<()> {
-        let _repo = TempRepo::new()?;
-        for (key, bytes) in [
-            (KeyCode::Char('界'), "界"),
-            (KeyCode::Enter, "\r"),
-            (KeyCode::Tab, "\t"),
-            (KeyCode::Backspace, "\x7f"),
-            (KeyCode::Up, "\x1b[A"),
-            (KeyCode::Down, "\x1b[B"),
-            (KeyCode::Right, "\x1b[C"),
-            (KeyCode::Left, "\x1b[D"),
-            (KeyCode::Home, "\x1b[H"),
-            (KeyCode::End, "\x1b[F"),
-            (KeyCode::Esc, "\x1b"),
-            (KeyCode::PageUp, "\x1b[5~"),
-            (KeyCode::PageDown, "\x1b[6~"),
-            (KeyCode::Insert, "\x1b[2~"),
-            (KeyCode::BackTab, "\x1b[Z"),
-            (KeyCode::Delete, "\x1b[3~"),
-        ] {
-            assert_eq!(key_event_to_bytes(press(key)).unwrap(), bytes.as_bytes());
-        }
-        for (key, byte) in ('a'..='z').zip(1..=26) {
-            let ctrl = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL);
-            assert_eq!(key_event_to_bytes(ctrl), Some(vec![byte]));
-        }
-        for (i, sequence) in [
-            "OP", "OQ", "OR", "OS", "[15~", "[17~", "[18~", "[19~", "[20~", "[21~", "[23~", "[24~",
-        ]
-        .iter()
-        .enumerate()
-        {
-            assert_eq!(
-                key_event_to_bytes(press(KeyCode::F(i as u8 + 1))),
-                Some(format!("\x1b{sequence}").into_bytes())
-            );
-        }
-        assert_eq!(key_event_to_bytes(press(KeyCode::F(13))), None);
-        for (c, mods, bytes) in [
-            ('x', KeyModifiers::ALT, "\x1bx"),
-            ('界', KeyModifiers::ALT, "\x1b界"),
-            ('x', KeyModifiers::ALT | KeyModifiers::CONTROL, "\x1b\x18"),
-        ] {
-            assert_eq!(
-                key_event_to_bytes(KeyEvent::new(KeyCode::Char(c), mods)).unwrap(),
-                bytes.as_bytes()
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;

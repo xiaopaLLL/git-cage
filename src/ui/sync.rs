@@ -1,0 +1,159 @@
+//! Background cross-terminal task metadata synchronization.
+
+use crate::{
+    event::AppEvent,
+    git::{worktree, RepoContext},
+    runner::TaskSnapshot,
+};
+use anyhow::{Context, Result};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub fn load_task_snapshots(ctx: &RepoContext) -> Result<Vec<TaskSnapshot>> {
+    let mut snapshots = Vec::new();
+    for record in worktree::list_metadata(ctx)? {
+        let active = worktree::is_task_active(ctx, &record.id)?;
+        let worktree_exists = record.path.is_dir();
+        snapshots.push(TaskSnapshot {
+            record,
+            active,
+            worktree_exists,
+        });
+    }
+    Ok(snapshots)
+}
+
+pub struct TaskSync {
+    stop: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<Arc<[TaskSnapshot]>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TaskSync {
+    pub fn start(ctx: RepoContext, tx: mpsc::Sender<AppEvent>, interval: Duration) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let snapshot = Arc::new(Mutex::new(Arc::from([])));
+        let shared = Arc::clone(&snapshot);
+        let handle = thread::Builder::new()
+            .name("task-sync".into())
+            .spawn(move || {
+                let mut last: Option<Arc<[TaskSnapshot]>> = None;
+                while !stopped.load(Ordering::Acquire) {
+                    if let Ok(current) = load_task_snapshots(&ctx) {
+                        if last.as_deref() != Some(current.as_slice()) {
+                            let current: Arc<[TaskSnapshot]> = current.into();
+                            *shared.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Arc::clone(&current);
+                            if tx.send(AppEvent::TasksSynced).is_err() {
+                                break;
+                            }
+                            last = Some(current);
+                        }
+                    }
+                    let start = Instant::now();
+                    while !stopped.load(Ordering::Acquire) && start.elapsed() < interval {
+                        thread::sleep(
+                            interval
+                                .saturating_sub(start.elapsed())
+                                .min(Duration::from_millis(40)),
+                        );
+                    }
+                }
+            })
+            .context("Starting task metadata sync")?;
+        Ok(Self {
+            stop,
+            snapshot,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn snapshot(&self) -> Arc<[TaskSnapshot]> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TaskSync {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        git::{discover, tests::TempRepo, worktree::WorktreeMetadata},
+        runner::TaskManager,
+        sandbox::SandboxTier,
+        ui::{
+            app::{AppState, ModalState, RightPaneMode},
+            apply_task_sync,
+        },
+    };
+
+    #[test]
+    fn sync_pins_pending_diff_and_clears_task_specific_state_on_removal() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let add = |id: &str| {
+            worktree::save_metadata(
+                &ctx,
+                &WorktreeMetadata {
+                    id: id.into(),
+                    branch: worktree::branch_name(id),
+                    path: ctx.worktrees_dir.join(id),
+                    port: 4000,
+                    agent: None,
+                    base_commit: None,
+                    hydrated_copies: vec![],
+                },
+            )
+        };
+        let mut manager = TaskManager::new(mpsc::channel().0);
+        let mut state = AppState::new(SandboxTier::Disabled);
+        add("beta")?;
+        add("gamma")?;
+        apply_task_sync(&mut state, &mut manager, &load_task_snapshots(&ctx)?);
+        state.right_pane = RightPaneMode::Diff;
+        state.diff_loading = true;
+        add("alpha")?;
+        apply_task_sync(&mut state, &mut manager, &load_task_snapshots(&ctx)?);
+        assert_eq!(state.selected, 1);
+        assert!(state.diff_loading);
+        state.modal = ModalState::ConfirmStop {
+            task_id: "beta".into(),
+        };
+        state
+            .conflicting_files
+            .push(("file".into(), vec!["beta".into(), "gamma".into()]));
+        manager.get_mut("gamma").unwrap().has_conflict = true;
+        let mut next = load_task_snapshots(&ctx)?;
+        next.retain(|task| task.record.id != "beta");
+        apply_task_sync(&mut state, &mut manager, &next);
+        assert_eq!(state.selected_task(manager.tasks()).unwrap().id, "gamma");
+        assert!(!state.diff_loading);
+        assert_eq!(state.modal, ModalState::None);
+        assert_eq!(state.right_pane, RightPaneMode::Terminal);
+        assert!(!manager.get("gamma").unwrap().has_conflict);
+        assert!(state.conflicting_files.is_empty());
+        Ok(())
+    }
+}
