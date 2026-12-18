@@ -389,7 +389,7 @@ impl AppState {
             }
             KeyCode::Char('r') => {
                 if let Some(task) = selected {
-                    if task.is_running() || task.is_verifying() {
+                    if task.is_active() {
                         self.status_message =
                             Some(format!("Task '{}' is still running or verifying.", task.id));
                     } else if task.agent.as_deref().is_none_or(|agent| agent == "generic") {
@@ -406,7 +406,7 @@ impl AppState {
             }
             KeyCode::Char('x') => {
                 if let Some(task) = selected {
-                    if task.is_running() || task.is_verifying() {
+                    if task.is_active() {
                         self.modal = ModalState::ConfirmStop {
                             task_id: task.id.clone(),
                         };

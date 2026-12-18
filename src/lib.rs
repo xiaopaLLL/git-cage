@@ -1,4 +1,5 @@
 pub mod adapter;
+#[doc(hidden)]
 pub mod cli;
 pub mod config;
 pub mod event;

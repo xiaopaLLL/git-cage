@@ -1,13 +1,12 @@
 use anyhow::Result;
 use git_cage::{
-    adapter::CommandSpec,
     event::{AppEvent, ConflictSnapshot, VerifyOutcome},
     git::{
         self, run_git,
-        worktree::{branch_name, create_worktree, WorktreeMetadata, WorktreeRecord},
+        worktree::{self, branch_name, create_worktree, WorktreeMetadata, WorktreeRecord},
     },
     observer::conflict::ConflictRadar,
-    runner::{TaskManager, TaskSpec, TaskStatus},
+    runner::TaskManager,
     sandbox::SandboxTier,
     ui::{app::AppState, layout},
 };
@@ -67,7 +66,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
     let repo = TempRepo::new()?;
     let ctx = git::discover(&repo.0)?;
     let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx.clone());
+    let mut manager = TaskManager::new();
     let mut snapshots = Vec::new();
     for id in ["task-b", "task-a"] {
         let path = create_worktree(&ctx, id, None)?;
@@ -154,8 +153,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
 #[test]
 fn auto_verifier_runs_on_zero_exit_and_skips_nonzero() -> Result<()> {
     let repo = TempRepo::new()?;
-    let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx);
+    let ctx = git::discover(&repo.0)?;
     let (shell, flag, pass, fail) = if cfg!(windows) {
         (
             "cmd",
@@ -171,71 +169,44 @@ fn auto_verifier_runs_on_zero_exit_and_skips_nonzero() -> Result<()> {
             "echo boom-log >&2; exit 7",
         )
     };
-    for (id, exit, verify) in [
-        ("pass", "exit 0", pass),
-        ("fail", "exit 0", fail),
-        ("skip", "exit 2", "echo unexpected > marker"),
-    ] {
-        manager.spawn_task(
-            TaskSpec {
-                id: id.into(),
-                agent_label: "local".into(),
-                branch: branch_name(id),
-                worktree_path: repo.0.clone(),
-                port: 4000,
-                command: CommandSpec {
-                    program: shell.into(),
-                    args: vec![flag.into(), exit.into()],
-                    extra_env: vec![],
-                    rw_config_dirs: vec![],
-                },
-                extra_env: vec![
-                    ("CAGE_TASK_ID".into(), id.into()),
-                    ("CAGE_PORT".into(), "4000".into()),
-                ],
-                verify_cmd: Some(verify.into()),
-                verify_timeout: Duration::from_secs(30),
-                base_commit: None,
-                rows: 24,
-                cols: 80,
-            },
-            None,
-        )?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut finished = 0;
-    while manager.any_running() || finished < 2 {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
-            AppEvent::ProcessExited { task_id, exit_code } => {
-                manager.apply_process_exited(&task_id, exit_code);
-                let task = manager.get(&task_id).unwrap();
-                if task_id == "skip" {
-                    assert_eq!(task.status, TaskStatus::Exited(2));
-                    assert!(task.verify.is_none());
-                } else {
-                    assert_eq!(task.verify, Some(VerifyOutcome::Running));
-                }
-            }
-            AppEvent::VerifyFinished { task_id, outcome } => {
-                match (task_id.as_str(), &outcome) {
-                    ("pass", VerifyOutcome::Passed { summary }) => assert_eq!(summary, "pass-4000"),
-                    (
-                        "fail",
-                        VerifyOutcome::Failed {
-                            exit_code: 7,
-                            output,
-                        },
-                    ) => assert!(output.contains("boom-log")),
-                    other => panic!("unexpected verification {other:?}"),
-                }
-                manager.apply_verify_finished(&task_id, outcome);
-                finished += 1;
-            }
-            AppEvent::TerminalDirty(_) => {}
-            other => panic!("unexpected event {other:?}"),
-        }
-    }
-    assert!(!repo.0.join("marker").exists());
+    let run = |id: &str, exit: &str, verify: &str| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&repo.0)
+            .args([
+                "run", "--wait", "--name", id, "--verify", verify, "--", shell, flag, exit,
+            ])
+            .output()?)
+    };
+
+    let pass_out = run("pass", "exit 0", pass)?;
+    assert!(pass_out.status.success(), "{pass_out:?}");
+    let pass_rec = worktree::load_metadata(&ctx, "pass")?.unwrap();
+    assert_eq!(pass_rec.last_exit_code, Some(0));
+    assert_eq!(
+        pass_rec.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: format!("pass-{}", pass_rec.port),
+        })
+    );
+
+    let fail_out = run("fail", "exit 0", fail)?;
+    assert!(!fail_out.status.success(), "{fail_out:?}");
+    let fail_rec = worktree::load_metadata(&ctx, "fail")?.unwrap();
+    assert_eq!(fail_rec.last_exit_code, Some(0));
+    assert!(matches!(
+        fail_rec.last_verify,
+        Some(VerifyOutcome::Failed {
+            exit_code: 7,
+            ref output,
+        }) if output.contains("boom-log")
+    ));
+
+    let skip_out = run("skip", "exit 2", "echo unexpected > marker")?;
+    assert!(!skip_out.status.success(), "{skip_out:?}");
+    let skip_rec = worktree::load_metadata(&ctx, "skip")?.unwrap();
+    assert_eq!(skip_rec.last_exit_code, Some(2));
+    assert!(skip_rec.last_verify.is_none());
+    assert!(!skip_rec.path.join("marker").exists());
     Ok(())
 }
 
@@ -299,8 +270,7 @@ fn cli_headless_verify_pass_and_fail() -> Result<()> {
 fn radar_tracks_clean_commits_and_deduplicates_later_edits() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = git::discover(&repo.0)?;
-    let (tx, _rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx);
+    let mut manager = TaskManager::new();
     let shared = Path::new("shared.txt");
     for id in ["task-b", "task-a"] {
         let task = WorktreeMetadata {
@@ -483,65 +453,73 @@ mod process_cleanup {
     }
 
     #[test]
-    fn dropping_manager_cancels_active_verification() -> Result<()> {
+    fn stop_cancels_active_verification_and_reaps_child() -> Result<()> {
         let repo = TempRepo::new()?;
-        let (tx, rx) = mpsc::channel();
-        let mut manager = TaskManager::new(tx);
-        manager.spawn_task(
-            TaskSpec {
-                id: "managed".into(),
-                agent_label: "local".into(),
-                branch: branch_name("managed"),
-                base_commit: None,
-                worktree_path: repo.0.clone(),
-                port: 4000,
-                command: CommandSpec {
-                    program: "true".into(),
-                    args: vec![],
-                    extra_env: vec![],
-                    rw_config_dirs: vec![],
-                },
-                extra_env: vec![],
-                verify_cmd: Some(r#"sleep 30 & echo "VPID=$!" > pid.txt; wait"#.into()),
-                verify_timeout: Duration::from_secs(30),
-                rows: 24,
-                cols: 80,
-            },
-            None,
-        )?;
-        let AppEvent::ProcessExited { task_id, exit_code } =
-            rx.recv_timeout(Duration::from_secs(3))?
-        else {
-            panic!("expected agent exit")
-        };
-        manager.apply_process_exited(&task_id, exit_code);
-        assert!(manager.get(&task_id).unwrap().is_verifying());
-        let pid = wait_for_pid(&repo.0.join("pid.txt"))?;
+        let ctx = git::discover(&repo.0)?;
+        let output = Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&repo.0)
+            .args([
+                "run",
+                "--name",
+                "ver-stop",
+                "--verify",
+                r#"sleep 30 & echo "VPID=$!" > vpid.txt; wait"#,
+                "--",
+                "true",
+            ])
+            .output()?;
+        ensure!(output.status.success(), "{output:?}");
+        let pid = wait_for_pid(&ctx.worktrees_dir.join("ver-stop").join("vpid.txt"))?;
         let start = Instant::now();
-        drop(manager);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let stopped = Command::new(env!("CARGO_BIN_EXE_cage"))
+            .current_dir(&repo.0)
+            .args(["stop", "ver-stop"])
+            .output()?;
+        ensure!(stopped.status.success(), "{stopped:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!worktree::is_task_active(&ctx, "ver-stop")?);
+        assert!(worktree::load_metadata(&ctx, "ver-stop")?.unwrap().killed);
         assert_reaped(pid)
     }
 
     #[test]
     fn verify_cancel_joins_and_reaps_background_child() -> Result<()> {
-        use git_cage::observer::verifier::spawn_verify;
+        use git_cage::observer::verifier::run_verify_with_options;
+        use std::sync::{atomic::AtomicBool, Arc};
+
         let repo = TempRepo::new()?;
-        let (tx, rx) = mpsc::channel();
-        let mut handle = spawn_verify(
-            "cancel".into(),
-            repo.0.clone(),
-            r#"sleep 30 & echo "VPID=$!" > pid.txt; wait"#.into(),
-            vec![],
+        let pre_cancelled = AtomicBool::new(true);
+        let outcome = run_verify_with_options(
+            &repo.0,
+            "echo unexpected > marker",
+            &[],
             Duration::from_secs(30),
-            tx,
-        )?;
+            &pre_cancelled,
+        );
+        assert!(
+            matches!(outcome, VerifyOutcome::Failed { exit_code: -1, output } if output.contains("cancelled"))
+        );
+        assert!(!repo.0.join("marker").exists());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let path = repo.0.clone();
+        let handle = thread::spawn(move || {
+            run_verify_with_options(
+                &path,
+                r#"sleep 30 & echo "VPID=$!" > pid.txt; wait"#,
+                &[],
+                Duration::from_secs(30),
+                &flag,
+            )
+        });
         let pid = wait_for_pid(&repo.0.join("pid.txt"))?;
         let start = Instant::now();
-        handle.cancel_and_join();
+        cancel.store(true, Ordering::Release);
+        let outcome = handle.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(
-            matches!(rx.try_recv()?, AppEvent::VerifyFinished {outcome: VerifyOutcome::Failed {exit_code:-1, output}, ..} if output.contains("cancelled"))
+            matches!(outcome, VerifyOutcome::Failed { exit_code: -1, output } if output.contains("cancelled"))
         );
         assert_reaped(pid)
     }

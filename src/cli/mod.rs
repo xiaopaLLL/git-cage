@@ -17,13 +17,13 @@ use std::path::Path;
     version,
     about = "Manage isolated Git worktrees for concurrent coding agents"
 )]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    pub(crate) command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Commands {
+pub(crate) enum Commands {
     /// Check installed tools and sandbox support.
     Doctor,
     /// Prepare the repository for cage worktrees.

@@ -22,14 +22,6 @@ pub struct ConflictSnapshot {
 #[derive(Debug)]
 pub enum AppEvent {
     TerminalDirty(TaskId),
-    ProcessExited {
-        task_id: TaskId,
-        exit_code: i32,
-    },
-    VerifyFinished {
-        task_id: TaskId,
-        outcome: VerifyOutcome,
-    },
     ConflictSnapshot(ConflictSnapshot),
     TasksSynced,
     Input(crossterm::event::Event),

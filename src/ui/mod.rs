@@ -1,8 +1,8 @@
 mod actions;
 pub mod app;
 pub mod layout;
-pub mod sync;
-pub mod tailer;
+pub(crate) mod sync;
+pub(crate) mod tailer;
 
 use crate::{
     config::CageConfig,
@@ -62,7 +62,7 @@ pub enum ActionOutcome {
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub struct TerminalGuard(());
+struct TerminalGuard(());
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
@@ -176,9 +176,7 @@ fn resize(state: &mut AppState, area: Rect) {
 }
 
 fn scroll_parser(parser: &Arc<Mutex<vt100::Parser>>, delta: isize) {
-    let Ok(mut parser) = parser.try_lock() else {
-        return;
-    };
+    let mut parser = parser.lock().unwrap_or_else(|e| e.into_inner());
     let screen = parser.screen_mut();
     let offset = if delta == 0 {
         0
@@ -233,8 +231,6 @@ fn filtered_conflict_snapshot(
 fn handle_event(state: &mut AppState, manager: &mut TaskManager, event: AppEvent) -> UiEffect {
     match event {
         AppEvent::TerminalDirty(_) | AppEvent::Tick => state.dirty = true,
-        // Only the in-process library runner produces these. Detached results arrive via TaskSync.
-        AppEvent::ProcessExited { .. } | AppEvent::VerifyFinished { .. } => {}
         AppEvent::ConflictSnapshot(snapshot) => {
             if let Some(snapshot) = filtered_conflict_snapshot(manager, snapshot) {
                 manager.apply_conflict_snapshot(&snapshot);

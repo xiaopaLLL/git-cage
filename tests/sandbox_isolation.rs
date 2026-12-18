@@ -117,13 +117,7 @@ fn worktree_commit_and_host_tier() -> Result<()> {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use git_cage::{
-        adapter::CommandSpec,
-        runner::{TaskManager, TaskSpec},
-        sandbox::SandboxPolicy,
-    };
     use std::{
-        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
@@ -147,9 +141,10 @@ mod unix {
         Ok(())
     }
 
-    fn policy(repo: &TempRepo, id: &str) -> Result<SandboxPolicy> {
+    #[cfg(target_os = "linux")]
+    fn policy(repo: &TempRepo, id: &str) -> Result<git_cage::sandbox::SandboxPolicy> {
         let ctx = git::discover(&repo.0)?;
-        Ok(SandboxPolicy {
+        Ok(git_cage::sandbox::SandboxPolicy {
             worktree_path: worktree::create_worktree(&ctx, id, None)?,
             repo_root: ctx.repo_root,
             git_common_dir: ctx.git_common_dir,
@@ -162,7 +157,10 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[test]
     fn landlock_allows_cage_commits_but_denies_main_and_tags() -> Result<()> {
-        use git_cage::sandbox::{linux::LinuxSandboxDriver, prepare_sandbox_paths, SandboxDriver};
+        use git_cage::{
+            adapter::CommandSpec,
+            sandbox::{linux::LinuxSandboxDriver, prepare_sandbox_paths, SandboxDriver},
+        };
 
         if detect_host_tier() != SandboxTier::OsFilesystem {
             eprintln!("Landlock unavailable, skipping Git namespace checks");
@@ -263,6 +261,7 @@ auto_approve_args = ["--yes"]
     #[cfg(target_os = "linux")]
     #[test]
     fn trampoline_enforces_file_grants_and_supports_git() -> Result<()> {
+        use git_cage::sandbox::SandboxPolicy;
         if detect_host_tier() != SandboxTier::OsFilesystem {
             eprintln!("Landlock unavailable, skipping direct filesystem checks");
             return Ok(());
@@ -311,41 +310,31 @@ auto_approve_args = ["--yes"]
     #[test]
     fn teardown_reaps_background_child_and_releases_worktree() -> Result<()> {
         let repo = TempRepo::new()?;
-        let policy = policy(&repo, "tree")?;
-        let (tx, rx) = mpsc::channel();
-        let mut manager = TaskManager::new(tx);
-        #[cfg(target_os = "linux")]
-        let driver = git_cage::sandbox::linux::LinuxSandboxDriver::with_trampoline_exe(CAGE);
-        #[cfg(target_os = "macos")]
-        let driver = git_cage::sandbox::macos::MacOsSandboxDriver::new();
-        let spec = TaskSpec {
-            id: "tree".into(),
-            agent_label: "local".into(),
-            branch: worktree::branch_name("tree"),
-            worktree_path: policy.worktree_path.clone(),
-            port: 4000,
-            command: CommandSpec {
-                program: "sh".into(),
-                args: vec!["-c".into(), r#"sleep 30 & echo "CHILD=$!"; wait"#.into()],
-                extra_env: vec![],
-                rw_config_dirs: vec![],
-            },
-            extra_env: vec![],
-            base_commit: None,
-            verify_cmd: None,
-            verify_timeout: Duration::from_secs(300),
-            rows: 24,
-            cols: 80,
-        };
-        manager.spawn_sandboxed_task(spec, &driver, &policy)?;
-        let parser = manager.tasks()[0].parser().unwrap();
+        let ctx = git::discover(&repo.0)?;
+        let output = Command::new(CAGE)
+            .current_dir(&repo.0)
+            .args([
+                "run",
+                "--name",
+                "tree",
+                "--",
+                "sh",
+                "-c",
+                r#"sleep 30 & echo "CHILD=$!"; wait"#,
+            ])
+            .output()?;
+        ensure!(output.status.success(), "{output:?}");
+        let worktree_path = ctx.worktrees_dir.join("tree");
         let deadline = Instant::now() + Duration::from_secs(5);
         let child = loop {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-            let screen = parser.lock().unwrap().screen().contents();
-            if let Some(pid) = screen.lines().find_map(|line| line.strip_prefix("CHILD=")) {
-                break pid.parse::<u32>()?.to_string();
+            if let Some(bytes) = worktree::read_log(&ctx, "tree")? {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(pid) = text.lines().find_map(|line| line.strip_prefix("CHILD=")) {
+                    break pid.trim().parse::<u32>()?.to_string();
+                }
             }
+            ensure!(Instant::now() < deadline, "Child PID not emitted");
+            thread::sleep(Duration::from_millis(20));
         };
         let alive = || -> Result<bool> {
             Ok(Command::new("kill")
@@ -355,14 +344,18 @@ auto_approve_args = ["--yes"]
                 .success())
         };
         assert!(alive()?);
-        manager.terminate_all();
+        let stopped = Command::new(CAGE)
+            .current_dir(&repo.0)
+            .args(["stop", "tree"])
+            .output()?;
+        ensure!(stopped.status.success(), "{stopped:?}");
         let deadline = Instant::now() + Duration::from_secs(2);
         while alive()? {
             ensure!(Instant::now() < deadline, "Child {child} still running");
             thread::sleep(Duration::from_millis(20));
         }
-        worktree::remove_worktree(&git::discover(&repo.0)?, "tree", false)?;
-        assert!(!policy.worktree_path.exists());
+        worktree::remove_worktree(&ctx, "tree", false)?;
+        assert!(!worktree_path.exists());
         Ok(())
     }
 }

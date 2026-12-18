@@ -25,7 +25,7 @@ pub(crate) fn locks_dir(ctx: &RepoContext) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(super) fn lock_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+pub(crate) fn lock_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
     validate_id(id)?;
     let path = locks_dir(ctx)?.join(format!("{id}.lock"));
     ensure!(

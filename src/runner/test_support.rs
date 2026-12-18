@@ -37,60 +37,55 @@ fn second_signal_terminates_child() -> Result<()> {
 }
 
 pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
-    let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx);
-    let (program, args) = if cfg!(windows) {
-        (
-            "cmd",
-            vec!["/d", "/c", "echo \x1b[31mhello PTY\x1b[0m& set /p line="],
-        )
-    } else {
-        (
-            "sh",
-            vec!["-c", r"printf '\033[31mhello PTY\033[0m\n'; read line"],
-        )
-    };
-    manager.spawn_task(
-        TaskSpec {
-            id: "live".into(),
-            agent_label: "local".into(),
-            branch: branch_name("live"),
-            base_commit: None,
-            verify_timeout: DEFAULT_VERIFY_TIMEOUT,
-            worktree_path: repo.0.clone(),
-            port: 4000,
-            command: CommandSpec {
-                program: program.into(),
-                args: args.into_iter().map(str::to_owned).collect(),
-                extra_env: vec![],
-                rw_config_dirs: vec![],
+    let mut manager = TaskManager::new();
+    manager.apply_snapshots(&[
+        TaskSnapshot {
+            active: true,
+            worktree_exists: true,
+            record: WorktreeRecord {
+                task: WorktreeMetadata {
+                    id: "live".into(),
+                    branch: branch_name("live"),
+                    base_commit: None,
+                    agent: Some("local".into()),
+                    path: repo.0.clone(),
+                    port: 4000,
+                    hydrated_copies: Vec::new(),
+                },
+                hydrated_symlinks: Vec::new(),
+                last_exit_code: None,
+                last_verify: None,
+                killed: false,
+                has_run: true,
+                verify_cmd: None,
+                verify_timeout_secs: None,
             },
-            extra_env: vec![],
-            verify_cmd: None,
-            rows: 26,
-            cols: 68,
         },
-        None,
-    )?;
-    manager.register_existing_worktree(WorktreeMetadata {
-        id: "idle".into(),
-        branch: branch_name("idle"),
-        base_commit: None,
-        agent: None,
-        path: repo.0.clone(),
-        port: 4001,
-        hydrated_copies: Vec::new(),
-    });
-    let parser = manager.tasks()[0].parser().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !parser
-        .lock()
-        .unwrap()
-        .screen()
-        .contents()
-        .contains("hello PTY")
-    {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-    }
+        TaskSnapshot {
+            active: false,
+            worktree_exists: true,
+            record: WorktreeRecord {
+                task: WorktreeMetadata {
+                    id: "idle".into(),
+                    branch: branch_name("idle"),
+                    base_commit: None,
+                    agent: None,
+                    path: repo.0.clone(),
+                    port: 4001,
+                    hydrated_copies: Vec::new(),
+                },
+                hydrated_symlinks: Vec::new(),
+                last_exit_code: None,
+                last_verify: None,
+                killed: false,
+                has_run: false,
+                verify_cmd: None,
+                verify_timeout_secs: None,
+            },
+        },
+    ]);
+    let mut parser = vt100::Parser::new(26, 68, crate::config::DEFAULT_SCROLLBACK);
+    parser.process(b"\x1b[31mhello PTY\x1b[0m\r\n");
+    manager.tasks_mut()[0].set_log_parser(Some(Arc::new(Mutex::new(parser))));
     Ok(manager)
 }

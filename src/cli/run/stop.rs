@@ -12,7 +12,7 @@ pub(in crate::cli) fn stop_task(ctx: &RepoContext, id: &str) -> Result<StopOutco
     worktree::validate_id(id)?;
     let metadata_exists = worktree::load_metadata(ctx, id)?.is_some();
     let worktree_exists = ctx.worktrees_dir.join(id).is_dir();
-    let lock_path = ctx.cage_dir.join("locks").join(format!("{id}.lock"));
+    let lock_path = worktree::lock_path(ctx, id)?;
     let lock_exists = fs::symlink_metadata(&lock_path).is_ok();
     if !metadata_exists && !worktree_exists && !lock_exists {
         bail!("Unknown task '{id}'");

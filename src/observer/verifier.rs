@@ -1,17 +1,14 @@
 //! Automatic post-exit verification runner (`--verify`).
 
-use crate::event::{AppEvent, TaskId, VerifyOutcome};
+use crate::event::VerifyOutcome;
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
-    thread::{self, JoinHandle},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -210,50 +207,6 @@ pub(crate) fn run_until_cancelled(
             exit_code: -1,
             output: format!("{err:#}"),
         }
-    })
-}
-
-pub struct VerifyHandle {
-    cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl VerifyHandle {
-    pub fn cancel_and_join(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for VerifyHandle {
-    fn drop(&mut self) {
-        self.cancel_and_join();
-    }
-}
-
-pub fn spawn_verify(
-    task_id: TaskId,
-    worktree_path: PathBuf,
-    command: String,
-    extra_env: Vec<(String, String)>,
-    timeout: Duration,
-    tx: mpsc::Sender<AppEvent>,
-) -> Result<VerifyHandle> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancel);
-    let handle = thread::Builder::new()
-        .name(format!("verify-{task_id}"))
-        .spawn(move || {
-            let outcome =
-                run_verify_with_options(&worktree_path, &command, &extra_env, timeout, &flag);
-            let _ = tx.send(AppEvent::VerifyFinished { task_id, outcome });
-        })
-        .context("Starting verification thread")?;
-    Ok(VerifyHandle {
-        cancel,
-        handle: Some(handle),
     })
 }
 

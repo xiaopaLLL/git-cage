@@ -1,4 +1,5 @@
 use super::{task_cleaned, ActionOutcome, AppState, DashboardAction, TaskManager};
+use crate::runner::ManagedTask;
 use anyhow::{anyhow, bail, Context, Result};
 use std::sync::mpsc;
 
@@ -49,10 +50,7 @@ impl Actions {
             DashboardAction::LoadDiff(_) => None,
             DashboardAction::OpenTask(_) => Some("Opening editor..."),
             DashboardAction::ResumeTask { task_id, .. } => {
-                if manager
-                    .get(task_id)
-                    .is_some_and(|task| task.is_running() || task.is_verifying())
-                {
+                if manager.get(task_id).is_some_and(ManagedTask::is_active) {
                     state.status_message =
                         Some(format!("Task '{task_id}' is still running or verifying."));
                     return Ok(());
@@ -67,20 +65,14 @@ impl Actions {
                 Some("Resuming task...")
             }
             DashboardAction::StopTask(task_id) => {
-                if !manager
-                    .get(task_id)
-                    .is_some_and(|task| task.is_running() || task.is_verifying())
-                {
+                if !manager.get(task_id).is_some_and(ManagedTask::is_active) {
                     state.status_message = Some(format!("Task '{task_id}' is not running."));
                     return Ok(());
                 }
                 Some("Stopping task...")
             }
             DashboardAction::CleanTask { task_id, .. } => {
-                if manager
-                    .get(task_id)
-                    .is_some_and(|task| task.is_running() || task.is_verifying())
-                {
+                if manager.get(task_id).is_some_and(ManagedTask::is_active) {
                     state.status_message = Some(format!(
                         "Task '{task_id}' is still running or verifying. Wait for it to finish before cleaning."
                     ));
@@ -93,10 +85,11 @@ impl Actions {
                 prune_others,
                 ..
             } => {
-                if let Some(task) = manager.tasks().iter().find(|task| {
-                    (*prune_others || task.id == *task_id)
-                        && (task.is_running() || task.is_verifying())
-                }) {
+                if let Some(task) = manager
+                    .tasks()
+                    .iter()
+                    .find(|task| (*prune_others || task.id == *task_id) && task.is_active())
+                {
                     state.status_message = Some(format!(
                         "Task '{}' is still running or verifying. Wait for it to finish before accepting.", task.id
                     ));

@@ -21,7 +21,7 @@ pub(in crate::cli) fn dashboard(
     ui_options: UiLaunchOptions,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx.clone());
+    let mut manager = TaskManager::new();
     let initial = ui::sync::load_task_snapshots(ctx)?;
     manager.apply_snapshots(&initial);
     let mut on_action = |action| match action {

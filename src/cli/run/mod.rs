@@ -92,6 +92,58 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
     Ok(())
 }
 
+struct AdapterPolicy<'a> {
+    config: &'a CageConfig,
+    prompt: Option<&'a str>,
+    passthrough: &'a [String],
+    tier: SandboxTier,
+    effective_unsafe: bool,
+    warned: bool,
+}
+
+impl<'a> AdapterPolicy<'a> {
+    fn new(config: &'a CageConfig, options: &'a RunOptions) -> Self {
+        let disabled = options.no_sandbox || config.sandbox.disable;
+        Self {
+            config,
+            prompt: options.prompt.as_deref(),
+            passthrough: &options.passthrough,
+            tier: create_driver(disabled).tier(),
+            effective_unsafe: options.unsafe_auto_approve
+                || config.sandbox.allow_unsafe_auto_approve,
+            warned: false,
+        }
+    }
+}
+
+fn prepare_adapter_command(
+    policy: &mut AdapterPolicy<'_>,
+    agent: Option<&str>,
+    resume_agent: Option<&str>,
+    cwd: &Path,
+) -> Result<ResolvedAgent> {
+    let adapter = adapter::resolve_adapter(agent, policy.passthrough, policy.config)?;
+    if adapter.id() != "generic" {
+        let _ = adapter::require_prompt(adapter.id(), policy.prompt)?;
+    }
+    let auto_approve = adapter_auto_approve(
+        adapter.id(),
+        policy.tier,
+        policy.effective_unsafe,
+        &mut policy.warned,
+    )?;
+    let command = if resume_agent == Some(adapter.id()) {
+        adapter.resume_command(policy.prompt, auto_approve, policy.passthrough)?
+    } else {
+        adapter.build_command(policy.prompt, auto_approve, policy.passthrough)?
+    };
+    check_executable(&command, cwd)?;
+    Ok(ResolvedAgent {
+        agent_id: adapter.id().to_owned(),
+        command,
+    })
+}
+
 fn resolve_agents(
     ctx: &RepoContext,
     config: &CageConfig,
@@ -100,31 +152,17 @@ fn resolve_agents(
     if options.agent.iter().any(|name| name.trim().is_empty()) {
         bail!("Specify at least one non-empty agent via -a/--agent");
     }
-    let disabled = options.no_sandbox || config.sandbox.disable;
-    let driver = create_driver(disabled);
-    let tier = driver.tier();
-    let effective_unsafe = options.unsafe_auto_approve || config.sandbox.allow_unsafe_auto_approve;
-
-    let mut warned = false;
+    let mut policy = AdapterPolicy::new(config, options);
     let count = options.agent.len().max(1);
     let mut resolved = Vec::with_capacity(count);
     for index in 0..count {
         let agent = options.agent.get(index).map(String::as_str);
-        let adapter = adapter::resolve_adapter(agent, &options.passthrough, config)?;
-        if adapter.id() != "generic" {
-            let _ = adapter::require_prompt(adapter.id(), options.prompt.as_deref())?;
-        }
-        let auto_approve = adapter_auto_approve(adapter.id(), tier, effective_unsafe, &mut warned)?;
-        let command = adapter.build_command(
-            options.prompt.as_deref(),
-            auto_approve,
-            &options.passthrough,
-        )?;
-        check_executable(&command, &ctx.repo_root)?;
-        resolved.push(ResolvedAgent {
-            agent_id: adapter.id().to_owned(),
-            command,
-        });
+        resolved.push(prepare_adapter_command(
+            &mut policy,
+            agent,
+            None,
+            &ctx.repo_root,
+        )?);
     }
 
     Ok(resolved)
@@ -271,9 +309,6 @@ fn dispatch_resume(
     let lease = worktree::acquire_launch_lease(ctx, &id)?;
     let mut record = worktree::load_resume_record(ctx, &id)?;
     let disabled = request.no_sandbox || config.sandbox.disable;
-    let driver = create_driver(disabled);
-    let tier = driver.tier();
-    let effective_unsafe = request.unsafe_auto_approve || config.sandbox.allow_unsafe_auto_approve;
     let agent_arg = request
         .agent
         .first()
@@ -284,38 +319,20 @@ fn dispatch_resume(
             "Task '{id}' has no resumable agent. Use cage run -r {id} --agent <name> or cage run -r {id} -- <cmd...>"
         );
     }
-    let adapter = adapter::resolve_adapter(agent_arg, &request.passthrough, config)?;
-    if adapter.id() != "generic" {
-        let _ = adapter::require_prompt(adapter.id(), request.prompt.as_deref())?;
-    }
-    let mut warned = false;
-    let auto_approve = adapter_auto_approve(adapter.id(), tier, effective_unsafe, &mut warned)?;
     let has_run = record.has_run || record.last_exit_code.is_some() || record.killed;
-    let should_resume = record.agent.as_deref() == Some(adapter.id()) && has_run;
-    let command = if should_resume {
-        adapter.resume_command(
-            request.prompt.as_deref(),
-            auto_approve,
-            &request.passthrough,
-        )?
-    } else {
-        adapter.build_command(
-            request.prompt.as_deref(),
-            auto_approve,
-            &request.passthrough,
-        )?
-    };
-    check_executable(&command, &record.path)?;
+    let resume_agent = has_run.then_some(record.agent.as_deref()).flatten();
+    let mut policy = AdapterPolicy::new(config, request);
+    let resolved = prepare_adapter_command(&mut policy, agent_arg, resume_agent, &record.path)?;
 
     let verify = VerifyOptions::resolve(
         config,
         request.verify.clone().or(record.verify_cmd),
         request.verify_timeout.or(record.verify_timeout_secs),
     );
-    record.task.agent = Some(adapter.id().to_owned());
+    record.task.agent = Some(resolved.agent_id);
     record.verify_cmd = verify.command;
     record.verify_timeout_secs = verify.timeout_secs;
-    PreparedLaunch::new(ctx, config, record, lease, command, disabled, true)?
+    PreparedLaunch::new(ctx, config, record, lease, resolved.command, disabled, true)?
         .launch(ctx, request.wait)
 }
 

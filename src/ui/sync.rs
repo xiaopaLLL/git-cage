@@ -127,7 +127,7 @@ mod tests {
                 },
             )
         };
-        let mut manager = TaskManager::new(mpsc::channel().0);
+        let mut manager = TaskManager::new();
         let mut state = AppState::new(SandboxTier::Disabled);
         add("beta")?;
         add("gamma")?;

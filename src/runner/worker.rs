@@ -5,7 +5,7 @@ use crate::{
     event::TaskId,
     git::{self, worktree},
     observer::verifier::{run_until_cancelled, DEFAULT_VERIFY_TIMEOUT},
-    runner::{pty_worker::PtySpawnConfig, spawn_sandboxed_worker},
+    runner::{guard::spawn_sandboxed_worker, pty_worker::PtySpawnConfig},
     sandbox::{create_driver, SandboxPolicy},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -176,6 +176,7 @@ fn worker_signals() -> Result<Arc<AtomicBool>> {
     Ok(Arc::new(AtomicBool::new(false)))
 }
 
+#[doc(hidden)]
 pub fn run_worker_command(args: &[OsString]) -> Result<()> {
     let terminate = worker_signals()?;
     let mut handshake_ok = false;

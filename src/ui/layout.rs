@@ -71,11 +71,7 @@ fn task_item(task: &ManagedTask) -> ListItem<'_> {
         Line::from(vec![
             status.bold(),
             format!(" {} ", task.id).bold(),
-            if task.status == TaskStatus::Idle || !task.has_run_timing() {
-                "-".gray()
-            } else {
-                format!("{}s", task.elapsed().as_secs()).into()
-            },
+            "-".gray(),
         ]),
         Line::from(vec![
             if task.has_conflict {

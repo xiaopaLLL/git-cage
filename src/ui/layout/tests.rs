@@ -30,7 +30,7 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
     writer.write_all(b"\x1b[31mreplayed\x1b[0m")?;
     drop(writer);
     let (tx, rx) = mpsc::channel();
-    let mut manager = TaskManager::new(tx.clone());
+    let mut manager = TaskManager::new();
     let tailer = crate::ui::tailer::LogTailer::start(ctx, 100, tx)?;
     tailer.select("saved", 26, 68);
     rx.recv_timeout(std::time::Duration::from_secs(5))?;
@@ -122,12 +122,9 @@ fn dashboard_renders_tasks_and_parsed_output() -> Result<()> {
     };
     manager.apply_conflict_snapshot(&snapshot);
     state.apply_conflict_snapshot(&snapshot);
-    manager.apply_verify_finished(
-        "live",
-        VerifyOutcome::Passed {
-            summary: "done".into(),
-        },
-    );
+    manager.get_mut("live").unwrap().verify = Some(VerifyOutcome::Passed {
+        summary: "done".into(),
+    });
     assert_eq!(terminal_pane_inner_size(Rect::new(0, 0, 100, 30)), (26, 68));
     assert_eq!(terminal_pane_inner_size(Rect::default()), (1, 1));
     assert_eq!(
@@ -375,13 +372,10 @@ fn verify_modal_shows_failure_and_preserves_selection() -> Result<()> {
         state.status_message.as_deref(),
         Some("No verify output for selected task")
     );
-    manager.apply_verify_finished(
-        "live",
-        VerifyOutcome::Failed {
-            exit_code: 7,
-            output: "first line\nboom-log".into(),
-        },
-    );
+    manager.get_mut("live").unwrap().verify = Some(VerifyOutcome::Failed {
+        exit_code: 7,
+        output: "first line\nboom-log".into(),
+    });
     let snapshot = ConflictSnapshot {
         conflicts: [("shared.txt".into(), vec!["live".into(), "idle".into()])].into(),
         changed_counts: [("live".into(), 1)].into(),

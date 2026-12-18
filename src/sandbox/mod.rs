@@ -304,6 +304,7 @@ pub fn detect_host_tier() -> SandboxTier {
     create_driver(false).tier()
 }
 
+#[doc(hidden)]
 pub fn run_sandbox_exec_trampoline(args: &[OsString]) -> Result<()> {
     #[cfg(target_os = "linux")]
     {

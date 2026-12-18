@@ -4,9 +4,21 @@ mod logs;
 mod store;
 
 pub use accept::{accept_worktree, AcceptReport};
-pub use locks::*;
-pub use logs::*;
-pub use store::*;
+use locks::cleanup_control_files;
+pub(crate) use locks::{
+    acquire_launch_lease, acquire_worker_lease, lock_lifecycle, lock_path, lock_port_allocation,
+    locks_dir,
+};
+pub use locks::{
+    acquire_task_lease, create_stop_sentinel, ensure_task_idle, is_task_active, lock_accept,
+    remove_stop_sentinel, stop_path, stop_sentinel_exists, worker_job_path, TaskLease,
+};
+pub use logs::{log_path, open_log_writer, read_log, TaskLogWriter};
+pub use store::{
+    list_metadata, load_metadata, mark_task_started, record_task_killed, record_task_running_exit,
+    record_task_verify, save_metadata, WorktreeMetadata, WorktreeRecord,
+};
+use store::{metadata_files, metadata_path};
 
 use super::{
     canonicalize_path, check_directory, current_branch, diff::status_porcelain, git_output,
