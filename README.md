@@ -18,7 +18,7 @@ Dispatch `codex`, `claude`, `aider`, `dsh`, `gemini`, `opencode`, or any custom 
 
 ![git-cage live demo: running codex and claude in parallel worktrees with Landlock sandbox, conflict radar, auto-verification, diff view, and one-key squash merge](assets/demo.gif)
 
-<sub>Real terminal capture of parallel <code>codex</code> and <code>claude</code> runs with Landlock write fencing, Conflict Radar, <code>--verify "cargo test --lib"</code>, Diff view, and one-key squash merge (v0.3.0 command: <code>cage run -a codex,claude -p "Add TTL expiration" --verify "cargo test --lib" --ui</code>).</sub>
+<sub>Real terminal capture of parallel <code>codex</code> and <code>claude</code> runs with Landlock write fencing, Conflict Radar, <code>--verify "cargo test --lib"</code>, Diff view, and one-key squash merge (<code>cage run -a codex,claude -p "Add TTL expiration" --verify "cargo test --lib" --ui</code>).</sub>
 
 </div>
 
@@ -31,10 +31,10 @@ Running multiple coding agents on the same repository usually forces a bad trade
 `git-cage` is a **single synchronous, multithreaded Rust binary** built directly on native `git worktree`, detached background workers, and OS-level sandboxing:
 
 - **Zero-config host CLI reuse** — Cage probes six built-in non-interactive adapters on your `PATH` and reuses their existing logins. Cage requires no API keys and sends no telemetry. Configure other CLIs in `.cage.toml` or pass any raw command after `--`.
-- **Detached background workers (no daemon)** — `cage run` creates/reuses isolated worktrees (`.cage/worktrees/<id>`, branch `cage/<id>`, unique `CAGE_PORT`), spawns detached `__worker` processes with one-way output PTYs, and returns your shell immediately. Append `.cage/` to `.git/info/exclude` once and **never touch `.gitignore`**.
-- **OS-level filesystem write fence** — Uses Linux **Landlock** and macOS **Seatbelt** to block accidental writes to your main checkout, host paths outside the allowlist, and shared Git refs like `main` and tags (Windows provides Win32 Job Object process-tree cleanup).
-- **One unified `cage run` for single, multi-agent, and follow-up runs** — Run one agent, race multiple agents with `-a codex,claude` (or `-a claude,claude`) with auto-deduplicated task IDs, continue any task with `-r <id>`, block in CI/scripts with `--wait`, or jump straight into `--ui`.
-- **Unified repo-wide `cage ui` workbench** — Observes every task across all terminals in real time (`RUN` / `VER` / `OK` / `ERR` / `KILL` / `IDLE`), tails logs incrementally at the real pane dimensions, runs live Conflict Radar, dispatches follow-up prompts (`r`), stops active tasks (`x`), previews colored diffs (`d`) and verification logs (`v`), and merges or squashes (`m`) cleanly—while `q` / `Ctrl+C` exits safely without stopping background workers.
+- **Detached background workers (no daemon)** — `cage run` creates/reuses isolated worktrees (`.cage/worktrees/<id>`, branch `cage/<id>/work`, unique `CAGE_PORT`, private `.cage/tmp/<id>`), spawns detached `__worker` processes with one-way output PTYs, and returns your shell immediately. Appends `.cage/` to `.git/info/exclude` once and **never touches `.gitignore`**.
+- **OS-level filesystem write fence** — Uses Linux **Landlock** and macOS **Seatbelt** to block accidental writes to your main checkout, host paths outside the allowlist, global `/tmp`, parallel tasks' branches, and shared Git refs like `main` and tags—and sandboxes `--verify` commands by default (Windows provides Win32 Job Object process-tree cleanup plus `.cmd`/`.bat` shim unwrapping).
+- **One unified `cage run` for single, multi-agent, and follow-up runs** — Run one agent, race multiple agents with `-a codex,claude` (or `-a claude,claude`) with auto-deduplicated task IDs, pass prompts via `-p`, `--prompt-file`, or stdin (`-`), continue any task with `-r <id>`, emit machine-readable JSON with `--json`, block in CI/scripts with `--wait`, or jump straight into `--ui`.
+- **Unified repo-wide `cage ui` workbench** — Observes every task across all terminals in real time (`RUN` / `VER` / `OK` / `ERR` / `KILL` / `IDLE`) with live elapsed timers and error banners, tails logs incrementally at the real pane dimensions, runs live Conflict Radar, dispatches follow-up prompts (`r`), stops active tasks (`x`), previews colored diffs (`d`) and verification logs (`v`), and merges or squashes (`m`) cleanly—while `q` / `Ctrl+C` exits safely without stopping background workers.
 
 ### How it compares
 
@@ -69,7 +69,29 @@ Running multiple coding agents on the same repository usually forces a bad trade
 
 ## Installation
 
-### Pre-built binaries (recommended)
+### One-line install (recommended)
+
+**Linux / macOS:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex
+```
+
+Both scripts verify the release archive's SHA-256 checksum, install `cage` (and add it to your User `PATH` on Windows), and guide you to run `cage doctor`. Override the target version or directory with `CAGE_VERSION` / `CAGE_INSTALL_DIR`.
+
+### `cargo-binstall`
+
+```sh
+cargo binstall git-cage
+```
+
+### Pre-built binaries
 
 Download the archive and SHA-256 checksum for your platform from the [GitHub Releases](https://github.com/xiaopaLLL/git-cage/releases) page:
 
@@ -83,7 +105,7 @@ Extract `cage` (`cage.exe` on Windows) to a directory on your `PATH`.
 ### Install with Cargo (Rust 1.89+)
 
 ```sh
-cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.0 --locked
+cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.1 --locked
 ```
 
 ### Build from source
@@ -160,13 +182,13 @@ Use `cage --version` (`-V`), `cage help <command>`, or `cage <command> --help` (
 
 | Command | Arguments and options | Behavior |
 | --- | --- | --- |
-| `doctor` | — | Check Git, agents, editors, and the host sandbox tier. |
+| `doctor` | — | Check Git, agents, editors, host sandbox tier, and print tailored `Next Steps` guidance. |
 | `init` | `--write-config` | Prepare `.cage/`. With `--write-config`, creates a default `.cage.toml` if absent. |
-| `spawn <name>` | `--base <ref>` | Create and hydrate a worktree from `HEAD` or `<ref>` without launching a worker. |
-| `run` | `-a, --agent <a,b>`, `-p, --prompt <text>`, `-r, --resume <id>`, `--name <id>`, `--base <ref>`, `--verify <cmd>`, `--verify-timeout <SECONDS>`, `--wait`, `--ui`, `--no-sandbox`, `--unsafe-auto-approve`, `-- <cmd...>` | Start detached background worker(s) or continue an existing task with `-r <id>`. Default returns immediately after printing launched task IDs. `--wait` blocks and streams (or prints a multi-agent summary table); `--ui` opens `cage ui` focused on the first launched task. |
+| `spawn <name>` | `--base <ref>` | Create and hydrate a worktree on `cage/<id>/work` from `HEAD` or `<ref>` without launching a worker. |
+| `run` | `-a, --agent <a,b>`, `-p, --prompt <text>`, `--prompt-file <PATH>`, `-r, --resume <id>`, `--name <id>`, `--base <ref>`, `--verify <cmd>`, `--verify-timeout <SECONDS>`, `--wait`, `--ui`, `--json`, `--no-sandbox`, `--unsafe-verify`, `--unsafe-auto-approve`, `-- <cmd...>` | Start detached background worker(s) or continue an existing task with `-r <id>`. Pass `-` to `-p` or `--prompt-file` to read UTF-8 from stdin (conflicts with `--ui`). Default returns immediately after printing launched task IDs; `--json` prints launched metadata JSON (`id`, `agent`, `branch`, `path`, `port`, `log_path`); `--wait` blocks and streams (or prints a multi-agent summary table); `--ui` opens `cage ui` focused on the first launched task. |
 | `stop` | `<id>` \| `--all` | Stop one active background task or every active task in the repository via cross-platform stop sentinels. |
-| `ui` | `--no-sandbox`, `--unsafe-auto-approve` | Open the unified repo-wide live workbench for all tasks. Options apply when dispatching follow-up prompts (`r`). |
-| `list` | `--json` | Show task IDs, agents, state (`ACTIVE`, `EXITED(code)`, `KILLED`, `IDLE`), branches, ports, verification results, and change counts as a table or JSON. |
+| `ui` | `--no-sandbox`, `--unsafe-verify`, `--unsafe-auto-approve` | Open the unified repo-wide live workbench for all tasks. Options apply when dispatching follow-up prompts (`r`). |
+| `list` | `--json` | Show task IDs, agents, state (`ACTIVE`, `VERIFYING`, `EXITED(code)`, `ERROR`, `KILLED`, `IDLE`), branches, ports, verification results, duration, change counts, and `last_error` as a table or JSON (`started_at_ms`, `finished_at_ms`, `duration_ms`, `last_error`). |
 | `diff <id>` | `--stat` | Show changes since the task's base commit. Use `--stat` for just statistics and untracked paths. |
 | `logs <id>` | `--tail <LINES>`, `-f, --follow` | Print saved terminal output (optionally last `N` lines), or follow a running task's log until it finishes. |
 | `open <id>` | `--with <editor>` | Launch the specified editor or auto-detect `cursor`, `code`, then `zed`. |
@@ -178,13 +200,14 @@ Use `cage --version` (`-V`), `cage help <command>`, or `cage <command> --help` (
 - **Task ID naming & auto-deduplication:** IDs are lowercased and keep ASCII letters, digits, `-`, and `_` (empty IDs become `task`; Windows reserved device names get a `task-` prefix).
   - **Single task:** uses `--name <id>` (errors if `<id>` already exists and tells you to use `cage run -r <id> ...`) or `run-<Unix ms>` (auto-deduplicated on collision).
   - **Multi-agent (`-a codex,claude` or `-a claude,claude`):** uses `<prefix>-<agent>` when an agent appears once, or `<prefix>-<agent>-1`, `<prefix>-<agent>-2`, ... when repeated or colliding, where `<prefix>` is `--name` or `run-<Unix ms>`.
+- **Branch naming & legacy compatibility:** New tasks are created on `cage/<id>/work` so OS sandboxes can restrict writes to `.git/refs/heads/cage/<id>/` and `.git/logs/refs/heads/cage/<id>/` without exposing sibling tasks' branches. Existing repositories with legacy `cage/<id>` branches remain fully compatible with `accept`, `clean`, `resume`, and discovery.
 - **Smart resume (`-r <id>`):** `-r` is mutually exclusive with `--name`, `--base`, and multi-agent lists. Cage calls `adapter.resume_command` **only** when continuing the **same adapter** on a task that has already run; if you switch adapters (`-r docs -a claude`) or target an unrun `cage spawn` worktree, Cage cleanly starts with `adapter.build_command`.
 - **Persisted verification config:** `verify` command and timeout are stored in `.cage/meta/<id>.json` and inherited automatically on `cage run -r <id>` and dashboard `r` unless overridden via `--verify` / `--verify-timeout`.
 - **Waiting in scripts & CI (`--wait`):** For a single task, `--wait` streams the log live to stdout and exits `0` only if the task exits `0` (not stopped) and passes verification (if configured). For multi-agent runs, `--wait` prints a summary table and exits `0` if at least one contender exits `0` and passes verification.
 
 ### Built-in non-interactive adapters
 
-`git-cage` is strictly a **non-interactive** orchestrator—native agent TUIs are never launched inside `cage`. Every built-in and custom adapter requires a non-empty `-p / --prompt` (raw `-- <cmd...>` passthrough is exempt).
+`git-cage` is strictly a **non-interactive** orchestrator—native agent TUIs are never launched inside `cage`. Every built-in and custom adapter requires a non-empty `-p / --prompt` or `--prompt-file` (pass `-` to read from stdin; raw `-- <cmd...>` passthrough is exempt). On Windows, npm/pnpm/yarn `.cmd` shims (e.g., `codex.cmd`, `claude.cmd`, `gemini.cmd`, `dsh.cmd`, `opencode.cmd`) are unwrapped to invoke `node.exe` or the target `.exe` directly, while generic `.cmd`/`.bat` scripts are validated and escaped against BatBadBut injection.
 
 | Adapter | Run invocation | Auto-approval flag | Resume invocation (`-r` with same adapter) |
 | --- | --- | --- | --- |
@@ -251,6 +274,8 @@ extra_rw_paths = []
 [verify]
 command = "cargo test"
 timeout_secs = 300
+sandbox = true
+extra_rw_paths = []
 
 [adapters.local]
 program = "my-agent"
@@ -262,8 +287,8 @@ rw_config_dirs = []
 ```
 
 - **Hydration is opt-in.** Both lists default to `[]`. Add repository-relative paths to `copy` for task-local copies or `symlink` for shared read-only assets. Under Landlock, external symlink targets remain read-only unless explicitly allowed. For Rust repos, keep a per-worktree build directory or point `CARGO_TARGET_DIR` to a writable task-local path.
-- **Verification is optional.** Omit `[verify]` to skip automatic checks. Legacy top-level `verify = "cargo test"` is still supported (300 s timeout). After a zero exit code, the background worker runs the command in the task directory via `sh -c` (or `cmd /C` on Windows) outside the agent sandbox.
-- **Local terminal logs** keep the newest `max_log_bytes` per task (4 MiB by default) in `.cage/logs/<id>.log` with Unix permissions `0600`. Resumed runs append directly without synthetic separators. `cage ui` and `cage logs -f` tail logs incrementally and handle `max_log_bytes` rollover cleanly.
+- **Verification is optional and sandboxed by default.** Omit `[verify]` to skip automatic checks. Legacy top-level `verify = "cargo test"` is still supported (300 s timeout, `sandbox = true`). After a zero exit code, the background worker runs the command in the task directory via `sh -c` (or `cmd /C` on Windows). When `sandbox = true` and the host is at the `OS Filesystem` tier, `--verify` runs inside a write fence allowing only the worktree, private `.cage/tmp/<id>`, `[verify].extra_rw_paths`, and standard toolchain caches (`~/.cargo`, Go/npm/yarn/pnpm/pip/uv caches). Set `[verify].sandbox = false` or pass `--unsafe-verify` to disable verification sandboxing.
+- **Local terminal logs** keep the newest `max_log_bytes` per task (4 MiB by default) in `.cage/logs/<id>.log` with Unix permissions `0600`, using amortized `O(N)` high-watermark compaction (shrinking to `max_log_bytes / 2` on overflow). Resumed runs append directly without synthetic separators. `cage ui` and `cage logs -f` tail logs incrementally and handle rollover cleanly.
 - **Privacy** — Raw terminal output may contain sensitive text. Set `persist_logs = false` before running a task to disable new logs. Exit codes, killed state, and verification results still persist. Removing a task with `clean` or `accept` deletes its log and metadata.
 - **Non-interactive auto-approve guard (`sandbox.allow_unsafe_auto_approve`):** Because workers run non-interactively in the background, built-in and custom agent adapters require auto-approval so they do not stall on permission prompts. Under `OS Filesystem` sandboxing (Linux Landlock / macOS Seatbelt), auto-approval is enabled automatically. On `Process Tree Only` hosts (such as Windows) or when sandboxing is disabled (`--no-sandbox` / `sandbox.disable = true`), Cage refuses to launch agent adapters unless you pass `--unsafe-auto-approve` or explicitly set `sandbox.allow_unsafe_auto_approve = true` in `.cage.toml`. Generic `-- <cmd...>` commands are unaffected.
 - **Write allowlist extensions:** `extra_rw_paths` accepts absolute or repository-relative paths; per-adapter `rw_config_dirs` requires absolute or `~/` paths (relative paths are rejected to prevent accidental writes inside the main checkout).
@@ -311,18 +336,18 @@ flowchart LR
 ## Sandbox tiers & security threat model
 
 > [!IMPORTANT]
-> **Use trusted repositories and trusted prompts only.** The OS Filesystem tier provides a **Write Fence** against accidental agent writes—it **does not isolate host filesystem reads or network egress**. Process Tree Only and Disabled provide no filesystem write fence, and `--verify` commands run outside the agent sandbox. Do not use `git-cage` to run untrusted/malicious code or adversarial prompts.
+> **Use trusted repositories and trusted prompts only.** The OS Filesystem tier provides a **Write Fence** against accidental agent and verification writes—it **does not isolate host filesystem reads or network egress**. Process Tree Only and Disabled provide no filesystem write fence (and `--unsafe-verify` / `[verify].sandbox = false` disables verification write fencing). Do not use `git-cage` to run untrusted/malicious code or adversarial prompts.
 
 Run `cage doctor` to inspect your host's active tier:
 
 | Platform or setting | Tier | Isolation & cleanup behavior |
 | --- | --- | --- |
 | **Linux** | OS Filesystem | Re-executes itself as `__sandbox-exec`, applies kernel Landlock rules (`/` read/execute; main checkout write-denied except narrow grants below), and `exec`s the child. Cleanup walks descendants via `/proc` and signals the process group. Falls back to Process Tree Only if Landlock is unavailable. |
-| **macOS** | OS Filesystem | Runs `/usr/bin/sandbox-exec` with a dynamically generated Seatbelt `.sb` profile paired by exact wrapped path. The RAII guard deletes its profile and terminates the process group. Falls back to Process Tree Only if unavailable. |
+| **macOS** | OS Filesystem | Runs `/usr/bin/sandbox-exec` with a dynamically generated Seatbelt `.sb` profile stored under `.cage/tmp/` (mode `0600`) and paired by exact wrapped path. The RAII guard deletes its profile and terminates the process group. Falls back to Process Tree Only if unavailable. |
 | **Windows** | Process Tree Only | Spawns detached `__worker` processes (`CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`) and assigns child processes to an anonymous Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, terminating the entire process tree on close so open handles don't block `git worktree remove`. No filesystem write fence. |
 | `--no-sandbox` or `sandbox.disable = true` | Disabled | Skips the OS filesystem write fence while keeping the process-tree guard for clean shutdown and `cage stop` teardown. |
 
-**Default write allowlist (OS Filesystem tier):** the task worktree, temporary directories (e.g., `/tmp`), selected adapter config dirs, configured `extra_rw_paths`, required devices, shared Git objects, the task's Git worktree metadata, and the `refs/heads/cage/` + `logs/refs/heads/cage/` namespaces (protecting `main` and tags; tasks can still write within the `cage/` ref namespace). Any grant that would expose the entire main checkout is skipped.
+**Default write allowlist (OS Filesystem tier):** the task worktree, the task's private temporary directory `.cage/tmp/<id>` (Unix `0700`, injected via `TMPDIR` / `TEMP` & `TMP`; global `/tmp` and `/private/tmp` are **not** granted), selected adapter config dirs (for agent runs only; verification gets standard toolchain caches instead), configured `extra_rw_paths`, required devices, shared Git objects, the task's Git worktree metadata, and only that task's own `refs/heads/cage/<id>` + `logs/refs/heads/cage/<id>` directories (blocking writes to `main`, tags, sibling tasks' branches, `.git/HEAD`, `.git/config`, `.git/hooks`, and `.git/packed-refs`). Any grant that would expose the entire main checkout is skipped.
 
 **Auto-approval policy:** Enabled automatically in the OS Filesystem tier (for Codex, Cage supplies the write fence while the adapter bypasses Codex's internal sandbox and prompts). In Process Tree Only or Disabled tiers, agent launches require explicit `--unsafe-auto-approve` or `sandbox.allow_unsafe_auto_approve = true` in `.cage.toml` so non-interactive background workers never hang on interactive confirmations; generic `-- <cmd...>` commands are unaffected.
 
@@ -333,12 +358,12 @@ Run `cage doctor` to inspect your host's active tier:
 - `git-cage` focuses exclusively on non-interactive streaming agent runs and does not host interactive native Agent TUIs or keyboard attachment.
 - On Unix without cgroups, a grandchild process that calls `setsid()` to leave its process group and outlives a parent that exits normally may escape cleanup.
 - On Windows, a brief window exists between process creation and Job Object assignment (fast-exiting commands during this window are handled cleanly without spurious errors).
-- Narrow write grants for `.git/refs/heads/cage` target Git's standard `files` ref backend; the `reftable` ref backend is not specifically supported yet.
+- Narrow write grants for `.git/refs/heads/cage/<id>` target Git's standard `files` ref backend; the `reftable` ref backend is not specifically supported yet.
 
 ---
 
 ## Contributing & License
 
-Issues and pull requests are welcome! See [AGENTS.md](AGENTS.md) for architecture boundaries, engineering constraints, and required pre-commit checks (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`).
+Issues and pull requests are welcome! See [AGENTS.md](AGENTS.md) for architecture boundaries, engineering constraints, and required pre-commit checks (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used`, `cargo test`).
 
 Released under the [MIT License](LICENSE).

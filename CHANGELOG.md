@@ -5,6 +5,39 @@ All notable changes to `git-cage` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-19
+
+Cross-platform stability (especially Windows), deepened OS sandbox fencing, `O(N)` log compaction, Skill-friendly JSON/prompt/timing ergonomics, and one-line installers.
+
+### Added
+
+- **Sandboxed `--verify` by default**: Extended `[verify]` in `.cage.toml` with `sandbox = true` and `extra_rw_paths = []`, plus `--unsafe-verify` on `cage run` and `cage ui`. On `OS Filesystem` hosts (Linux Landlock / macOS Seatbelt), verification commands run inside a write fence allowing only the worktree, private `.cage/tmp/<id>`, `verify.extra_rw_paths`, and standard toolchain cache dirs (with actionable hints on permission errors).
+- **Per-task private temp dirs (`.cage/tmp/<id>`)**: Created with mode `0700` on Unix and injected via `TMPDIR` (Unix) / `TEMP` & `TMP` (Windows). Consolidated macOS Seatbelt `.sb` profiles inside `.cage/tmp/` with exit cleanup and orphan sweeping.
+- **Worker `last_error` observability**: Added `last_error: Option<String>` (`#[serde(default)]`) to `WorktreeRecord`. Post-handshake `__worker` errors and panics (`catch_unwind`) are sanitized and persisted atomically, taking precedence over exit code 0 and surfaced in `cage run --wait`, `cage list [--json]`, and `cage ui` (`ERR` badge and bottom error banner).
+- **Prompt file & stdin input**: Added `--prompt-file <PATH>` and `-` support for `-p -` / `--prompt-file -` (rejects empty/whitespace-only, NUL bytes, and stdin combined with `--ui`).
+- **Cross-process task timing & `cage run --json`**: Persisted `started_at_ms` / `finished_at_ms` in `WorktreeRecord`; added live ticking durations in `cage ui`, a `DURATION` column in `cage list`, `started_at_ms` / `finished_at_ms` / `duration_ms` / `last_error` in `cage list --json`, and `cage run --json` (mutually exclusive with `--wait` / `--ui`).
+- **Windows `.cmd`/`.bat` shim unwrapping & BatBadBut defense (`src/adapter/resolve.rs`)**: Resolves npm/pnpm/yarn `.cmd` shims to direct `node.exe` / `.exe` execution bypassing `cmd.exe`, and safely escapes/validates generic `.cmd`/`.bat` scripts under `cmd.exe /d /s /c if 1==1`.
+- **One-line installers, `cargo-binstall` metadata & `cage doctor` guidance**: Added `install.sh` (POSIX `sh` + SHA-256 verification), `install.ps1` (PowerShell + SHA-256 verification + idempotent User `PATH` update), `[package.metadata.binstall]` in `Cargo.toml`, and tailored `Next Steps` guidance in `cage doctor`.
+
+### Changed
+
+- **Task branch namespace upgraded to `cage/<id>/work` (backward compatible)**: Landlock and Seatbelt now allow writes only to `.git/refs/heads/cage/<id>` and `.git/logs/refs/heads/cage/<id>` instead of the entire `cage/` directory, blocking cross-task branch tampering while keeping `accept`, `clean`, `resume`, and discovery backward compatible with legacy `cage/<id>` branches.
+- **Amortized `O(N)` log compaction**: `TaskLogWriter` now uses single-file high-watermark compaction (shrinking to `max_log_bytes / 2` on overflow) instead of shifting the full file on every write.
+- **Slimmed crate library surface & event bus**: Marked CLI and internal subprocess entrypoints `#[doc(hidden)]`, narrowed internal module visibility, unified `prepare_adapter_command`, reused `worktree::lock_path` in `cage stop`, and lifted file-level `#![cfg(unix)]` from `tests/v030_flows.rs` using shared `tests/common/` helpers.
+
+### Fixed
+
+- **Empty merge-conflict errors**: `git_output` now includes both `stderr` and `stdout` on failure so `git merge` / `--squash` conflicts report `CONFLICT` and affected filenames clearly.
+- **Windows PTY & lock stability**: Added a 2 s bounded post-exit reader-drain timeout in `PtyWorker`, terminated `SandboxGuard` immediately on child exit before draining, added bounded retries for transient Windows sharing/access errors on metadata rename, lock probes, and cleanup, tightened `WindowsJobGuard` fast-exit detection (`ERROR_INVALID_PARAMETER` only at `OpenProcess`), and added ConPTY DSR responses and cross-platform shells to `Dashboard` tests.
+- **macOS Seatbelt isolation & cleanup**: Removed `/private/tmp`, moved `.sb` files from `.git/` into `.cage/tmp/`, and keyed profile names/validation on `effective_task_id`.
+- **Sandbox & compatibility hardening**: Blocked implicit verification cache grants inside the main checkout, refused symlinked `.cage/` dirs and metadata referencing another task's branch, fixed repetitive-output rollover detection in `LogTracker`, bounded verifier output draining, stopped `scroll_parser` from dropping keypresses under `try_lock()`, and fixed single-entry `PATH` concatenation in `install.ps1`.
+
+### Removed
+
+- Removed dead in-process `TaskManager` execution path (`TaskSpec`, `spawn_task`, `spawn_sandboxed_task`, `apply_process_exited`, `apply_verify_finished`, `resize_all`, `terminate_all`, `VerifyHandle`, `spawn_verify`).
+- Removed unused `AppEvent::ProcessExited` and `AppEvent::VerifyFinished` variants.
+- Removed unconditional global `/tmp` and `/private/tmp` write grants from OS sandboxes.
+
 ## [0.3.0] - 2026-12-18
 
 Architectural convergence toward non-interactive streaming automation, detached background workers, unified `cage run` / `cage ui` workflows, and multi-terminal concurrency hardening.
@@ -93,6 +126,7 @@ Initial open-source release of `git-cage` (`cage`) — a zero-config, Docker-fre
   - Cross-platform CI (Linux, macOS, Windows + MSRV Rust 1.89) and 4-target GitHub Release workflow with SHA-256 checksums.
   - Bilingual documentation (`README.md` / `README_ZH.md`) with live TUI demo assets.
 
+[0.3.1]: https://github.com/xiaopaLLL/git-cage/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/xiaopaLLL/git-cage/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xiaopaLLL/git-cage/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xiaopaLLL/git-cage/releases/tag/v0.1.0

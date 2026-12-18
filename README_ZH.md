@@ -18,7 +18,7 @@
 
 ![git-cage 实机演示：在 Linux Landlock 沙箱下并行运行 codex 与 claude、触发冲突雷达、自动跑测试验收、查看 Diff 并一键压缩合并](assets/demo.gif)
 
-<sub>Linux Landlock 环境下并行运行 <code>codex</code> 与 <code>claude</code>、触发冲突雷达、执行 <code>--verify "cargo test --lib"</code>、审查 Diff 并一键压缩合并的实机录制（v0.3.0 命令：<code>cage run -a codex,claude -p "Add TTL expiration" --verify "cargo test --lib" --ui</code>）。</sub>
+<sub>Linux Landlock 环境下并行运行 <code>codex</code> 与 <code>claude</code>、触发冲突雷达、执行 <code>--verify "cargo test --lib"</code>、审查 Diff 并一键压缩合并的实机录制（<code>cage run -a codex,claude -p "Add TTL expiration" --verify "cargo test --lib" --ui</code>）。</sub>
 
 </div>
 
@@ -31,10 +31,10 @@
 `git-cage` 是一个**纯同步、多线程的 Rust 单文件程序**，直接基于原生 `git worktree`、独立后台 Worker 和操作系统级轻量沙箱构建：
 
 - **零配置复用宿主 CLI** — Cage 自动发现 `PATH` 中的六种内置非交互助手并沿用本机登录态，无需向 Cage 提供 API 密钥，零遥测。也可在 `.cage.toml` 中自定义适配器，或通过 `--` 透传任意命令。
-- **独立后台 Worker（免常驻 Daemon）** — `cage run` 创建或复用隔离工作树（`.cage/worktrees/<id>`、独立分支 `cage/<id>`、不冲突的 `CAGE_PORT`），拉起脱离父终端的 `__worker` 子进程（使用单向只读输出 PTY 实时刷盘日志）后立即归还命令行。Cage 只向 `.git/info/exclude` 幂等追加一次 `.cage/`，**绝不污染 `.gitignore`**。
-- **OS 级文件系统写入围栏** — 在 Linux 使用内核 **Landlock**、在 macOS 使用 **Seatbelt** 阻止助手误改主工作区、白名单外宿主路径以及 `main`/标签等共享 Git 引用（Windows 通过 Win32 Job Object 保证进程树完整回收）。
-- **统一 `cage run` 覆盖单任务、多助手并发与 `-r` 续跑** — 单任务运行、逗号分隔 `-a codex,claude`（或 `-a claude,claude`）并发对比并自动去重命名、`-r <id>` 原地续跑、脚本/CI 使用 `--wait` 阻塞等待、交互观察直达 `--ui`。
-- **全仓库统一 `cage ui` 实时工作台** — 跨终端实时同步仓库内全部任务状态（`RUN` / `VER` / `OK` / `ERR` / `KILL` / `IDLE`），按真实窗格尺寸增量 Tail 日志，实时刷新冲突雷达，支持按 `r` 弹窗追问、按 `x` 停止任务、按 `d` 看彩色 Diff、按 `v` 看验证日志、按 `m` 一键合并/压缩合并；按 `q` / `Ctrl+C` 随时安全退出工作台，绝不中断后台正在运行的任务。
+- **独立后台 Worker（免常驻 Daemon）** — `cage run` 创建或复用隔离工作树（`.cage/worktrees/<id>`、独立分支 `cage/<id>/work`、不冲突的 `CAGE_PORT`、私有临时目录 `.cage/tmp/<id>`），拉起脱离父终端的 `__worker` 子进程（使用单向只读输出 PTY 实时刷盘日志）后立即归还命令行。Cage 只向 `.git/info/exclude` 幂等追加一次 `.cage/`，**绝不污染 `.gitignore`**。
+- **OS 级文件系统写入围栏** — 在 Linux 使用内核 **Landlock**、在 macOS 使用 **Seatbelt** 阻止助手误改主工作区、白名单外宿主路径、全局 `/tmp`、其他并行任务的分支以及 `main`/标签等共享 Git 引用——并默认对 `--verify` 同样施加写围栏（Windows 通过 Win32 Job Object 保证进程树完整回收，并自动解包 `.cmd`/`.bat` npm shim）。
+- **统一 `cage run` 覆盖单任务、多助手并发与 `-r` 续跑** — 单任务运行、逗号分隔 `-a codex,claude`（或 `-a claude,claude`）并发对比并自动去重命名、支持 `-p` / `--prompt-file` / stdin（`-`）传入提示词、`-r <id>` 原地续跑、`--json` 输出机器可读元数据、脚本/CI 使用 `--wait` 阻塞等待、交互观察直达 `--ui`。
+- **全仓库统一 `cage ui` 实时工作台** — 跨终端实时同步仓库内全部任务状态（`RUN` / `VER` / `OK` / `ERR` / `KILL` / `IDLE`），实时跳秒显示耗时并醒目展示 `last_error`，按真实窗格尺寸增量 Tail 日志，实时刷新冲突雷达，支持按 `r` 弹窗追问、按 `x` 停止任务、按 `d` 看彩色 Diff、按 `v` 看验证日志、按 `m` 一键合并/压缩合并；按 `q` / `Ctrl+C` 随时安全退出工作台，绝不中断后台正在运行的任务。
 
 ### 方案对比
 
@@ -69,7 +69,29 @@
 
 ## 安装
 
-### 下载预编译二进制（推荐）
+### 一键安装（推荐）
+
+**Linux / macOS：**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh | sh
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex
+```
+
+两个脚本均会自动校验 Release 压缩包的 SHA-256 校验和，安装 `cage`（Windows 上自动配置用户 `PATH`）并引导执行 `cage doctor`。可通过 `CAGE_VERSION` 与 `CAGE_INSTALL_DIR` 自定义版本与安装目录。
+
+### 通过 `cargo-binstall` 安装
+
+```sh
+cargo binstall git-cage
+```
+
+### 下载预编译二进制
 
 前往 [GitHub Releases](https://github.com/xiaopaLLL/git-cage/releases) 下载对应平台的压缩包与 SHA-256 校验文件：
 
@@ -83,7 +105,7 @@
 ### 通过 Cargo 安装（需 Rust 1.89+）
 
 ```sh
-cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.0 --locked
+cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.1 --locked
 ```
 
 ### 从源码构建
@@ -160,13 +182,13 @@ cage run -r docs -p "为每个公共方法添加示例"
 
 | 命令 | 参数与选项 | 行为 |
 | --- | --- | --- |
-| `doctor` | — | 检测 Git、宿主助手、桌面编辑器与当前系统的沙箱级别。 |
+| `doctor` | — | 检测 Git、宿主助手、桌面编辑器、宿主沙箱级别，并输出针对当前平台的 `Next Steps` 引导。 |
 | `init` | `--write-config` | 准备 `.cage/`；传入 `--write-config` 时仅在 `.cage.toml` 不存在时写入默认配置。 |
-| `spawn <name>` | `--base <ref>` | 从 `HEAD` 或指定提交创建工作树并准备环境，不启动后台 Worker。 |
-| `run` | `-a, --agent <a,b>`、`-p, --prompt <text>`、`-r, --resume <id>`、`--name <id>`、`--base <ref>`、`--verify <cmd>`、`--verify-timeout <SECONDS>`、`--wait`、`--ui`、`--no-sandbox`、`--unsafe-auto-approve`、`-- <cmd...>` | 启动独立后台任务或通过 `-r <id>` 续跑已有任务。默认打印启动的任务 ID 后立即返回终端；`--wait` 阻塞等待完成（单任务实时流式输出，多任务打印汇总表）；`--ui` 打开统一工作台并聚焦首个启动的任务。 |
+| `spawn <name>` | `--base <ref>` | 在 `cage/<id>/work` 分支上从 `HEAD` 或指定提交创建工作树并准备环境，不启动后台 Worker。 |
+| `run` | `-a, --agent <a,b>`、`-p, --prompt <text>`、`--prompt-file <PATH>`、`-r, --resume <id>`、`--name <id>`、`--base <ref>`、`--verify <cmd>`、`--verify-timeout <SECONDS>`、`--wait`、`--ui`、`--json`、`--no-sandbox`、`--unsafe-verify`、`--unsafe-auto-approve`、`-- <cmd...>` | 启动独立后台任务或通过 `-r <id>` 续跑已有任务。给 `-p` 或 `--prompt-file` 传入 `-` 可从 stdin 读取 UTF-8 提示词（与 `--ui` 互斥）。默认打印启动的任务 ID 后立即返回终端；`--json` 输出 JSON 数组（`id`、`agent`、`branch`、`path`、`port`、`log_path`）；`--wait` 阻塞等待完成（单任务流式输出，多任务打印汇总表）；`--ui` 打开统一工作台并聚焦首个启动的任务。 |
 | `stop` | `<id>` \| `--all` | 通过跨平台停止哨兵安全停止指定活动任务或仓库内全部活动任务。 |
-| `ui` | `--no-sandbox`、`--unsafe-auto-approve` | 打开全仓库统一实时工作台；选项用于工作台内按 `r` 派发追问任务。 |
-| `list` | `--json` | 以表格或 JSON 显示任务 ID、助手、状态（`ACTIVE`、`EXITED(code)`、`KILLED`、`IDLE`）、分支、端口、验证结果和改动文件数。 |
+| `ui` | `--no-sandbox`、`--unsafe-verify`、`--unsafe-auto-approve` | 打开全仓库统一实时工作台；选项用于工作台内按 `r` 派发追问任务。 |
+| `list` | `--json` | 以表格或 JSON 显示任务 ID、助手、状态（`ACTIVE`、`VERIFYING`、`EXITED(code)`、`ERROR`、`KILLED`、`IDLE`）、分支、端口、验证结果、耗时（`DURATION`）、改动文件数及 `last_error`（JSON 含 `started_at_ms`、`finished_at_ms`、`duration_ms`、`last_error`）。 |
 | `diff <id>` | `--stat` | 查看相对任务起始提交的改动。加 `--stat` 仅显示统计和未跟踪路径。 |
 | `logs <id>` | `--tail <LINES>`、`-f, --follow` | 输出已保存的终端日志（可只取最后 N 行），或实时跟随运行中任务的日志直至结束。 |
 | `open <id>` | `--with <editor>` | 启动指定编辑器，默认依次检测 `cursor`、`code`、`zed`。 |
@@ -178,13 +200,14 @@ cage run -r docs -p "为每个公共方法添加示例"
 - **任务 ID 命名与自动去重：** ID 转小写后仅保留 ASCII 字母、数字、`-` 和 `_`（为空时使用 `task`，Windows 保留设备名自动加 `task-` 前缀）。
   - **单任务：** 传 `--name <id>` 时直接使用该 ID（若已存在则报错并提示改用 `cage run -r <id> ...`）；省略 `--name` 时为 `run-<Unix 毫秒>`（撞名自动去重）。
   - **多助手并发（`-a codex,claude` 或 `-a claude,claude`）：** 列表中只出现一次的助手命名为 `<前缀>-<助手名>`，重复或撞名时自动追加 `-1`、`-2` 等后缀；`<前缀>` 优先取 `--name`，否则取 `run-<Unix 毫秒>`。
+- **分支命名与旧版本兼容：** 新建任务默认使用 `cage/<id>/work` 分支，使 OS 沙箱能够将写权限精确收口到 `.git/refs/heads/cage/<id>/` 与 `.git/logs/refs/heads/cage/<id>/`，彻底阻断跨任务篡改分支引用。已有仓库中的旧 `cage/<id>` 分支仍完全兼容 `accept`、`clean`、`resume` 与自动发现。
 - **智能续跑（`-r <id>`）：** `-r` 与 `--name`、`--base` 及多助手列表互斥。仅当**沿用同一适配器且该任务已有运行记录**时才调用 `adapter.resume_command`；若切换了不同适配器（如 `-r docs -a claude`）或对 `cage spawn` 创建的空工作树首次执行，则调用 `adapter.build_command`。
 - **持久化验证配置：** `verify` 命令与超时时间会持久化在 `.cage/meta/<id>.json` 中，`cage run -r <id>` 与仪表盘 `r` 追问默认自动沿用，传入 `--verify` / `--verify-timeout` 时覆盖并更新。
 - **脚本与 CI 等待模式（`--wait`）：** 单任务实时向 stdout 流式输出日志，并在任务退出码为 0（未被停止）且验证通过（若已配置）时返回 0；多任务等待全部完成后打印汇总表，至少有一个方案退出码为 0 且通过验证即返回 0。
 
 ### 内置非交互适配器
 
-`git-cage` 彻底聚焦**非交互流式自动化编排**，绝不在 `cage` 内嵌任何原生 Agent TUI。使用内置或自定义适配器时**必须传入非空 `-p / --prompt`**（通用 `-- <cmd...>` 命令透传不受此限）。
+`git-cage` 彻底聚焦**非交互流式自动化编排**，绝不在 `cage` 内嵌任何原生 Agent TUI。使用内置或自定义适配器时**必须传入非空 `-p / --prompt` 或 `--prompt-file`**（传入 `-` 可从 stdin 读取；通用 `-- <cmd...>` 命令透传不受此限）。在 Windows 上，npm/pnpm/yarn 生成的 `.cmd` shim（如 `codex.cmd`、`claude.cmd`、`gemini.cmd`、`dsh.cmd`、`opencode.cmd`）会被自动解包并直接启动 `node.exe` 或真实 `.exe`，通用 `.cmd`/`.bat` 脚本则经严格校验与转义防御 BatBadBut 注入。
 
 | 适配器 | 首次运行命令 | 自动批准参数 | 续跑方式（同适配器 `-r`） |
 | --- | --- | --- | --- |
@@ -251,6 +274,8 @@ extra_rw_paths = []
 [verify]
 command = "cargo test"
 timeout_secs = 300
+sandbox = true
+extra_rw_paths = []
 
 [adapters.local]
 program = "my-agent"
@@ -262,8 +287,8 @@ rw_config_dirs = []
 ```
 
 - **环境准备默认关闭（需主动启用）：** `copy` 和 `symlink` 默认均为 `[]`。`copy` 填写仓库相对路径用于复制到各任务，`symlink` 用于共享只读资源。Landlock 下指向工作树外部的符号链接目标默认只读；Rust 项目建议保留独立构建目录，或将 `CARGO_TARGET_DIR` 指向任务内的可写目录。
-- **验证可选：** 省略 `[verify]` 默认跳过验证；兼容旧版顶层写法 `verify = "cargo test"`（超时 300 秒）。任务以退出码 0 结束后，后台 Worker 在任务目录中通过 `sh -c`（Windows 为 `cmd /C`）执行验证，验证过程不受助手沙箱限制。
-- **本地终端日志：** 保存在 `.cage/logs/<id>.log`，每个任务保留最新的 `max_log_bytes` 字节（默认 4 MiB），Unix 权限为 `0600`。续跑任务直接追加原始输出，不再注入人工分隔符。`cage ui` 与 `cage logs -f` 均支持实时增量 Tail 并正确处理到达 `max_log_bytes` 时的截断回卷。
+- **验证可选且默认沙箱隔离：** 省略 `[verify]` 默认跳过验证；兼容旧版顶层写法 `verify = "cargo test"`（超时 300 秒，`sandbox = true`）。任务以退出码 0 结束后，后台 Worker 在任务目录中通过 `sh -c`（Windows 为 `cmd /C`）执行验证。当 `sandbox = true` 且宿主处于 `OS Filesystem` 级别时，`--verify` 同样运行在写围栏内，仅放行当前 worktree、私有 `.cage/tmp/<id>`、`[verify].extra_rw_paths` 与标准工具链缓存目录（`~/.cargo`、Go/npm/yarn/pnpm/pip/uv 缓存）。可通过 `[verify].sandbox = false` 或 `--unsafe-verify` 显式关闭验证沙箱。
+- **本地终端日志：** 保存在 `.cage/logs/<id>.log`，每个任务保留最新的 `max_log_bytes` 字节（默认 4 MiB），Unix 权限为 `0600`；采用均摊 `O(N)` 的高水位批量截断策略（超出上限时一次性收缩至 `max_log_bytes / 2`）。续跑任务直接追加原始输出，不再注入人工分隔符。`cage ui` 与 `cage logs -f` 均支持实时增量 Tail 并正确处理截断回卷。
 - **隐私：** 原始终端输出可能包含敏感文本。运行任务前设置 `persist_logs = false` 可关闭新日志写入。退出码、停止状态与验证结果仍会保存。`clean` 或 `accept` 移除任务时会自动删除对应的日志和元数据。
 - **非交互自动批准防卡死守卫（`sandbox.allow_unsafe_auto_approve`）：** 由于任务在后台非交互运行，内置与自定义助手适配器必须启用自动批准，否则会卡死在权限确认提示上。在 `OS Filesystem` 沙箱（Linux Landlock / macOS Seatbelt）下默认自动开启；在 `Process Tree Only` 宿主（如 Windows）或禁用沙箱（`--no-sandbox` / `sandbox.disable = true`）时，若既未传 `--unsafe-auto-approve` 又未配置 `sandbox.allow_unsafe_auto_approve = true`，Cage 会在启动前直接报错并提示配置方法。通用 `-- <cmd...>` 透传不受此限。
 - **写入白名单扩展：** `extra_rw_paths` 支持绝对路径或仓库相对路径；按适配器配置的 `rw_config_dirs` 仅允许绝对路径或 `~/` 路径（拒绝相对路径以防污染主工作区）。
@@ -311,18 +336,18 @@ flowchart LR
 ## 沙箱级别与安全威胁模型
 
 > [!IMPORTANT]
-> **请仅用于可信仓库与可信提示词。** OS Filesystem 级别提供的是**写入围栏（Write Fence）**，用于防止助手意外修改主工作区与宿主文件——**它不隔离宿主文件系统读取，也不限制对外网络访问**。Process Tree Only 和 Disabled 不具备文件系统写入围栏，且 `--verify` 验证命令在助手沙箱外执行。请勿用 `git-cage` 运行不可信代码、恶意代码或对抗性提示词。
+> **请仅用于可信仓库与可信提示词。** OS Filesystem 级别提供的是**写入围栏（Write Fence）**，用于防止助手及验证命令意外修改主工作区与宿主文件——**它不隔离宿主文件系统读取，也不限制对外网络访问**。Process Tree Only 和 Disabled 不具备文件系统写入围栏（且 `--unsafe-verify` / `[verify].sandbox = false` 会关闭验证写围栏）。请勿用 `git-cage` 运行不可信代码、恶意代码或对抗性提示词。
 
 运行 `cage doctor` 可查看当前宿主的沙箱能力：
 
 | 平台或设置 | 级别 | 隔离范围与清理机制 |
 | --- | --- | --- |
 | **Linux** | OS Filesystem | 通过 `__sandbox-exec` 自重执行施加内核 Landlock 规则（`/` 默认只读/可执行，除下方窄白名单外禁止写主工作区）后原地 `exec`。清理时经 `/proc` 递归回收后代进程并通知进程组；内核不支持时降级为 Process Tree Only。 |
-| **macOS** | OS Filesystem | 调用 `/usr/bin/sandbox-exec` 加载动态生成的 Seatbelt `.sb` 策略，并通过精确路径配对绑定守卫，RAII 守卫退出时删除对应策略文件并终止进程组；工具缺失时降级为 Process Tree Only。 |
+| **macOS** | OS Filesystem | 调用 `/usr/bin/sandbox-exec` 加载在 `.cage/tmp/` 下动态生成的 Seatbelt `.sb` 策略（`0600`），并通过精确路径配对绑定守卫，RAII 守卫退出时删除对应策略文件并终止进程组；工具缺失时降级为 Process Tree Only。 |
 | **Windows** | Process Tree Only | 以 `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP` 拉起独立 `__worker`，并通过匿名 Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管子进程树，关闭句柄时强杀整棵进程树，避免文件锁阻塞 `git worktree remove`。无文件系统写入限制。 |
 | `--no-sandbox` 或 `sandbox.disable = true` | Disabled | 跳过 OS 文件系统写入围栏，仍保留进程树清理守卫以确保正常退出与 `cage stop` 清理。 |
 
-**默认写入白名单（OS Filesystem 级别）：** 当前任务工作树、临时目录（如 `/tmp`）、所选适配器配置目录、`extra_rw_paths`、必要设备、共享 Git 对象、任务 Git 元数据，以及 `refs/heads/cage/` 与 `logs/refs/heads/cage/` 命名空间（保护 `main` 和标签；任务仍可写入 `cage/` 命名空间下的分支引用）。凡会暴露整个主工作区的宽泛授权都会被自动跳过。
+**默认写入白名单（OS Filesystem 级别）：** 当前任务工作树、任务私有临时目录 `.cage/tmp/<id>`（Unix 权限 `0700`，注入 `TMPDIR` / `TEMP` & `TMP`；**不再**放行全局 `/tmp` 或 `/private/tmp`）、所选适配器配置目录（仅助手进程；验证进程改放行标准工具链缓存目录）、`extra_rw_paths`、必要设备、共享 Git 对象、任务 Git 元数据，以及仅属于当前任务的 `refs/heads/cage/<id>` 与 `logs/refs/heads/cage/<id>` 子目录（严禁写入 `main`、标签、并行任务分支、`.git/HEAD`、`.git/config`、`.git/hooks` 与 `.git/packed-refs`）。凡会暴露整个主工作区的宽泛授权都会被自动跳过。
 
 **自动批准策略：** 仅在 OS Filesystem 级别下默认自动开启（使用 Codex 时，由 Cage 提供写入围栏并跳过 Codex 自带的沙箱与确认提示）。在 Process Tree Only 或 Disabled 级别下，启动内置或自定义助手适配器必须显式传入 `--unsafe-auto-approve` 或在 `.cage.toml` 中设置 `sandbox.allow_unsafe_auto_approve = true`，以避免后台非交互任务卡死在权限确认提示；通用 `-- <cmd...>` 透传不受限制。
 
@@ -333,12 +358,12 @@ flowchart LR
 - `git-cage` 专注非交互流式自动化编排，不承载交互式原生 Agent TUI 或键盘附着转发。
 - 在未使用 cgroups 的 Unix 系统上，若孙进程调用 `setsid()` 脱离进程组且在其父进程自然退出后仍存活，可能逃逸清理。
 - 在 Windows 上，进程创建与绑定 Job Object 之间存在极短暂窗口（此期间快速退出的命令已做兼容处理，不会误报错误）。
-- `.git/refs/heads/cage` 的精细写入授权面向 Git 标准 `files` 引用后端，暂未专门适配 `reftable`。
+- `.git/refs/heads/cage/<id>` 的精细写入授权面向 Git 标准 `files` 引用后端，暂未专门适配 `reftable`。
 
 ---
 
 ## 参与贡献与许可证
 
-欢迎提交 Issue 和 Pull Request！工程模块边界、约束规范与提交前必检门禁（`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test`）详见 [AGENTS.md](AGENTS.md)。
+欢迎提交 Issue 和 Pull Request！工程模块边界、约束规范与提交前必检门禁（`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo clippy --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used`、`cargo test`）详见 [AGENTS.md](AGENTS.md)。
 
 本项目基于 [MIT 许可证](LICENSE) 开源。
