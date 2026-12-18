@@ -11,6 +11,14 @@ keywords = ["git", "worktree", "tui", "sandbox", "ai"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["assets/", ".github/"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/cage-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [lib]
 name = "git_cage"
 path = "src/lib.rs"

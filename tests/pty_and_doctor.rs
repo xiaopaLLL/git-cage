@@ -1,3 +1,6 @@
+#[path = "common/shell.rs"]
+mod shell;
+
 use anyhow::{ensure, Context, Result};
 use git_cage::git::{
     discover, run_git,
@@ -64,14 +67,43 @@ impl TempRepo {
 #[test]
 fn doctor_inside_and_outside_repo() -> Result<()> {
     let repo = TempRepo::new()?;
+    let smoke = "cage run --name smoke --wait -- git status --short --branch";
+    let unsafe_hint = "sandbox.allow_unsafe_auto_approve = true";
+    let needs_unsafe =
+        git_cage::sandbox::detect_host_tier() != git_cage::sandbox::SandboxTier::OsFilesystem;
+
+    let without_config = repo.cage(&["doctor"])?;
+    assert!(without_config.contains("Next Steps"), "{without_config}");
+    assert!(
+        without_config.contains("cage init --write-config"),
+        "{without_config}"
+    );
+    assert!(
+        !without_config.contains("cd <git-repo>"),
+        "{without_config}"
+    );
+    assert!(without_config.contains(smoke), "{without_config}");
+    assert_eq!(without_config.contains(unsafe_hint), needs_unsafe);
+
     fs::write(
         repo.0.join(".cage.toml"),
         "[adapters.local]\nprogram='echo'\n",
     )?;
     let output = repo.cage(&["doctor"])?;
-    for label in ["Sandbox", "local", "cursor", "code", "zed"] {
+    for label in [
+        "Sandbox",
+        "local",
+        "cursor",
+        "code",
+        "zed",
+        "Next Steps",
+        smoke,
+    ] {
         assert!(output.contains(label), "{output}");
     }
+    assert!(!output.contains("cage init --write-config"), "{output}");
+    assert_eq!(output.contains(unsafe_hint), needs_unsafe);
+
     fs::rename(repo.0.join(".git"), repo.0.join("git-backup"))?;
     let outside = repo.cage(&["doctor"])?;
     for report in [&output, &outside] {
@@ -85,6 +117,11 @@ fn doctor_inside_and_outside_repo() -> Result<()> {
         }
     }
     assert!(outside.contains("Sandbox"));
+    assert!(outside.contains("Next Steps"), "{outside}");
+    assert!(outside.contains("cd <git-repo>"), "{outside}");
+    assert!(outside.contains("cage init --write-config"), "{outside}");
+    assert!(outside.contains(smoke), "{outside}");
+    assert_eq!(outside.contains(unsafe_hint), needs_unsafe);
     assert!(!outside
         .lines()
         .any(|line| line.trim_start().starts_with("local ")));
@@ -94,11 +131,12 @@ fn doctor_inside_and_outside_repo() -> Result<()> {
 #[test]
 fn headless_port_and_cleanup() -> Result<()> {
     let repo = TempRepo::new()?;
-    let mut args = vec!["run", "--wait", "--name", "smoke", "--"];
-    #[cfg(unix)]
-    args.extend(["sh", "-c", r#"printf "CAGE_PORT=%s\n" "$CAGE_PORT""#]);
-    #[cfg(windows)]
-    args.extend(["cmd", "/d", "/c", "echo CAGE_PORT=%CAGE_PORT%"]);
+    let (program, shell_args) = shell::shell_cmd(
+        r#"printf "CAGE_PORT=%s\n" "$CAGE_PORT""#,
+        "echo CAGE_PORT=%CAGE_PORT%",
+    );
+    let mut args = vec!["run", "--wait", "--name", "smoke", "--", program];
+    args.extend(shell_args);
     let output = repo.cage(&args)?;
     let (_, rest) = output.split_once("CAGE_PORT=").context("Missing port")?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -123,21 +161,12 @@ fn headless_port_and_cleanup() -> Result<()> {
 fn headless_streams_every_line_once() -> Result<()> {
     let repo = TempRepo::new()?;
     fs::write(repo.0.join(".cage.toml"), "scrollback = 0\n")?;
-    let mut args = vec!["run", "--wait", "--name", "lines", "--"];
-    #[cfg(unix)]
-    args.extend([
-        "sh",
-        "-c",
+    let (program, shell_args) = shell::shell_cmd(
         r#"i=1; while [ "$i" -le 120 ]; do printf 'LINE-%03d\n' "$i"; i=$((i+1)); done"#,
-    ]);
-    #[cfg(windows)]
-    args.extend([
-        "cmd",
-        "/d",
-        "/v:on",
-        "/c",
         "for /L %i in (1,1,120) do @(set n=00%i& echo LINE-!n:~-3!)",
-    ]);
+    );
+    let mut args = vec!["run", "--wait", "--name", "lines", "--", program];
+    args.extend(shell_args);
     let output = repo.cage(&args)?;
     for i in 1..=120 {
         let line = format!("LINE-{i:03}");

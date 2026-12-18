@@ -7,7 +7,7 @@ use crate::{
         tailer::{LogTracker, LogUpdate},
         SignalShutdown,
     },
-    sandbox::detect_host_tier,
+    sandbox::{detect_host_tier, SandboxTier},
 };
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -277,20 +277,46 @@ fn print_probe(probe: ProbeResult) {
 }
 
 pub(super) fn doctor() -> Result<()> {
-    let config = match git::discover(Path::new(".")) {
-        Ok(ctx) => CageConfig::load(&ctx.repo_root)?,
-        Err(_) => CageConfig::default(),
+    let repo_ctx = git::discover(Path::new(".")).ok();
+    let config = match &repo_ctx {
+        Some(ctx) => CageConfig::load(&ctx.repo_root)?,
+        None => CageConfig::default(),
     };
+    let tier = detect_host_tier();
+    let adapters = probe_adapters(&config);
+    let has_agent = adapters.iter().any(|probe| probe.installed_path.is_some());
+    let has_config = repo_ctx
+        .as_ref()
+        .is_some_and(|ctx| ctx.repo_root.join(".cage.toml").is_file());
     println!("  {:<20} {OS}/{ARCH}", "OS/Arch");
     print_probe(probe_binary("git", "git"));
-    println!("  {:<20} {}", "Host Sandbox Tier", detect_host_tier());
+    println!("  {:<20} {tier}", "Host Sandbox Tier");
     println!("Agent CLIs");
-    for probe in probe_adapters(&config) {
+    for probe in adapters {
         print_probe(probe);
     }
     println!("Desktop Editors");
     for probe in probe_editors() {
         print_probe(probe);
     }
+    println!("Next Steps");
+    if repo_ctx.is_none() {
+        println!(
+            "  Run `cd <git-repo>` and `cage init --write-config` to initialize a repository."
+        );
+    } else if !has_config {
+        println!("  Run `cage init --write-config` to create .cage.toml.");
+    }
+    if tier != SandboxTier::OsFilesystem {
+        println!(
+            "  Non-interactive agent adapters need `sandbox.allow_unsafe_auto_approve = true` in .cage.toml or `--unsafe-auto-approve` on this host."
+        );
+    }
+    if !has_agent {
+        println!(
+            "  No agent CLI found; raw passthrough `cage run --wait -- <cmd...>` works without one."
+        );
+    }
+    println!("  Smoke test: cage run --name smoke --wait -- git status --short --branch");
     Ok(())
 }

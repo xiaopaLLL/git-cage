@@ -1,3 +1,8 @@
+#[path = "common/polling.rs"]
+mod polling;
+#[path = "common/shell.rs"]
+mod shell;
+
 use anyhow::{ensure, Context, Result};
 use git_cage::{
     adapter::CommandSpec,
@@ -13,7 +18,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -45,7 +49,7 @@ impl TempRepo {
     }
 
     fn pty_config(&self, unix: &str, windows: &str) -> PtySpawnConfig {
-        let (program, args) = shell_cmd(unix, windows);
+        let (program, args) = shell::shell_cmd(unix, windows);
         PtySpawnConfig {
             command: CommandSpec {
                 program: program.into(),
@@ -65,14 +69,6 @@ impl TempRepo {
 impl Drop for TempRepo {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn shell_cmd<'a>(unix: &'a str, windows: &'a str) -> (&'a str, Vec<&'a str>) {
-    if cfg!(windows) {
-        ("cmd", vec!["/d", "/v:on", "/c", windows])
-    } else {
-        ("sh", vec!["-c", unix])
     }
 }
 
@@ -148,7 +144,7 @@ fn concurrent_detached_workers_complete_and_stop_independently() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = git::discover(&repo.0)?;
     let start_task = |id: &str, unix: &str, windows: &str| -> Result<()> {
-        let (program, args) = shell_cmd(unix, windows);
+        let (program, args) = shell::shell_cmd(unix, windows);
         let output = Command::new(CAGE)
             .current_dir(&repo.0)
             .args(["run", "--name", id, "--", program])
@@ -170,11 +166,9 @@ fn concurrent_detached_workers_complete_and_stop_independently() -> Result<()> {
     )?;
 
     let wait_done = |id: &str| -> Result<worktree::WorktreeRecord> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while worktree::is_task_active(&ctx, id)? {
-            ensure!(Instant::now() < deadline, "task {id} still active");
-            thread::sleep(Duration::from_millis(30));
-        }
+        polling::wait_until(Duration::from_secs(10), || {
+            Ok(!worktree::is_task_active(&ctx, id)?)
+        })?;
         worktree::load_metadata(&ctx, id)?.with_context(|| format!("missing metadata for {id}"))
     };
     let rec_a = wait_done("a")?;
@@ -191,15 +185,10 @@ fn concurrent_detached_workers_complete_and_stop_independently() -> Result<()> {
     assert!(log_a.contains("alpha-out") && !log_a.contains("beta-out"));
     assert!(log_b.contains("beta-out") && !log_b.contains("alpha-out"));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    polling::wait_until(Duration::from_secs(5), || {
         let bytes = worktree::read_log(&ctx, "slow")?.unwrap_or_default();
-        if String::from_utf8_lossy(&bytes).contains("slow-started") {
-            break;
-        }
-        ensure!(Instant::now() < deadline, "slow task did not emit output");
-        thread::sleep(Duration::from_millis(30));
-    }
+        Ok(String::from_utf8_lossy(&bytes).contains("slow-started"))
+    })?;
     assert!(worktree::is_task_active(&ctx, "slow")?);
     let stopped = Command::new(CAGE)
         .current_dir(&repo.0)
