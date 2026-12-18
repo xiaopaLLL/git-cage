@@ -29,12 +29,19 @@ use crate::{
     sandbox::{self, create_driver, SandboxTier},
 };
 use anyhow::{bail, Context, Result};
-use std::{fs, path::Path, time::Duration};
+use serde::Serialize;
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Default)]
 pub(super) struct RunOptions {
     pub(super) agent: Vec<String>,
     pub(super) prompt: Option<String>,
+    pub(super) prompt_file: Option<PathBuf>,
     pub(super) resume: Option<String>,
     pub(super) name: Option<String>,
     pub(super) base: Option<String>,
@@ -42,6 +49,7 @@ pub(super) struct RunOptions {
     pub(super) verify_timeout: Option<u64>,
     pub(super) wait: bool,
     pub(super) ui: bool,
+    pub(super) json: bool,
     pub(super) no_sandbox: bool,
     pub(super) unsafe_verify: bool,
     pub(super) unsafe_auto_approve: bool,
@@ -52,8 +60,20 @@ struct LaunchedTask {
     id: String,
     agent: String,
     branch: String,
+    path: PathBuf,
     port: u16,
+    log_path: Option<PathBuf>,
     log_tracker: Option<LogTracker>,
+}
+
+#[derive(Serialize)]
+struct LaunchedTaskJson<'a> {
+    id: &'a str,
+    agent: &'a str,
+    branch: &'a str,
+    path: &'a Path,
+    port: u16,
+    log_path: Option<&'a Path>,
 }
 
 struct LaunchFlags {
@@ -94,6 +114,24 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
             },
         );
     }
+    if options.json {
+        let payload: Vec<_> = launched
+            .iter()
+            .map(|task| LaunchedTaskJson {
+                id: &task.id,
+                agent: &task.agent,
+                branch: &task.branch,
+                path: &task.path,
+                port: task.port,
+                log_path: task.log_path.as_deref(),
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).context("Encoding launched tasks")?
+        );
+        return Ok(());
+    }
     for task in &launched {
         println!(
             "Started {} agent={} branch={} port={}",
@@ -101,6 +139,53 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn resolve_prompt(options: &RunOptions) -> Result<Option<String>> {
+    resolve_prompt_from(
+        options.prompt.as_deref(),
+        options.prompt_file.as_deref(),
+        options.ui,
+        || {
+            let mut text = String::new();
+            io::stdin()
+                .read_to_string(&mut text)
+                .context("Reading prompt from stdin")?;
+            Ok(text)
+        },
+    )
+}
+
+fn resolve_prompt_from(
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+    ui: bool,
+    mut read_stdin: impl FnMut() -> Result<String>,
+) -> Result<Option<String>> {
+    if prompt == Some("-") || prompt_file == Some(Path::new("-")) {
+        if ui {
+            bail!(
+                "Cannot read prompt from stdin ('-') when --ui is enabled; pass --prompt-file <path> or -p <text> instead"
+            );
+        }
+        let text = read_stdin()?;
+        if text.trim().is_empty() {
+            bail!("Prompt from stdin cannot be empty or whitespace-only");
+        }
+        return Ok(Some(text));
+    }
+    if let Some(path) = prompt_file {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Reading prompt file {}", path.display()))?;
+        if text.trim().is_empty() {
+            bail!(
+                "Prompt file {} cannot be empty or whitespace-only",
+                path.display()
+            );
+        }
+        return Ok(Some(text));
+    }
+    Ok(prompt.map(str::to_owned))
 }
 
 struct AdapterPolicy<'a> {
@@ -113,11 +198,11 @@ struct AdapterPolicy<'a> {
 }
 
 impl<'a> AdapterPolicy<'a> {
-    fn new(config: &'a CageConfig, options: &'a RunOptions) -> Self {
+    fn new(config: &'a CageConfig, options: &'a RunOptions, prompt: Option<&'a str>) -> Self {
         let disabled = options.no_sandbox || config.sandbox.disable;
         Self {
             config,
-            prompt: options.prompt.as_deref(),
+            prompt,
             passthrough: &options.passthrough,
             tier: create_driver(disabled).tier(),
             effective_unsafe: options.unsafe_auto_approve
@@ -159,11 +244,12 @@ fn resolve_agents(
     ctx: &RepoContext,
     config: &CageConfig,
     options: &RunOptions,
+    prompt: Option<&str>,
 ) -> Result<Vec<ResolvedAgent>> {
     if options.agent.iter().any(|name| name.trim().is_empty()) {
         bail!("Specify at least one non-empty agent via -a/--agent");
     }
-    let mut policy = AdapterPolicy::new(config, options);
+    let mut policy = AdapterPolicy::new(config, options, prompt);
     let count = options.agent.len().max(1);
     let mut resolved = Vec::with_capacity(count);
     for index in 0..count {
@@ -184,14 +270,16 @@ fn dispatch(
     config: &CageConfig,
     options: &RunOptions,
 ) -> Result<Vec<LaunchedTask>> {
+    let resolved_prompt = resolve_prompt(options)?;
     if let Some(id) = &options.resume {
         if options.agent.len() > 1 {
             bail!("--resume cannot be combined with multiple --agent values");
         }
 
-        return dispatch_resume(ctx, config, id, options).map(|task| vec![task]);
+        return dispatch_resume(ctx, config, id, options, resolved_prompt.as_deref())
+            .map(|task| vec![task]);
     }
-    let resolved = resolve_agents(ctx, config, options)?;
+    let resolved = resolve_agents(ctx, config, options, resolved_prompt.as_deref())?;
     let disabled = options.no_sandbox || config.sandbox.disable;
     let verify = VerifyOptions::resolve(config, options.verify.clone(), options.verify_timeout);
     let mut existing = worktree::existing_task_ids(ctx)?;
@@ -303,8 +391,16 @@ impl PreparedLaunch {
 
     fn launch(mut self, ctx: &RepoContext, stream: bool) -> Result<LaunchedTask> {
         let job = &mut self.job;
-        let log_tracker = if stream && job.persist_logs {
-            Some(LogTracker::at_end(&worktree::log_path(ctx, &job.id)?)?)
+        let log_path = if job.persist_logs {
+            Some(worktree::log_path(ctx, &job.id)?)
+        } else {
+            None
+        };
+        let log_tracker = if stream {
+            match &log_path {
+                Some(path) => Some(LogTracker::at_end(path)?),
+                None => None,
+            }
         } else {
             None
         };
@@ -320,7 +416,9 @@ impl PreparedLaunch {
             id: self.job.id,
             agent: self.job.agent_label,
             branch: self.branch,
+            path: self.job.policy.worktree_path,
             port: self.port,
+            log_path,
             log_tracker,
         })
     }
@@ -331,6 +429,7 @@ fn dispatch_resume(
     config: &CageConfig,
     id: &str,
     request: &RunOptions,
+    prompt: Option<&str>,
 ) -> Result<LaunchedTask> {
     let id = worktree::sanitize_id(id);
     worktree::load_metadata(ctx, &id)?.with_context(|| format!("Unknown task '{id}'"))?;
@@ -349,7 +448,7 @@ fn dispatch_resume(
     }
     let has_run = record.has_run || record.last_exit_code.is_some() || record.killed;
     let resume_agent = has_run.then_some(record.agent.as_deref()).flatten();
-    let mut policy = AdapterPolicy::new(config, request);
+    let mut policy = AdapterPolicy::new(config, request, prompt);
     let resolved = prepare_adapter_command(&mut policy, agent_arg, resume_agent, &record.path)?;
 
     let verify = VerifyOptions::resolve(
@@ -420,5 +519,64 @@ impl VerifyOptions {
             command,
             timeout_secs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::tests::TempRepo;
+
+    #[test]
+    fn resolve_prompt_handles_inline_file_stdin_and_errors() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let file = repo.0.join("prompt.txt");
+        fs::write(&file, "line 1\n你好 world\n")?;
+        let blank = repo.0.join("blank.txt");
+        fs::write(&blank, "  \r\n\t ")?;
+
+        assert_eq!(
+            resolve_prompt_from(None, None, false, || bail!("unexpected stdin"))?,
+            None
+        );
+        assert_eq!(
+            resolve_prompt_from(Some("inline"), None, true, || bail!("unexpected stdin"))?,
+            Some("inline".into())
+        );
+        assert_eq!(
+            resolve_prompt_from(None, Some(&file), true, || bail!("unexpected stdin"))?,
+            Some("line 1\n你好 world\n".into())
+        );
+        assert_eq!(
+            resolve_prompt_from(Some("-"), None, false, || Ok("from stdin\n".into()))?,
+            Some("from stdin\n".into())
+        );
+        assert_eq!(
+            resolve_prompt_from(None, Some(Path::new("-")), false, || Ok("file dash".into()))?,
+            Some("file dash".into())
+        );
+
+        let err = resolve_prompt_from(Some("-"), None, true, || bail!("unexpected stdin"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--ui"), "{err}");
+        let err = resolve_prompt_from(None, Some(Path::new("-")), true, || {
+            bail!("unexpected stdin")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--ui"), "{err}");
+
+        let err = resolve_prompt_from(Some("-"), None, false, || Ok("  \n\t".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty or whitespace-only"), "{err}");
+        let err = resolve_prompt_from(None, Some(&blank), false, || bail!("unexpected stdin"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty or whitespace-only"), "{err}");
+        let missing = repo.0.join("missing.txt");
+        assert!(resolve_prompt_from(None, Some(&missing), false, || Ok(String::new())).is_err());
+        Ok(())
     }
 }

@@ -8,6 +8,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,40 @@ pub struct WorktreeRecord {
     pub verify_timeout_secs: Option<u64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+}
+
+pub fn now_unix_ms() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m{secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+impl WorktreeRecord {
+    pub fn duration_ms(&self, active: bool, now_ms: u64) -> Option<u64> {
+        let start = self.started_at_ms?;
+        let end = if active { now_ms } else { self.finished_at_ms? };
+        Some(end.saturating_sub(start))
+    }
 }
 
 impl std::ops::Deref for WorktreeRecord {
@@ -183,6 +218,7 @@ pub fn record_task_error(ctx: &RepoContext, id: &str, message: &str) -> Result<(
     let sanitized = sanitize_error_message(message);
     update_record(ctx, id, |record| {
         record.last_error = Some(sanitized);
+        record.finished_at_ms = Some(now_unix_ms());
         if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
             record.last_verify = None;
         }
@@ -190,7 +226,12 @@ pub fn record_task_error(ctx: &RepoContext, id: &str, message: &str) -> Result<(
 }
 
 pub fn record_task_verify(ctx: &RepoContext, id: &str, outcome: VerifyOutcome) -> Result<()> {
-    update_record(ctx, id, |record| record.last_verify = Some(outcome))
+    update_record(ctx, id, |record| {
+        if !matches!(outcome, VerifyOutcome::Running | VerifyOutcome::Pending) {
+            record.finished_at_ms = Some(now_unix_ms());
+        }
+        record.last_verify = Some(outcome);
+    })
 }
 
 pub fn mark_task_started(
@@ -209,6 +250,8 @@ pub fn mark_task_started(
         record.last_error = None;
         record.verify_cmd = verify_cmd;
         record.verify_timeout_secs = verify_timeout_secs;
+        record.started_at_ms = Some(now_unix_ms());
+        record.finished_at_ms = None;
     })
 }
 
@@ -222,6 +265,9 @@ pub fn record_task_running_exit(
         record.killed = false;
         record.last_exit_code = Some(exit_code);
         record.last_verify = verify_running.then_some(VerifyOutcome::Running);
+        if !verify_running {
+            record.finished_at_ms = Some(now_unix_ms());
+        }
     })
 }
 
@@ -230,6 +276,7 @@ pub fn record_task_killed(ctx: &RepoContext, id: &str) -> Result<()> {
         record.killed = true;
         record.last_verify = None;
         record.last_error = None;
+        record.finished_at_ms = Some(now_unix_ms());
     })
 }
 

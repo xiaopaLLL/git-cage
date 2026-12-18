@@ -187,12 +187,21 @@ fn detached_worker_lifecycle_and_metadata() -> Result<()> {
         record.has_run && record.verify_cmd.is_some()
     })?;
     assert!(!started.killed);
+    assert!(started.started_at_ms.is_some());
+    assert!(started.finished_at_ms.is_none());
     assert_eq!(started.verify_timeout_secs, Some(7));
     assert_eq!(
         started.verify_cmd.as_deref(),
         Some("sleep 0.4; echo VERIFY-OK")
     );
     assert!(worktree::is_task_active(&ctx, "detached")?);
+    let active_rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
+    assert_eq!(
+        active_rows[0]["started_at_ms"],
+        started.started_at_ms.unwrap()
+    );
+    assert!(active_rows[0]["finished_at_ms"].is_null());
+    assert!(active_rows[0]["duration_ms"].is_u64());
 
     wait_record(&ctx, "detached", |record| {
         record.last_verify == Some(VerifyOutcome::Running)
@@ -202,6 +211,19 @@ fn detached_worker_lifecycle_and_metadata() -> Result<()> {
     let finished = wait_inactive(&ctx, "detached")?;
     assert_eq!(finished.last_exit_code, Some(0));
     assert!(finished.has_run && !finished.killed);
+    let start_ms = finished.started_at_ms.context("Missing started_at_ms")?;
+    let end_ms = finished.finished_at_ms.context("Missing finished_at_ms")?;
+    assert!(end_ms >= start_ms);
+    let finished_rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
+    assert_eq!(finished_rows[0]["started_at_ms"], start_ms);
+    assert_eq!(finished_rows[0]["finished_at_ms"], end_ms);
+    assert_eq!(finished_rows[0]["duration_ms"], end_ms - start_ms);
+    let table = repo.cage(&["list"])?;
+    assert!(
+        table.contains("DURATION")
+            && table.contains(&worktree::format_duration_ms(end_ms - start_ms)),
+        "{table}"
+    );
     assert_eq!(finished.verify_timeout_secs, Some(7));
     assert_eq!(
         finished.last_verify,
@@ -943,5 +965,219 @@ fn resume_inherits_timeout_even_when_first_run_had_no_check() -> Result<()> {
         "--version",
     ])?;
     assert_eq!(wait_inactive(&ctx, "delayed")?.verify_timeout_secs, Some(4));
+    Ok(())
+}
+
+#[test]
+fn prompt_file_and_stdin_inputs_and_conflicts() -> Result<()> {
+    use std::io::Write;
+
+    let repo = TempRepo::new()?;
+    repo.commit_config(
+        r#"
+[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.echoer]
+program = "sh"
+args = ["-c", 'printf "%s" "{prompt}" > prompt.txt']
+"#,
+    )?;
+    let ctx = git::discover(&repo.0)?;
+
+    let prompt_file = repo.0.join("prompt.txt");
+    let multiline = "first line\n你好世界\nthird line";
+    fs::write(&prompt_file, multiline)?;
+    repo.cage(&[
+        "run",
+        "--wait",
+        "-a",
+        "echoer",
+        "--name",
+        "from-file",
+        "--prompt-file",
+        prompt_file.to_str().context("Non-UTF-8 prompt path")?,
+    ])?;
+    let record = worktree::load_metadata(&ctx, "from-file")?.context("Missing record")?;
+    assert_eq!(
+        fs::read_to_string(record.path.join("prompt.txt"))?,
+        multiline
+    );
+
+    let run_with_stdin = |args: &[&str], input: &str| -> Result<Output> {
+        let mut child = Command::new(CAGE)
+            .current_dir(&repo.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .as_mut()
+            .context("Missing stdin")?
+            .write_all(input.as_bytes())?;
+        Ok(child.wait_with_output()?)
+    };
+
+    let output = run_with_stdin(
+        &[
+            "run",
+            "--wait",
+            "-a",
+            "echoer",
+            "--name",
+            "from-p-dash",
+            "-p",
+            "-",
+        ],
+        "stdin via -p\nsecond line",
+    )?;
+    ensure!(output.status.success(), "{output:?}");
+    let record = worktree::load_metadata(&ctx, "from-p-dash")?.context("Missing record")?;
+    assert_eq!(
+        fs::read_to_string(record.path.join("prompt.txt"))?,
+        "stdin via -p\nsecond line"
+    );
+
+    let output = run_with_stdin(
+        &[
+            "run",
+            "--wait",
+            "-a",
+            "echoer",
+            "--name",
+            "from-file-dash",
+            "--prompt-file",
+            "-",
+        ],
+        "stdin via --prompt-file",
+    )?;
+    ensure!(output.status.success(), "{output:?}");
+    let record = worktree::load_metadata(&ctx, "from-file-dash")?.context("Missing record")?;
+    assert_eq!(
+        fs::read_to_string(record.path.join("prompt.txt"))?,
+        "stdin via --prompt-file"
+    );
+
+    let blank_file = repo.0.join("blank.txt");
+    fs::write(&blank_file, "  \n\t  ")?;
+    let blank_out = repo.output(&[
+        "run",
+        "-a",
+        "echoer",
+        "--name",
+        "blank-file",
+        "--prompt-file",
+        blank_file.to_str().context("Non-UTF-8 blank path")?,
+    ])?;
+    assert!(!blank_out.status.success());
+    assert!(String::from_utf8_lossy(&blank_out.stderr).contains("empty or whitespace-only"));
+
+    let blank_stdin = run_with_stdin(
+        &["run", "-a", "echoer", "--name", "blank-stdin", "-p", "-"],
+        " \n\t",
+    )?;
+    assert!(!blank_stdin.status.success());
+    assert!(String::from_utf8_lossy(&blank_stdin.stderr).contains("empty or whitespace-only"));
+
+    for flag in [vec!["-p", "-"], vec!["--prompt-file", "-"]] {
+        let mut args = vec!["run", "-a", "echoer", "--ui"];
+        args.extend(flag);
+        let ui_conflict = repo.output(&args)?;
+        assert!(!ui_conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&ui_conflict.stderr).contains("--ui"),
+            "{ui_conflict:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn run_json_single_multi_no_logs_and_conflicts() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.commit_config(
+        r#"
+[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.a]
+program = "sh"
+args = ["-c", "echo a"]
+[adapters.b]
+program = "sh"
+args = ["-c", "echo b"]
+"#,
+    )?;
+    let ctx = git::discover(&repo.0)?;
+
+    let single: serde_json::Value = serde_json::from_str(&repo.cage(&[
+        "run",
+        "--json",
+        "--no-sandbox",
+        "--name",
+        "one",
+        "--",
+        "sh",
+        "-c",
+        "echo hi",
+    ])?)?;
+    let single_arr = single.as_array().context("Expected JSON array")?;
+    assert_eq!(single_arr.len(), 1);
+    assert_eq!(single_arr[0]["id"], "one");
+    assert_eq!(single_arr[0]["agent"], "generic");
+    assert_eq!(single_arr[0]["branch"], "cage/one/work");
+    assert_eq!(
+        single_arr[0]["path"],
+        serde_json::json!(ctx.worktrees_dir.join("one"))
+    );
+    assert!(single_arr[0]["port"].is_u64());
+    assert_eq!(
+        single_arr[0]["log_path"],
+        serde_json::json!(worktree::log_path(&ctx, "one")?)
+    );
+    wait_inactive(&ctx, "one")?;
+
+    let multi: serde_json::Value = serde_json::from_str(
+        &repo.cage(&["run", "--json", "-a", "a,b", "-p", "go", "--name", "race"])?,
+    )?;
+    let multi_arr = multi.as_array().context("Expected JSON array")?;
+    assert_eq!(multi_arr.len(), 2);
+    assert_eq!(multi_arr[0]["id"], "race-a");
+    assert_eq!(multi_arr[0]["agent"], "a");
+    assert_eq!(multi_arr[1]["id"], "race-b");
+    assert_eq!(multi_arr[1]["agent"], "b");
+    for item in multi_arr {
+        let id = item["id"].as_str().context("Missing id")?;
+        assert_eq!(item["branch"], worktree::branch_name(id));
+        assert_eq!(item["path"], serde_json::json!(ctx.worktrees_dir.join(id)));
+        assert!(item["port"].is_u64());
+        assert_eq!(
+            item["log_path"],
+            serde_json::json!(worktree::log_path(&ctx, id)?)
+        );
+        wait_inactive(&ctx, id)?;
+    }
+
+    fs::write(repo.0.join(".cage.toml"), "persist_logs = false\n")?;
+    let no_logs: serde_json::Value = serde_json::from_str(&repo.cage(&[
+        "run",
+        "--json",
+        "--no-sandbox",
+        "--name",
+        "quiet",
+        "--",
+        "sh",
+        "-c",
+        "echo quiet",
+    ])?)?;
+    assert!(no_logs[0]["log_path"].is_null(), "{no_logs}");
+    wait_inactive(&ctx, "quiet")?;
+
+    for conflict in ["--wait", "--ui"] {
+        let out = repo.output(&["run", "--json", conflict, "--", "true"])?;
+        assert!(!out.status.success(), "{conflict} should fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(conflict), "{stderr}");
+    }
     Ok(())
 }

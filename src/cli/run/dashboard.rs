@@ -54,12 +54,12 @@ pub(in crate::cli) fn dashboard(
                 &config,
                 &task_id,
                 &RunOptions {
-                    prompt: Some(prompt),
                     no_sandbox: ui_options.no_sandbox,
                     unsafe_verify: ui_options.unsafe_verify,
                     unsafe_auto_approve: ui_options.unsafe_auto_approve,
                     ..Default::default()
                 },
+                Some(&prompt),
             )?;
             Ok(ActionOutcome::Message(format!("Resumed {task_id}")))
         }

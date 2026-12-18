@@ -28,6 +28,9 @@ struct TaskRow<'a> {
     port: u16,
     path: &'a Path,
     verify: String,
+    started_at_ms: Option<u64>,
+    finished_at_ms: Option<u64>,
+    duration_ms: Option<u64>,
     changes: usize,
     last_error: Option<&'a str>,
 }
@@ -71,6 +74,7 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
     } else {
         0
     };
+    let duration_ms = record.duration_ms(active, worktree::now_unix_ms());
     Ok(TaskRow {
         id: &record.id,
         agent: record.agent.as_deref(),
@@ -80,6 +84,9 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
         port: record.port,
         path: &record.path,
         verify,
+        started_at_ms: record.started_at_ms,
+        finished_at_ms: record.finished_at_ms,
+        duration_ms,
         changes,
         last_error: record.last_error.as_deref(),
     })
@@ -99,18 +106,22 @@ pub(super) fn list(json: bool) -> Result<()> {
         );
     } else {
         println!(
-            "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} CHANGES",
-            "ID", "AGENT", "STATE", "BRANCH", "PORT", "VERIFY"
+            "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} {:<10} CHANGES",
+            "ID", "AGENT", "STATE", "BRANCH", "PORT", "VERIFY", "DURATION"
         );
         for row in rows {
+            let duration = row
+                .duration_ms
+                .map_or_else(|| "-".into(), worktree::format_duration_ms);
             println!(
-                "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} {}",
+                "{:<24} {:<16} {:<12} {:<30} {:<6} {:<12} {:<10} {}",
                 row.id,
                 row.agent.unwrap_or("-"),
                 row.state,
                 row.branch,
                 row.port,
                 row.verify,
+                duration,
                 row.changes
             );
             if let Some(err) = row.last_error {

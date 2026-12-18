@@ -60,6 +60,8 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 verify_cmd: None,
                 verify_timeout_secs: None,
                 last_error: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             },
         },
         TaskSnapshot {
@@ -83,6 +85,8 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 verify_cmd: None,
                 verify_timeout_secs: None,
                 last_error: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             },
         },
     ]);

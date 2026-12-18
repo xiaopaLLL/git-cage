@@ -69,11 +69,22 @@ fn task_item(task: &ManagedTask) -> ListItem<'_> {
         Some(VerifyOutcome::Running | VerifyOutcome::Pending) => "[VER] ".yellow(),
         None => Span::default(),
     };
+    let duration = match task.duration_ms() {
+        Some(ms) => {
+            let label = crate::git::worktree::format_duration_ms(ms);
+            if task.is_active() {
+                label.cyan()
+            } else {
+                label.into()
+            }
+        }
+        None => "-".gray(),
+    };
     ListItem::new(vec![
         Line::from(vec![
             status.bold(),
             format!(" {} ", task.id).bold(),
-            "-".gray(),
+            duration,
         ]),
         Line::from(vec![
             if task.has_conflict {

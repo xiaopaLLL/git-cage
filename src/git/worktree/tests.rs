@@ -65,7 +65,13 @@ fn logs_append_trim_and_truncate_in_place() -> Result<()> {
     let mut writer = open(5, true)?;
     assert_eq!(log()?, b"bcdef");
     writer.write_all(b"gh")?;
-    assert_eq!(log()?, b"defgh");
+    assert_eq!(log()?, b"gh");
+    writer.write_all(b"ij")?;
+    assert_eq!(log()?, b"ghij");
+    writer.write_all(b"k")?;
+    assert_eq!(log()?, b"ghijk");
+    writer.write_all(b"l")?;
+    assert_eq!(log()?, b"kl");
     writer.write_all(b"12345\xff")?;
     assert_eq!(log()?, b"2345\xff");
     drop(writer);
@@ -77,7 +83,121 @@ fn logs_append_trim_and_truncate_in_place() -> Result<()> {
     let data: Vec<_> = (0..100_000).map(|i| (i % 251) as u8).collect();
     writer.write_all(&data)?;
     writer.write_all(b"!")?;
-    assert_eq!(log()?, [&data[1..], b"!"].concat());
+    assert_eq!(log()?, [&data[50_001..], b"!"].concat());
+    Ok(())
+}
+
+#[test]
+fn log_compaction_is_amortized_and_works_with_tracker() -> Result<()> {
+    use crate::runner::tailer::{LogTracker, LogUpdate};
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let path = log_path(&ctx, "compacted")?;
+    let cap = 1024u64;
+    let mut writer = open_log_writer(&ctx, "compacted", cap, false)?;
+    let mut tracker = LogTracker::new();
+    let total = 20 * 1024usize;
+    let chunk_size = 64usize;
+    let mut stream = Vec::with_capacity(total);
+    let mut saw_reset = false;
+    for i in 0..(total / chunk_size) {
+        let chunk: Vec<u8> = (0..chunk_size)
+            .map(|j| ((i * chunk_size + j) % 251) as u8)
+            .collect();
+        writer.write_all(&chunk)?;
+        stream.extend_from_slice(&chunk);
+        assert!(fs::metadata(&path)?.len() <= cap);
+        if i == 15 {
+            assert_eq!(tracker.poll(&path)?, LogUpdate::Appended(stream.clone()));
+            assert_eq!(writer.compactions(), 0);
+        } else if i == 16 {
+            match tracker.poll(&path)? {
+                LogUpdate::Reset(content) => {
+                    assert!(content.len() as u64 <= cap);
+                    assert!(stream.ends_with(&content));
+                    saw_reset = true;
+                }
+                other => panic!("expected Reset on compaction, got {other:?}"),
+            }
+        }
+    }
+    assert!(saw_reset);
+    assert!(writer.compactions() <= 45, "{}", writer.compactions());
+    let final_bytes = read_log(&ctx, "compacted")?.context("Missing log")?;
+    assert!(final_bytes.len() as u64 <= cap);
+    assert!(stream.ends_with(&final_bytes));
+    match tracker.poll(&path)? {
+        LogUpdate::Reset(content) => assert_eq!(content, final_bytes),
+        other => panic!("expected Reset after repeated compactions, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn format_duration_and_timing_transitions() -> Result<()> {
+    assert_eq!(format_duration_ms(0), "0s");
+    assert_eq!(format_duration_ms(999), "0s");
+    assert_eq!(format_duration_ms(8_000), "8s");
+    assert_eq!(format_duration_ms(59_000), "59s");
+    assert_eq!(format_duration_ms(60_000), "1m00s");
+    assert_eq!(format_duration_ms(84_000), "1m24s");
+    assert_eq!(format_duration_ms(300_000), "5m00s");
+    assert_eq!(format_duration_ms(3_720_000), "1h02m");
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    fs::create_dir_all(metadata_dir(&ctx)?)?;
+    fs::write(
+        metadata_path(&ctx, "timed")?,
+        br#"{
+            "id":"timed","branch":"cage/timed","path":"timed","port":4000,
+            "agent":null,"base_commit":null,"hydrated_copies":[],"hydrated_symlinks":[]
+        }"#,
+    )?;
+    let record = || load_metadata(&ctx, "timed")?.context("Missing record");
+    assert_eq!(record()?.started_at_ms, None);
+    assert_eq!(record()?.finished_at_ms, None);
+    assert_eq!(record()?.duration_ms(false, 5_000), None);
+    assert_eq!(record()?.duration_ms(true, 5_000), None);
+
+    mark_task_started(&ctx, "timed", "generic".into(), Some("true".into()), None)?;
+    let started = record()?;
+    let start_ms = started.started_at_ms.context("Missing started_at_ms")?;
+    assert_eq!(started.finished_at_ms, None);
+    assert_eq!(started.duration_ms(true, start_ms + 2_500), Some(2_500));
+    assert_eq!(started.duration_ms(false, start_ms + 2_500), None);
+
+    record_task_running_exit(&ctx, "timed", 0, true)?;
+    assert_eq!(record()?.finished_at_ms, None);
+
+    record_task_verify(
+        &ctx,
+        "timed",
+        VerifyOutcome::Passed {
+            summary: "ok".into(),
+        },
+    )?;
+    let finished = record()?;
+    let end_ms = finished.finished_at_ms.context("Missing finished_at_ms")?;
+    assert!(end_ms >= start_ms);
+    assert_eq!(
+        finished.duration_ms(false, end_ms + 9_999),
+        Some(end_ms - start_ms)
+    );
+
+    mark_task_started(&ctx, "timed", "generic".into(), None, None)?;
+    assert_eq!(record()?.finished_at_ms, None);
+    record_task_running_exit(&ctx, "timed", 2, false)?;
+    assert!(record()?.finished_at_ms.is_some());
+
+    mark_task_started(&ctx, "timed", "generic".into(), None, None)?;
+    record_task_killed(&ctx, "timed")?;
+    assert!(record()?.finished_at_ms.is_some());
+
+    mark_task_started(&ctx, "timed", "generic".into(), None, None)?;
+    record_task_error(&ctx, "timed", "boom")?;
+    assert!(record()?.finished_at_ms.is_some());
     Ok(())
 }
 

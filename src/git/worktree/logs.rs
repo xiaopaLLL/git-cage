@@ -45,6 +45,7 @@ pub struct TaskLogWriter {
     file: File,
     size: u64,
     max_bytes: u64,
+    compactions: u64,
 }
 
 pub fn open_log_writer(
@@ -84,6 +85,7 @@ pub fn open_log_writer(
         file,
         size,
         max_bytes,
+        compactions: 0,
     };
     if size > max_bytes {
         writer
@@ -94,6 +96,11 @@ pub fn open_log_writer(
 }
 
 impl TaskLogWriter {
+    #[cfg(test)]
+    pub(crate) fn compactions(&self) -> u64 {
+        self.compactions
+    }
+
     fn replace_tail(&mut self, keep: u64, bytes: &[u8]) -> io::Result<()> {
         // Copy forward in bounded chunks so overlapping ranges and large caps are safe.
         let skip = self.size - keep;
@@ -111,6 +118,7 @@ impl TaskLogWriter {
         self.file.write_all(bytes)?;
         self.size = keep + bytes.len() as u64;
         self.file.set_len(self.size)?;
+        self.compactions += 1;
         Ok(())
     }
 }
@@ -118,12 +126,18 @@ impl TaskLogWriter {
 impl Write for TaskLogWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let len = bytes.len() as u64;
+        if self.max_bytes == 0 {
+            return Ok(bytes.len());
+        }
         if len <= self.max_bytes - self.size {
             self.file.write_all(bytes)?;
             self.size += len;
-        } else if self.max_bytes > 0 {
-            let take = self.max_bytes.min(len);
-            self.replace_tail(self.max_bytes - take, &bytes[bytes.len() - take as usize..])?;
+        } else if len >= self.max_bytes {
+            self.replace_tail(0, &bytes[bytes.len() - self.max_bytes as usize..])?;
+        } else {
+            // High-watermark compaction shrinks to max_bytes/2 total so writes stay amortized O(N).
+            let keep = (self.max_bytes / 2).saturating_sub(len).min(self.size);
+            self.replace_tail(keep, bytes)?;
         }
         Ok(bytes.len())
     }

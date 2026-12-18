@@ -16,8 +16,9 @@ pub use locks::{
 };
 pub use logs::{log_path, open_log_writer, read_log, TaskLogWriter};
 pub use store::{
-    list_metadata, load_metadata, mark_task_started, record_task_error, record_task_killed,
-    record_task_running_exit, record_task_verify, save_metadata, WorktreeMetadata, WorktreeRecord,
+    format_duration_ms, list_metadata, load_metadata, mark_task_started, now_unix_ms,
+    record_task_error, record_task_killed, record_task_running_exit, record_task_verify,
+    save_metadata, WorktreeMetadata, WorktreeRecord,
 };
 use store::{metadata_files, metadata_path};
 

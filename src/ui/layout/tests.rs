@@ -59,6 +59,8 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
             verify_cmd: Some("check".into()),
             verify_timeout_secs: Some(30),
             last_error: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         },
     }]);
     manager.tasks_mut()[0].set_log_parser(tailer.parser_for("saved"));
@@ -486,5 +488,32 @@ fn dashboard_renders_err_badge_and_error_banner() -> Result<()> {
         .collect();
     assert!(screen.contains("ERR idle -"), "{screen}");
     assert!(screen.contains("Error: worker panicked: boom"), "{screen}");
+    Ok(())
+}
+
+#[test]
+fn dashboard_renders_active_and_finished_durations() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let mut manager = dashboard_tasks(&repo)?;
+    let now = crate::git::worktree::now_unix_ms();
+    let live = manager.get_mut("live").unwrap();
+    live.started_at_ms = Some(now.saturating_sub(65_000));
+    live.finished_at_ms = None;
+    let idle = manager.get_mut("idle").unwrap();
+    idle.status = TaskStatus::Exited(0);
+    idle.started_at_ms = Some(1_000);
+    idle.finished_at_ms = Some(9_000);
+    let mut state = AppState::new(SandboxTier::Disabled);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("RUN live 1m"), "{screen}");
+    assert!(screen.contains("OK idle 8s"), "{screen}");
     Ok(())
 }

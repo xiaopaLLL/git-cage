@@ -189,13 +189,17 @@ mod tests {
                 verify_cmd: None,
                 verify_timeout_secs: None,
                 last_error: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             },
         )?;
         Ok(LaunchedTask {
             id: id.into(),
             agent: "generic".into(),
             branch: worktree::branch_name(id),
+            path: ctx.worktrees_dir.join(id),
             port: 4000,
+            log_path: None,
             log_tracker: None,
         })
     }

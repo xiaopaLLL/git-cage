@@ -92,6 +92,8 @@ pub struct ManagedTask {
     pub status: TaskStatus,
     pub verify: Option<VerifyOutcome>,
     pub last_error: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
     pub changed_files: usize,
     pub has_conflict: bool,
     pub worktree_exists: bool,
@@ -111,6 +113,8 @@ impl ManagedTask {
             status: TaskStatus::Idle,
             verify: None,
             last_error: None,
+            started_at_ms: None,
+            finished_at_ms: None,
             changed_files: 0,
             has_conflict: false,
             worktree_exists: true,
@@ -132,6 +136,16 @@ impl ManagedTask {
 
     pub fn is_active(&self) -> bool {
         self.is_running() || self.is_verifying()
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        let start = self.started_at_ms?;
+        let end = if self.is_active() {
+            crate::git::worktree::now_unix_ms()
+        } else {
+            self.finished_at_ms?
+        };
+        Some(end.saturating_sub(start))
     }
 
     pub fn parser(&self) -> Option<Arc<Mutex<vt100::Parser>>> {
@@ -182,6 +196,8 @@ impl TaskManager {
             task.worktree_exists = snapshot.worktree_exists;
             task.verify = record.last_verify.clone();
             task.last_error = record.last_error.clone();
+            task.started_at_ms = record.started_at_ms;
+            task.finished_at_ms = record.finished_at_ms;
             if !snapshot.active && task.is_verifying() {
                 task.verify = Some(VerifyOutcome::Failed {
                     exit_code: -1,

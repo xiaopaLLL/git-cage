@@ -398,6 +398,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
     assert!(!stat.contains("diff --git") && !stat.contains("+updated"));
     assert!(diff.starts_with(&stat) && diff.contains("diff --git") && diff.contains("+updated"));
     let table = repo.cage(&["list"])?;
+    assert!(table.contains("DURATION"), "{table}");
     let row: Vec<_> = table.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(
         row,
@@ -408,18 +409,25 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
             "cage/demo/work",
             &task.port.to_string(),
             "PASS",
+            "-",
             "2"
         ]
     );
     let rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
-    assert_eq!(
-        rows,
-        serde_json::json!([{
-            "id": "demo", "agent": "generic", "state": "EXITED(0)", "last_exit_code": 0,
-            "branch": "cage/demo/work", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2,
-            "last_error": null
-        }])
-    );
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "demo");
+    assert_eq!(rows[0]["agent"], "generic");
+    assert_eq!(rows[0]["state"], "EXITED(0)");
+    assert_eq!(rows[0]["last_exit_code"], 0);
+    assert_eq!(rows[0]["branch"], "cage/demo/work");
+    assert_eq!(rows[0]["port"], task.port);
+    assert_eq!(rows[0]["path"], serde_json::json!(task.path));
+    assert_eq!(rows[0]["verify"], "PASS");
+    assert_eq!(rows[0]["changes"], 2);
+    assert!(rows[0]["last_error"].is_null());
+    assert!(rows[0]["started_at_ms"].is_null());
+    assert!(rows[0]["finished_at_ms"].is_u64());
+    assert!(rows[0]["duration_ms"].is_null());
     let lease = acquire_task_lease(&ctx, "demo")?;
     assert!(repo.cage(&["list"])?.contains("ACTIVE"));
     drop(lease);

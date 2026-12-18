@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use inspect::{accept_task, clean, doctor, open_task};
 use run::{dashboard, run, spawn, stop_all, stop_task, RunOptions, StopOutcome, UiLaunchOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,9 +47,12 @@ pub(crate) enum Commands {
         /// Built-in or configured agent adapter(s), comma-separated.
         #[arg(short, long, value_delimiter = ',')]
         agent: Vec<String>,
-        /// Non-empty prompt for the agent (required for built-in and custom adapters).
+        /// Non-empty prompt for the agent (pass '-' to read from stdin).
         #[arg(short, long)]
         prompt: Option<String>,
+        /// Read a non-empty UTF-8 prompt from a file (pass '-' to read from stdin).
+        #[arg(long, value_name = "PATH", conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
         /// Resume an existing task ID instead of creating a new worktree.
         #[arg(short, long, value_name = "ID", conflicts_with_all = ["name", "base"])]
         resume: Option<String>,
@@ -71,6 +74,9 @@ pub(crate) enum Commands {
         /// Open the unified dashboard focused on the first launched task.
         #[arg(long, conflicts_with = "wait")]
         ui: bool,
+        /// Print launched task metadata as JSON (conflicts with --wait and --ui).
+        #[arg(long, conflicts_with_all = ["wait", "ui"])]
+        json: bool,
         /// Disable sandboxing. Agents require explicit unsafe auto-approval.
         #[arg(long)]
         no_sandbox: bool,
@@ -198,6 +204,7 @@ pub fn run_cli() -> Result<()> {
         Commands::Run {
             agent,
             prompt,
+            prompt_file,
             resume,
             name,
             base,
@@ -205,6 +212,7 @@ pub fn run_cli() -> Result<()> {
             verify_timeout,
             wait,
             ui,
+            json,
             no_sandbox,
             unsafe_verify,
             unsafe_auto_approve,
@@ -212,6 +220,7 @@ pub fn run_cli() -> Result<()> {
         } => run(RunOptions {
             agent,
             prompt,
+            prompt_file,
             resume,
             name,
             base,
@@ -219,6 +228,7 @@ pub fn run_cli() -> Result<()> {
             verify_timeout,
             wait,
             ui,
+            json,
             no_sandbox,
             unsafe_verify,
             unsafe_auto_approve,
