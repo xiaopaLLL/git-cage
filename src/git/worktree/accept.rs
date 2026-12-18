@@ -1,0 +1,289 @@
+use super::{
+    acquire_scope_leases, acquire_task_lease, branch_name, cleanup_control_files, cleanup_scope,
+    delete_branch, git_path, load_metadata, lock_accept, remove_checkout, remove_scope,
+    remove_task_files, sanitize_id, TaskLease,
+};
+use crate::git::{
+    attached_branch, current_branch, diff::status_porcelain, git_output, resolve_git_dir, run_git,
+    RepoContext,
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+pub struct AcceptReport {
+    pub branch: String,
+    pub target_branch: String,
+    pub squashed: bool,
+    pub auto_committed: bool,
+    pub cleaned: Vec<String>,
+}
+
+fn check_branch(root: &Path, branch: &str) -> Result<()> {
+    run_git(
+        root,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .with_context(|| format!("Cannot find task branch {branch}"))?;
+    Ok(())
+}
+
+pub fn accept_worktree(
+    ctx: &RepoContext,
+    id: &str,
+    squash: bool,
+    keep: bool,
+    prune_others: bool,
+) -> Result<AcceptReport> {
+    let id = sanitize_id(id);
+    let branch = branch_name(&id);
+    check_branch(&ctx.repo_root, &branch)?;
+    let _accept_lock = lock_accept(ctx)?;
+    let scope = if !keep && prune_others {
+        let mut scope = cleanup_scope(ctx)?;
+        scope.ids.insert(id.clone());
+        Some(scope)
+    } else {
+        None
+    };
+    let leases: Vec<TaskLease> = match &scope {
+        Some(scope) => acquire_scope_leases(ctx, &scope.ids)?,
+        None => vec![acquire_task_lease(ctx, &id)?],
+    };
+    let root = &ctx.repo_root;
+    let target_branch = attached_branch(root)?;
+    check_branch(root, &branch)?;
+    let record = load_metadata(ctx, &id)?;
+    let fallback = ctx.worktrees_dir.join(&id);
+    let path = record.as_ref().map_or(&fallback, |meta| &meta.path);
+    ensure!(
+        status_porcelain(root)?.is_empty(),
+        "Main repository has uncommitted changes; commit or stash them before accepting a cage task"
+    );
+
+    let mut auto_committed = false;
+    if path.try_exists().context("Checking task worktree")? {
+        // Stale metadata or a branch switch must never snapshot another checkout.
+        ensure!(
+            resolve_git_dir(path, "--git-common-dir")? == ctx.git_common_dir
+                && current_branch(path)? == branch,
+            "Expected {branch} to be checked out at {}",
+            path.display()
+        );
+        auto_committed = match record.as_ref() {
+            Some(meta) => snapshot(
+                path,
+                &id,
+                &meta.hydrated_copies,
+                &meta.hydrated_symlinks,
+                meta.base_commit.as_deref(),
+            )?,
+            None => snapshot(path, &id, &[], &[], None)?,
+        };
+    }
+
+    if squash {
+        let git_dir = resolve_git_dir(root, "--git-dir")?;
+        if let Err(error) = squash_merge(root, &branch, &id) {
+            rollback_squash(ctx, &git_dir)
+                .with_context(|| format!("Squash failed ({error:#}) and rollback failed"))?;
+            return Err(error.context("Squash merge aborted. Restored the main checkout"));
+        }
+    } else if let Err(error) = git_output(root, &["merge", "--no-edit", &branch]) {
+        rollback_merge(root)
+            .with_context(|| format!("Merge failed ({error:#}) and rollback failed"))?;
+        return Err(
+            error.context("Merge failed or conflicted. Merge aborted and main checkout restored")
+        );
+    }
+    let cleaned = if keep {
+        Vec::new()
+    } else if prune_others {
+        let scope = scope.as_ref().context("Missing cleanup scope")?;
+        remove_scope(ctx, scope, true)?;
+        scope.ids.iter().cloned().collect()
+    } else {
+        remove_checkout(ctx, &ctx.worktrees_dir.join(&id), true)?;
+        run_git(&ctx.repo_root, &["worktree", "prune"])?;
+        delete_branch(ctx, &branch, true)?;
+        remove_task_files(ctx, [id.as_str()])?;
+        vec![id.clone()]
+    };
+    let _transition = super::lock_lifecycle(ctx)?;
+    drop(leases);
+    for cleaned_id in &cleaned {
+        cleanup_control_files(ctx, cleaned_id)?;
+    }
+    Ok(AcceptReport {
+        branch,
+        target_branch,
+        squashed: squash,
+        auto_committed,
+        cleaned,
+    })
+}
+
+pub(super) fn sensitive_file(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    ) {
+        return false;
+    }
+    matches!(
+        name.as_str(),
+        ".env" | "id_rsa" | "id_ed25519" | "id_ecdsa" | ".npmrc" | ".pypirc" | "credentials.json"
+    ) || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn staged_paths(path: &Path) -> Result<Vec<u8>> {
+    git_output(
+        path,
+        &["diff", "--cached", "--no-renames", "--name-only", "-z"],
+    )
+}
+
+fn check_sensitive_paths<'a>(
+    path: &Path,
+    base: &str,
+    files: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+    let mut sensitive = Vec::new();
+    for file in files.filter(|file| sensitive_file(file)) {
+        let name = git_path(file)?;
+        let tracked = git_output(
+            path,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                base,
+                "--",
+                name,
+            ],
+        )?;
+        if !tracked
+            .split(|&byte| byte == 0)
+            .any(|entry| entry == name.as_bytes())
+        {
+            sensitive.push(name);
+        }
+    }
+    if !sensitive.is_empty() {
+        bail!("Refusing to auto-commit sensitive files: {}. Remove them, commit them explicitly, or unstage them and add them to .gitignore", sensitive.join(", "));
+    }
+    Ok(())
+}
+
+fn snapshot(
+    path: &Path,
+    id: &str,
+    copies: &[PathBuf],
+    symlinks: &[PathBuf],
+    base_commit: Option<&str>,
+) -> Result<bool> {
+    let base = base_commit.unwrap_or("HEAD");
+    let excluded: Vec<_> = copies
+        .iter()
+        .chain(symlinks)
+        .map(|copy| copy.strip_prefix(".").unwrap_or(copy))
+        .collect();
+    let hydrated = |file: &Path| excluded.iter().any(|prefix| file.starts_with(prefix));
+    let mut changes = status_porcelain(path)?;
+    changes.retain(|entry| !hydrated(&entry.path));
+    check_sensitive_paths(path, base, changes.iter().map(|entry| entry.path.as_path()))?;
+    // Staged deletions are already absent from the index and cannot be added again.
+    let to_add = changes
+        .iter()
+        .filter(|entry| entry.code != "D ")
+        .map(|entry| git_path(&entry.path))
+        .collect::<Result<Vec<_>>>()?;
+    if !to_add.is_empty() {
+        let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
+        args.extend(to_add);
+        git_output(path, &args)?;
+    }
+
+    // Limit the commit too: a hydrated file might already be staged by the task.
+    let staged = staged_paths(path)?;
+    let files = std::str::from_utf8(&staged)
+        .context("Staged paths are not UTF-8")?
+        .split_terminator('\0')
+        .filter(|file| !hydrated(Path::new(file)))
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(false);
+    }
+    check_sensitive_paths(path, base, files.iter().map(Path::new))?;
+    let message = format!("cage: snapshot changes from {id}");
+    let mut commit = vec![
+        "--literal-pathspecs",
+        "commit",
+        "--only",
+        "-m",
+        &message,
+        "--",
+    ];
+    commit.extend(files);
+    git_output(path, &commit)?;
+    Ok(true)
+}
+
+fn squash_merge(root: &Path, branch: &str, id: &str) -> Result<()> {
+    git_output(root, &["merge", "--squash", branch])?;
+    ensure!(
+        !staged_paths(root)?.is_empty(),
+        "No changes to merge from {branch}"
+    );
+    git_output(
+        root,
+        &["commit", "-m", &format!("cage: accept {id} (squash)")],
+    )?;
+    Ok(())
+}
+
+fn rollback_squash(ctx: &RepoContext, git_dir: &Path) -> Result<()> {
+    git_output(&ctx.repo_root, &["reset", "--hard", "HEAD"])?;
+    for dir in [git_dir, &ctx.git_common_dir] {
+        let msg = dir.join("SQUASH_MSG");
+        match fs::remove_file(&msg) {
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            result => result.with_context(|| format!("Removing {}", msg.display()))?,
+        }
+    }
+    ensure!(
+        status_porcelain(&ctx.repo_root)?.is_empty(),
+        "Main checkout still has changes after squash reset"
+    );
+    Ok(())
+}
+
+fn rollback_merge(root: &Path) -> Result<()> {
+    if git_output(root, &["merge", "--abort"]).is_err() || !status_porcelain(root)?.is_empty() {
+        git_output(root, &["reset", "--merge"])?;
+    }
+    ensure!(
+        status_porcelain(root)?.is_empty(),
+        "Main checkout still has changes after abort"
+    );
+    Ok(())
+}

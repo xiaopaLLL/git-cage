@@ -1,0 +1,394 @@
+mod accept;
+mod locks;
+mod logs;
+mod store;
+
+pub use accept::{accept_worktree, AcceptReport};
+pub use locks::*;
+pub use logs::*;
+pub use store::*;
+
+use super::{
+    canonicalize_path, check_directory, current_branch, diff::status_porcelain, git_output,
+    init_cage_dir, resolve_git_dir, run_git, RepoContext,
+};
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+pub struct WorktreeEntry {
+    pub path: PathBuf,
+}
+
+fn filtered_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn reserved_device_name(id: &str) -> bool {
+    matches!(
+        id.as_bytes(),
+        b"con"
+            | b"prn"
+            | b"aux"
+            | b"nul"
+            | [b'c', b'o', b'm', b'1'..=b'9']
+            | [b'l', b'p', b't', b'1'..=b'9']
+    )
+}
+
+pub fn sanitize_id(raw: &str) -> String {
+    let id = filtered_id(raw);
+    if id.is_empty() {
+        "task".into()
+    } else if reserved_device_name(&id)
+        || raw
+            .split_once('.')
+            .is_some_and(|(stem, _)| reserved_device_name(&filtered_id(stem)))
+    {
+        format!("task-{id}")
+    } else {
+        id
+    }
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<()> {
+    ensure!(sanitize_id(id) == id, "Invalid cage task id {id:?}");
+    Ok(())
+}
+
+pub fn branch_name(id: &str) -> String {
+    format!("cage/{id}")
+}
+
+pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    Ok(load_metadata(ctx, id)?
+        .map(|record| record.task.path)
+        .unwrap_or_else(|| ctx.worktrees_dir.join(id)))
+}
+
+pub(crate) fn load_resume_record(ctx: &RepoContext, id: &str) -> Result<WorktreeRecord> {
+    let record = load_metadata(ctx, id)?.with_context(|| format!("Unknown task '{id}'"))?;
+    ensure!(record.id == id, "Mismatched metadata for task '{id}'");
+    let path = &record.path;
+    ensure!(
+        path.is_dir(),
+        "Missing worktree for task '{id}' at {}",
+        path.display()
+    );
+    // Never grant sandbox access to the main checkout or a substituted worktree.
+    ensure!(
+        canonicalize_path(path)? == ctx.worktrees_dir.join(id)
+            && resolve_git_dir(path, "--git-common-dir")? == ctx.git_common_dir
+            && current_branch(path)? == record.branch,
+        "Expected {} to be checked out at {}",
+        record.branch,
+        path.display()
+    );
+    Ok(record)
+}
+
+pub fn existing_task_ids(ctx: &RepoContext) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    for record in list_metadata(ctx)? {
+        ids.insert(record.task.id);
+    }
+    if ctx
+        .worktrees_dir
+        .try_exists()
+        .context("Checking worktrees directory")?
+    {
+        check_directory(&ctx.worktrees_dir)?;
+        for entry in fs::read_dir(&ctx.worktrees_dir).context("Listing worktrees")? {
+            let entry = entry.context("Reading worktree entry")?;
+            if let Some(name) = entry.file_name().to_str() {
+                ids.insert(name.to_owned());
+            }
+        }
+    }
+    for branch in cage_branches(ctx)? {
+        if let Some(id) = branch.strip_prefix("cage/") {
+            ids.insert(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+fn git_path(path: &Path) -> Result<&str> {
+    path.to_str().context("Worktree path is not UTF-8")
+}
+
+pub fn create_worktree(ctx: &RepoContext, id: &str, base_ref: Option<&str>) -> Result<PathBuf> {
+    validate_id(id)?;
+    init_cage_dir(ctx)?;
+    let path = ctx.worktrees_dir.join(id);
+    check_directory(&path)?;
+    let branch = branch_name(id);
+    let mut args = vec!["worktree", "add", "-b", &branch, "--", git_path(&path)?];
+    args.extend(base_ref);
+    run_git(&ctx.repo_root, &args)?;
+    Ok(path)
+}
+
+pub fn list_worktrees(ctx: &RepoContext) -> Result<Vec<WorktreeEntry>> {
+    let output = run_git(&ctx.repo_root, &["worktree", "list", "--porcelain"])?;
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            let raw = PathBuf::from(path);
+            entries.push(WorktreeEntry {
+                path: canonicalize_path(&raw).unwrap_or(raw),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn remove_checkout(ctx: &RepoContext, path: &Path, force: bool) -> Result<()> {
+    check_directory(path)?;
+    if !path.try_exists().context("Checking worktree path")? {
+        return Ok(());
+    }
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", git_path(path)?]);
+    git_output(&ctx.repo_root, &args).with_context(|| {
+        if force {
+            format!("Removing worktree {}", path.display())
+        } else {
+            format!(
+                "Cannot remove {}. Commit changes or use --force to discard them",
+                path.display()
+            )
+        }
+    })?;
+    if force
+        && path
+            .try_exists()
+            .context("Checking for leftover worktree")?
+    {
+        fs::remove_dir_all(path).with_context(|| format!("Removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn cage_branches(ctx: &RepoContext) -> Result<Vec<String>> {
+    let refs = run_git(
+        &ctx.repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:strip=2)",
+            "refs/heads/cage/",
+        ],
+    )?;
+    Ok(refs.lines().map(String::from).collect())
+}
+
+fn ensure_merged(ctx: &RepoContext, branch: &str) -> Result<()> {
+    let root = &ctx.repo_root;
+    let reference = format!("refs/heads/{branch}");
+    let check = |target: &str| {
+        git_output(root, &["merge-base", "--is-ancestor", &reference, target])
+            .with_context(|| format!("Branch {branch} is not merged into {target}. Merge it first or use --force to discard it"))
+    };
+    check("HEAD")?;
+    // branch -d checks a configured upstream instead of HEAD when it resolves.
+    if let Ok(upstream) = run_git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            &format!("{branch}@{{upstream}}"),
+        ],
+    ) {
+        check(&upstream)?;
+    }
+    Ok(())
+}
+
+fn delete_branch(ctx: &RepoContext, branch: &str, force: bool) -> Result<()> {
+    let flag = if force { "-D" } else { "-d" };
+    git_output(&ctx.repo_root, &["branch", flag, "--", branch]).with_context(|| {
+        if force {
+            format!("Deleting branch {branch}")
+        } else {
+            format!("Cannot safely delete {branch}. Use --force to discard unmerged work")
+        }
+    })?;
+    Ok(())
+}
+
+pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
+    validate_id(id)?;
+    let lease = acquire_task_lease(ctx, id)?;
+    check_directory(&ctx.worktrees_dir)?;
+    let branch = branch_name(id);
+    let exists = cage_branches(ctx)?.contains(&branch);
+    if exists && !force {
+        ensure_merged(ctx, &branch)?;
+    }
+    remove_checkout(ctx, &ctx.worktrees_dir.join(id), force)?;
+    run_git(&ctx.repo_root, &["worktree", "prune"])?;
+    if exists {
+        delete_branch(ctx, &branch, force)?;
+    }
+    remove_task_files(ctx, [id])?;
+    let _transition = lock_lifecycle(ctx)?;
+    drop(lease);
+    cleanup_control_files(ctx, id)?;
+    Ok(())
+}
+
+fn remove_task_files<'a>(ctx: &RepoContext, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for id in ids {
+        let log = match log_path(ctx, id) {
+            Ok(path) => Some(path),
+            Err(_) => {
+                // A corrupted log entry must not prevent metadata cleanup or rollback.
+                remove_corrupt_log(ctx, id);
+                None
+            }
+        };
+        let mut paths = vec![metadata_path(ctx, id)?];
+        paths.extend(log);
+        for path in paths {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                result => result.with_context(|| format!("Removing {}", path.display()))?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_corrupt_log(ctx: &RepoContext, id: &str) {
+    if validate_id(id).is_err() || check_directory(&ctx.cage_dir).is_err() {
+        return;
+    }
+    let logs = ctx.cage_dir.join("logs");
+    if logs.is_symlink() {
+        return;
+    }
+    let path = logs.join(format!("{id}.log"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+            let _ = fs::remove_file(path);
+        }
+        Ok(meta) if meta.is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        _ => {}
+    }
+}
+
+struct CleanupScope {
+    tasks: Vec<WorktreeEntry>,
+    branches: Vec<String>,
+    ids: BTreeSet<String>,
+}
+
+fn cleanup_scope(ctx: &RepoContext) -> Result<CleanupScope> {
+    check_directory(&ctx.cage_dir)?;
+    check_directory(&ctx.worktrees_dir)?;
+    let branches = cage_branches(ctx)?;
+    let tasks: Vec<_> = list_worktrees(ctx)?
+        .into_iter()
+        .filter(|entry| entry.path.parent() == Some(&ctx.worktrees_dir))
+        .collect();
+    // Freeze the cleanup scope before any removal, including metadata-only tasks.
+    let mut ids = BTreeSet::new();
+    for task in &tasks {
+        let id = task
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid worktree id")?;
+        ids.insert(id.to_owned());
+    }
+    for branch in &branches {
+        if let Some(id) = branch.strip_prefix("cage/") {
+            ids.insert(id.to_owned());
+        }
+    }
+    for path in metadata_files(ctx)? {
+        let id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .context("Invalid metadata id")?;
+        ids.insert(id.to_owned());
+    }
+    Ok(CleanupScope {
+        tasks,
+        branches,
+        ids,
+    })
+}
+
+fn acquire_scope_leases(ctx: &RepoContext, ids: &BTreeSet<String>) -> Result<Vec<TaskLease>> {
+    let mut leases = Vec::with_capacity(ids.len());
+    for id in ids {
+        leases.push(acquire_task_lease(ctx, id)?);
+    }
+    Ok(leases)
+}
+
+fn validate_scope(ctx: &RepoContext, scope: &CleanupScope, force: bool) -> Result<()> {
+    if !force {
+        for branch in &scope.branches {
+            ensure_merged(ctx, branch)?;
+        }
+        for task in &scope.tasks {
+            check_directory(&task.path)?;
+            if task.path.try_exists().context("Checking worktree path")? {
+                ensure!(
+                    status_porcelain(&task.path)?.is_empty(),
+                    "Worktree {} has changes. Commit them or use --force to discard them",
+                    task.path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_scope(ctx: &RepoContext, scope: &CleanupScope, force: bool) -> Result<()> {
+    for entry in &scope.tasks {
+        remove_checkout(ctx, &entry.path, force)?;
+    }
+    run_git(&ctx.repo_root, &["worktree", "prune"])?;
+    for branch in &scope.branches {
+        delete_branch(ctx, branch, force)?;
+    }
+    remove_task_files(ctx, scope.ids.iter().map(String::as_str))?;
+    Ok(())
+}
+
+pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
+    let scope = cleanup_scope(ctx)?;
+    if scope.ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let leases = acquire_scope_leases(ctx, &scope.ids)?;
+    validate_scope(ctx, &scope, force)?;
+    remove_scope(ctx, &scope, force)?;
+    let cleaned: Vec<String> = scope.ids.into_iter().collect();
+    let _transition = lock_lifecycle(ctx)?;
+    drop(leases);
+    for id in &cleaned {
+        cleanup_control_files(ctx, id)?;
+    }
+    Ok(cleaned)
+}
+
+#[cfg(test)]
+mod tests;

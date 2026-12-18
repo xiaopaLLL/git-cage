@@ -1,0 +1,216 @@
+use super::{check_directory, validate_id, RepoContext};
+use crate::event::VerifyOutcome;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Borrow,
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMetadata {
+    pub id: String,
+    pub branch: String,
+    pub path: PathBuf,
+    pub port: u16,
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub hydrated_copies: Vec<PathBuf>,
+}
+
+// Flatten the task so older metadata without execution results remains readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    #[serde(flatten)]
+    pub task: WorktreeMetadata,
+    #[serde(default)]
+    pub hydrated_symlinks: Vec<PathBuf>,
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub last_verify: Option<VerifyOutcome>,
+    #[serde(default)]
+    pub killed: bool,
+    #[serde(default)]
+    pub has_run: bool,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub verify_timeout_secs: Option<u64>,
+}
+
+impl std::ops::Deref for WorktreeRecord {
+    type Target = WorktreeMetadata;
+
+    fn deref(&self) -> &Self::Target {
+        &self.task
+    }
+}
+
+impl std::ops::DerefMut for WorktreeRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.task
+    }
+}
+
+impl Borrow<WorktreeMetadata> for WorktreeRecord {
+    fn borrow(&self) -> &WorktreeMetadata {
+        &self.task
+    }
+}
+
+pub(super) fn metadata_dir(ctx: &RepoContext) -> Result<PathBuf> {
+    check_directory(&ctx.cage_dir)?;
+    let dir = ctx.cage_dir.join("meta");
+    check_directory(&dir)?;
+    Ok(dir)
+}
+
+pub(super) fn metadata_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    validate_id(id)?;
+    let path = metadata_dir(ctx)?.join(format!("{id}.json"));
+    ensure!(
+        !path.is_symlink(),
+        "Refusing metadata symlink {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+pub(super) fn metadata_files(ctx: &RepoContext) -> Result<Vec<PathBuf>> {
+    let dir = metadata_dir(ctx)?;
+    let mut files = Vec::new();
+    if dir.try_exists().context("Checking metadata directory")? {
+        for entry in fs::read_dir(dir).context("Listing metadata")? {
+            let entry = entry.context("Reading metadata entry")?;
+            if entry.path().extension().is_some_and(|ext| ext == "json")
+                && entry
+                    .file_type()
+                    .context("Checking metadata file")?
+                    .is_file()
+            {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+pub fn save_metadata(
+    ctx: &RepoContext,
+    meta: &(impl Borrow<WorktreeMetadata> + Serialize),
+) -> Result<()> {
+    let id = &meta.borrow().id;
+    let path = metadata_path(ctx, id)?;
+    fs::create_dir_all(metadata_dir(ctx)?).context("Creating metadata directory")?;
+    let data = serde_json::to_vec_pretty(meta).context("Encoding metadata")?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{id}.{}.{seq}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            result => break (tmp, result.context("Creating temporary metadata")?),
+        }
+    };
+    let result = (|| {
+        file.write_all(&data)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("Writing {}", path.display()))
+}
+
+fn read_metadata(path: &Path) -> Result<Option<WorktreeRecord>> {
+    let data = match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result.with_context(|| format!("Reading {}", path.display()))?,
+    };
+    serde_json::from_slice(&data)
+        .map(Some)
+        .with_context(|| format!("Parsing {}", path.display()))
+}
+
+pub fn load_metadata(ctx: &RepoContext, id: &str) -> Result<Option<WorktreeRecord>> {
+    read_metadata(&metadata_path(ctx, id)?)
+}
+
+fn update_record(
+    ctx: &RepoContext,
+    id: &str,
+    update: impl FnOnce(&mut WorktreeRecord),
+) -> Result<()> {
+    if let Some(mut record) = load_metadata(ctx, id)? {
+        ensure!(record.id == id, "Mismatched metadata for task '{id}'");
+        update(&mut record);
+        save_metadata(ctx, &record)?;
+    }
+    Ok(())
+}
+
+pub fn record_task_verify(ctx: &RepoContext, id: &str, outcome: VerifyOutcome) -> Result<()> {
+    update_record(ctx, id, |record| record.last_verify = Some(outcome))
+}
+
+pub fn mark_task_started(
+    ctx: &RepoContext,
+    id: &str,
+    agent: String,
+    verify_cmd: Option<String>,
+    verify_timeout_secs: Option<u64>,
+) -> Result<()> {
+    update_record(ctx, id, |record| {
+        record.agent = Some(agent);
+        record.has_run = true;
+        record.killed = false;
+        record.last_exit_code = None;
+        record.last_verify = None;
+        record.verify_cmd = verify_cmd;
+        record.verify_timeout_secs = verify_timeout_secs;
+    })
+}
+
+pub fn record_task_running_exit(
+    ctx: &RepoContext,
+    id: &str,
+    exit_code: i32,
+    verify_running: bool,
+) -> Result<()> {
+    update_record(ctx, id, |record| {
+        record.killed = false;
+        record.last_exit_code = Some(exit_code);
+        record.last_verify = verify_running.then_some(VerifyOutcome::Running);
+    })
+}
+
+pub fn record_task_killed(ctx: &RepoContext, id: &str) -> Result<()> {
+    update_record(ctx, id, |record| {
+        record.killed = true;
+        record.last_verify = None;
+    })
+}
+
+pub fn list_metadata(ctx: &RepoContext) -> Result<Vec<WorktreeRecord>> {
+    let mut entries = Vec::new();
+    for path in metadata_files(ctx)? {
+        if let Some(meta) = read_metadata(&path)? {
+            entries.push(meta);
+        }
+    }
+    Ok(entries)
+}
