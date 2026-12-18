@@ -1,0 +1,374 @@
+mod dashboard;
+mod prepare;
+mod stop;
+mod wait;
+
+pub(super) use dashboard::{dashboard, UiLaunchOptions};
+pub(super) use prepare::spawn;
+use prepare::{allocate_task_ids, create_task_record, rollback_created, sandbox_policy};
+use stop::stop_and_wait;
+pub(super) use stop::{stop_all, stop_task, StopOutcome};
+use wait::wait_for_tasks;
+
+use crate::{
+    adapter::{self, CommandSpec},
+    config::CageConfig,
+    git::{
+        self,
+        worktree::{self, TaskLease, WorktreeRecord},
+        RepoContext,
+    },
+    observer::verifier::DEFAULT_VERIFY_TIMEOUT,
+    runner::{
+        tailer::LogTracker,
+        worker::{self, WorkerJob},
+    },
+    sandbox::{self, create_driver, SandboxTier},
+};
+use anyhow::{bail, Context, Result};
+use std::{fs, path::Path, time::Duration};
+
+#[derive(Default)]
+pub(super) struct RunOptions {
+    pub(super) agent: Vec<String>,
+    pub(super) prompt: Option<String>,
+    pub(super) resume: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) base: Option<String>,
+    pub(super) verify: Option<String>,
+    pub(super) verify_timeout: Option<u64>,
+    pub(super) wait: bool,
+    pub(super) ui: bool,
+    pub(super) no_sandbox: bool,
+    pub(super) unsafe_auto_approve: bool,
+    pub(super) passthrough: Vec<String>,
+}
+
+struct LaunchedTask {
+    id: String,
+    agent: String,
+    branch: String,
+    port: u16,
+    log_tracker: Option<LogTracker>,
+}
+
+struct PreparedLaunch {
+    job: WorkerJob,
+    lease: TaskLease,
+    branch: String,
+    port: u16,
+}
+
+struct ResolvedAgent {
+    agent_id: String,
+    command: CommandSpec,
+}
+
+pub(super) fn run(options: RunOptions) -> Result<()> {
+    let ctx = git::discover(Path::new("."))?;
+    let config = CageConfig::load(&ctx.repo_root)?;
+    let mut launched = dispatch(&ctx, &config, &options)?;
+    if options.wait {
+        return wait_for_tasks(&ctx, &mut launched);
+    }
+    if options.ui {
+        let focus = launched.first().map(|task| task.id.as_str());
+        return dashboard(
+            &ctx,
+            config,
+            focus,
+            UiLaunchOptions {
+                no_sandbox: options.no_sandbox,
+                unsafe_auto_approve: options.unsafe_auto_approve,
+            },
+        );
+    }
+    for task in &launched {
+        println!(
+            "Started {} agent={} branch={} port={}",
+            task.id, task.agent, task.branch, task.port
+        );
+    }
+    Ok(())
+}
+
+fn resolve_agents(
+    ctx: &RepoContext,
+    config: &CageConfig,
+    options: &RunOptions,
+) -> Result<Vec<ResolvedAgent>> {
+    if options.agent.iter().any(|name| name.trim().is_empty()) {
+        bail!("Specify at least one non-empty agent via -a/--agent");
+    }
+    let disabled = options.no_sandbox || config.sandbox.disable;
+    let driver = create_driver(disabled);
+    let tier = driver.tier();
+    let effective_unsafe = options.unsafe_auto_approve || config.sandbox.allow_unsafe_auto_approve;
+
+    let mut warned = false;
+    let count = options.agent.len().max(1);
+    let mut resolved = Vec::with_capacity(count);
+    for index in 0..count {
+        let agent = options.agent.get(index).map(String::as_str);
+        let adapter = adapter::resolve_adapter(agent, &options.passthrough, config)?;
+        if adapter.id() != "generic" {
+            let _ = adapter::require_prompt(adapter.id(), options.prompt.as_deref())?;
+        }
+        let auto_approve = adapter_auto_approve(adapter.id(), tier, effective_unsafe, &mut warned)?;
+        let command = adapter.build_command(
+            options.prompt.as_deref(),
+            auto_approve,
+            &options.passthrough,
+        )?;
+        check_executable(&command, &ctx.repo_root)?;
+        resolved.push(ResolvedAgent {
+            agent_id: adapter.id().to_owned(),
+            command,
+        });
+    }
+
+    Ok(resolved)
+}
+
+fn dispatch(
+    ctx: &RepoContext,
+    config: &CageConfig,
+    options: &RunOptions,
+) -> Result<Vec<LaunchedTask>> {
+    if let Some(id) = &options.resume {
+        if options.agent.len() > 1 {
+            bail!("--resume cannot be combined with multiple --agent values");
+        }
+
+        return dispatch_resume(ctx, config, id, options).map(|task| vec![task]);
+    }
+    let resolved = resolve_agents(ctx, config, options)?;
+    let disabled = options.no_sandbox || config.sandbox.disable;
+    let verify = VerifyOptions::resolve(config, options.verify.clone(), options.verify_timeout);
+    let mut existing = worktree::existing_task_ids(ctx)?;
+    let ids = allocate_task_ids(&mut existing, options.name.as_deref(), &options.agent)?;
+    let base_commit = git::run_git(
+        &ctx.repo_root,
+        &["rev-parse", options.base.as_deref().unwrap_or("HEAD")],
+    )?;
+
+    let single = resolved.len() == 1;
+    let mut prepared = Vec::with_capacity(resolved.len());
+    let mut created = Vec::new();
+
+    for (id, agent) in ids.into_iter().zip(resolved) {
+        let result = (|| {
+            let (record, _, lease) = create_task_record(
+                ctx,
+                config,
+                &id,
+                &base_commit,
+                Some(agent.agent_id),
+                &verify,
+            )?;
+            created.push(id);
+            if !Path::new(&agent.command.program).is_absolute() {
+                check_executable(&agent.command, &record.path)?;
+            }
+            PreparedLaunch::new(ctx, config, record, lease, agent.command, disabled, false)
+        })();
+        match result {
+            Ok(mut plan) => {
+                if !single {
+                    plan.job
+                        .extra_env
+                        .push(("CAGE_RACE_AGENT".into(), plan.job.agent_label.clone()));
+                }
+                prepared.push(plan);
+            }
+            Err(error) => {
+                drop(prepared);
+                return Err(rollback_created(ctx, &created, error));
+            }
+        }
+    }
+    let mut launched = Vec::with_capacity(prepared.len());
+    let mut plans = prepared.into_iter();
+    while let Some(plan) = plans.next() {
+        match plan.launch(ctx, options.wait && single) {
+            Ok(task) => launched.push(task),
+            Err(error) => {
+                drop(plans);
+                stop_and_wait(ctx, &created[..launched.len()], Duration::from_secs(5));
+                return Err(rollback_created(ctx, &created, error));
+            }
+        }
+    }
+    Ok(launched)
+}
+
+impl PreparedLaunch {
+    fn new(
+        ctx: &RepoContext,
+        config: &CageConfig,
+        record: WorktreeRecord,
+        lease: TaskLease,
+        command: CommandSpec,
+        disabled: bool,
+        append_log: bool,
+    ) -> Result<Self> {
+        let policy = sandbox_policy(ctx, &record, config, &command, disabled)?;
+        let task = record.task;
+        let job = WorkerJob {
+            id: task.id,
+            agent_label: task.agent.context("Missing task agent")?,
+            command,
+            extra_env: Vec::new(),
+            verify_cmd: record.verify_cmd,
+            verify_timeout_secs: record.verify_timeout_secs,
+            policy,
+            persist_logs: config.persist_logs,
+            max_log_bytes: config.max_log_bytes,
+            scrollback: config.scrollback,
+            append_log,
+        };
+        Ok(Self {
+            job,
+            lease,
+            branch: task.branch,
+            port: task.port,
+        })
+    }
+
+    fn launch(mut self, ctx: &RepoContext, stream: bool) -> Result<LaunchedTask> {
+        let job = &mut self.job;
+        let log_tracker = if stream && job.persist_logs {
+            Some(LogTracker::at_end(&worktree::log_path(ctx, &job.id)?)?)
+        } else {
+            None
+        };
+        job.extra_env
+            .push(("CAGE_PORT".into(), self.port.to_string()));
+        job.extra_env.push(("CAGE_TASK_ID".into(), job.id.clone()));
+        let job_path = worker::write_job(ctx, job)?;
+        if let Err(error) = worker::launch_worker(ctx, &job_path, self.lease) {
+            let _ = fs::remove_file(&job_path);
+            return Err(error.context(format!("Starting worker for task '{}'", job.id)));
+        }
+        Ok(LaunchedTask {
+            id: self.job.id,
+            agent: self.job.agent_label,
+            branch: self.branch,
+            port: self.port,
+            log_tracker,
+        })
+    }
+}
+
+fn dispatch_resume(
+    ctx: &RepoContext,
+    config: &CageConfig,
+    id: &str,
+    request: &RunOptions,
+) -> Result<LaunchedTask> {
+    let id = worktree::sanitize_id(id);
+    worktree::load_metadata(ctx, &id)?.with_context(|| format!("Unknown task '{id}'"))?;
+    let lease = worktree::acquire_launch_lease(ctx, &id)?;
+    let mut record = worktree::load_resume_record(ctx, &id)?;
+    let disabled = request.no_sandbox || config.sandbox.disable;
+    let driver = create_driver(disabled);
+    let tier = driver.tier();
+    let effective_unsafe = request.unsafe_auto_approve || config.sandbox.allow_unsafe_auto_approve;
+    let agent_arg = request
+        .agent
+        .first()
+        .map(String::as_str)
+        .or_else(|| record.agent.as_deref().filter(|name| *name != "generic"));
+    if agent_arg.is_none() && request.passthrough.is_empty() {
+        bail!(
+            "Task '{id}' has no resumable agent. Use cage run -r {id} --agent <name> or cage run -r {id} -- <cmd...>"
+        );
+    }
+    let adapter = adapter::resolve_adapter(agent_arg, &request.passthrough, config)?;
+    if adapter.id() != "generic" {
+        let _ = adapter::require_prompt(adapter.id(), request.prompt.as_deref())?;
+    }
+    let mut warned = false;
+    let auto_approve = adapter_auto_approve(adapter.id(), tier, effective_unsafe, &mut warned)?;
+    let has_run = record.has_run || record.last_exit_code.is_some() || record.killed;
+    let should_resume = record.agent.as_deref() == Some(adapter.id()) && has_run;
+    let command = if should_resume {
+        adapter.resume_command(
+            request.prompt.as_deref(),
+            auto_approve,
+            &request.passthrough,
+        )?
+    } else {
+        adapter.build_command(
+            request.prompt.as_deref(),
+            auto_approve,
+            &request.passthrough,
+        )?
+    };
+    check_executable(&command, &record.path)?;
+
+    let verify = VerifyOptions::resolve(
+        config,
+        request.verify.clone().or(record.verify_cmd),
+        request.verify_timeout.or(record.verify_timeout_secs),
+    );
+    record.task.agent = Some(adapter.id().to_owned());
+    record.verify_cmd = verify.command;
+    record.verify_timeout_secs = verify.timeout_secs;
+    PreparedLaunch::new(ctx, config, record, lease, command, disabled, true)?
+        .launch(ctx, request.wait)
+}
+
+fn adapter_auto_approve(
+    adapter_id: &str,
+    tier: SandboxTier,
+    effective_unsafe: bool,
+    warned: &mut bool,
+) -> Result<bool> {
+    if adapter_id == "generic" {
+        return Ok(false);
+    }
+    if tier != SandboxTier::OsFilesystem && !effective_unsafe {
+        bail!(
+            "Agent adapter '{adapter_id}' needs auto-approval for non-interactive background execution without OS filesystem sandboxing. Pass --unsafe-auto-approve or set sandbox.allow_unsafe_auto_approve = true in .cage.toml (sandbox tier: {tier})"
+        );
+    }
+    if tier != SandboxTier::OsFilesystem && effective_unsafe && !*warned {
+        eprintln!(
+            "Warning: enabling agent auto-approval without OS filesystem sandboxing (sandbox tier: {tier})"
+        );
+        *warned = true;
+    }
+    Ok(sandbox::should_auto_approve(tier, effective_unsafe))
+}
+
+fn check_executable(command: &CommandSpec, cwd: &Path) -> Result<()> {
+    which::which_in(&command.program, std::env::var_os("PATH"), cwd)
+        .with_context(|| format!("Cannot find executable {}", command.program))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct VerifyOptions {
+    command: Option<String>,
+    timeout_secs: Option<u64>,
+}
+
+impl VerifyOptions {
+    fn resolve(config: &CageConfig, command: Option<String>, seconds: Option<u64>) -> Self {
+        let configured = config.verify.as_ref();
+        let command = command.or_else(|| configured.and_then(|v| v.command()).map(str::to_owned));
+        let timeout_secs = seconds.or_else(|| {
+            command.as_ref().map(|_| {
+                configured
+                    .map(|v| v.timeout())
+                    .unwrap_or(DEFAULT_VERIFY_TIMEOUT)
+                    .as_secs()
+            })
+        });
+        Self {
+            command,
+            timeout_secs,
+        }
+    }
+}

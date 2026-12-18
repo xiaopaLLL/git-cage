@@ -9,6 +9,10 @@ fn main() -> Result<()> {
             let rest: Vec<std::ffi::OsString> = args.collect();
             return git_cage::sandbox::run_sandbox_exec_trampoline(&rest);
         }
+        if first == "__worker" {
+            let rest: Vec<std::ffi::OsString> = args.collect();
+            return git_cage::runner::worker::run_worker_command(&rest);
+        }
     }
 
     git_cage::cli::run_cli()

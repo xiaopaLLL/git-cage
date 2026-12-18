@@ -3,6 +3,10 @@ use crate::{
     config::CageConfig,
     event::VerifyOutcome,
     git::{self, worktree, RepoContext},
+    runner::{
+        tailer::{LogTracker, LogUpdate},
+        SignalShutdown,
+    },
     sandbox::detect_host_tier,
 };
 use anyhow::{ensure, Context, Result};
@@ -11,6 +15,7 @@ use std::{
     env::consts::{ARCH, OS},
     io::{self, Write},
     path::Path,
+    time::Duration,
 };
 
 #[derive(Serialize)]
@@ -27,8 +32,15 @@ struct TaskRow<'a> {
 }
 
 fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Result<TaskRow<'a>> {
-    let state = if worktree::is_task_active(ctx, &record.id)? {
-        "ACTIVE".into()
+    let active = worktree::is_task_active(ctx, &record.id)?;
+    let state = if active {
+        if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
+            "VERIFYING".into()
+        } else {
+            "ACTIVE".into()
+        }
+    } else if record.killed {
+        "KILLED".into()
     } else if let Some(code) = record.last_exit_code {
         format!("EXITED({code})")
     } else {
@@ -37,6 +49,7 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
     let verify = match &record.last_verify {
         Some(VerifyOutcome::Passed { .. }) => "PASS".into(),
         Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
+        Some(VerifyOutcome::Running) if !active => "INTERRUPTED".into(),
         Some(VerifyOutcome::Running) => "RUNNING".into(),
         Some(VerifyOutcome::Pending) => "PENDING".into(),
         None => "-".into(),
@@ -144,18 +157,58 @@ fn tail_lines(bytes: &[u8], lines: usize) -> &[u8] {
     &bytes[start..]
 }
 
-pub(super) fn logs(id: &str, tail: Option<usize>) -> Result<()> {
+pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
     let id = worktree::sanitize_id(id);
-    if let Some(bytes) = worktree::read_log(&ctx, &id)? {
+    let initial = worktree::read_log(&ctx, &id)?;
+    let exists = initial.is_some()
+        || worktree::load_metadata(&ctx, &id)?.is_some()
+        || ctx.worktrees_dir.join(&id).is_dir();
+    if !follow {
+        if let Some(bytes) = initial {
+            let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
+            io::stdout().write_all(output).context("Writing task log")?;
+        } else {
+            ensure!(exists, "Unknown task '{id}'");
+            println!("No logs recorded for task '{id}'.");
+        }
+        return Ok(());
+    }
+    ensure!(exists, "Unknown task '{id}'");
+    let log_path = worktree::log_path(&ctx, &id)?;
+    let mut stdout = io::stdout();
+    let mut tracker = if let Some(bytes) = initial {
         let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
-        io::stdout().write_all(output).context("Writing task log")?;
-    } else {
-        ensure!(
-            worktree::load_metadata(&ctx, &id)?.is_some() || ctx.worktrees_dir.join(&id).is_dir(),
-            "Unknown task '{id}'"
-        );
+        stdout.write_all(output).context("Writing task log")?;
+        stdout.flush().context("Flushing task log")?;
+        LogTracker::from_content(&bytes)
+    } else if !worktree::is_task_active(&ctx, &id)? {
         println!("No logs recorded for task '{id}'.");
+        return Ok(());
+    } else {
+        LogTracker::new()
+    };
+    let shutdown = SignalShutdown::new()?;
+    loop {
+        if shutdown.interrupted() {
+            return Ok(());
+        }
+        let active = worktree::is_task_active(&ctx, &id)?;
+        match tracker.poll(&log_path)? {
+            LogUpdate::Appended(bytes) | LogUpdate::Reset(bytes) => {
+                if !bytes.is_empty() {
+                    stdout
+                        .write_all(&bytes)
+                        .context("Writing followed task log")?;
+                    stdout.flush().context("Flushing followed task log")?;
+                }
+            }
+            LogUpdate::Unchanged | LogUpdate::Missing => {}
+        }
+        if !active {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
     }
     Ok(())
 }

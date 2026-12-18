@@ -4,14 +4,12 @@ mod run;
 use crate::{
     config::CageConfig,
     git::{self, worktree},
-    runner::TaskManager,
-    sandbox::{self, create_driver},
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use inspect::{accept_task, clean, doctor, open_task};
-use run::{dashboard, race, resume, run, spawn, RunOptions};
-use std::{path::Path, sync::mpsc};
+use run::{dashboard, run, spawn, stop_all, stop_task, RunOptions, StopOutcome, UiLaunchOptions};
+use std::path::Path;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,18 +40,20 @@ pub enum Commands {
         #[arg(long)]
         base: Option<String>,
     },
-    /// Run an agent or a command in a new worktree.
+    /// Start a background task or resume one with -r <ID>.
     ///
-    /// Uses the host sandbox tier reported by doctor. Agent auto-approval
-    /// defaults to on only with OS filesystem sandboxing.
+    /// Background workers run detached and stream output to the task log.
     Run {
-        /// Use a built-in or configured agent adapter.
-        #[arg(short, long)]
-        agent: Option<String>,
-        /// Pass a prompt to the agent.
+        /// Built-in or configured agent adapter(s), comma-separated.
+        #[arg(short, long, value_delimiter = ',')]
+        agent: Vec<String>,
+        /// Non-empty prompt for the agent (required for built-in and custom adapters).
         #[arg(short, long)]
         prompt: Option<String>,
-        /// Set the task ID (default: run-<timestamp>).
+        /// Resume an existing task ID instead of creating a new worktree.
+        #[arg(short, long, value_name = "ID", conflicts_with_all = ["name", "base"])]
+        resume: Option<String>,
+        /// Set the task ID, or ID prefix for multi-agent runs (default: run-<timestamp>).
         #[arg(long)]
         name: Option<String>,
         /// Start the task branch at this Git revision (default: HEAD).
@@ -65,74 +65,40 @@ pub enum Commands {
         /// Override the verification timeout (default 300 seconds).
         #[arg(long, value_name = "SECONDS")]
         verify_timeout: Option<u64>,
-        /// Stream terminal output without opening the dashboard.
-        #[arg(long)]
-        no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags by default.
+        /// Wait for completion, streaming output for a single task or a summary table.
+        #[arg(long, conflicts_with = "ui")]
+        wait: bool,
+        /// Open the unified dashboard focused on the first launched task.
+        #[arg(long, conflicts_with = "wait")]
+        ui: bool,
+        /// Disable sandboxing. Agents require explicit unsafe auto-approval.
         #[arg(long)]
         no_sandbox: bool,
-        /// Enable agent auto-approval flags even without OS filesystem sandboxing
+        /// Enable agent auto-approval flags even without OS filesystem sandboxing.
         #[arg(long)]
         unsafe_auto_approve: bool,
         /// Command to run after --, or extra arguments for the selected agent.
         #[arg(last = true)]
         passthrough: Vec<String>,
     },
-    /// Continue an agent session in an existing task worktree.
-    Resume {
-        /// Task ID from cage list.
-        id: String,
-        /// Use a built-in or configured agent adapter.
-        #[arg(short, long)]
-        agent: Option<String>,
-        /// Pass a prompt to the agent.
-        #[arg(short, long)]
-        prompt: Option<String>,
-        /// Run this shell command after success, overriding the configured check.
+    /// Stop an active background task.
+    Stop {
+        /// Task ID to stop.
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        id: Option<String>,
+        /// Stop every active task in this repository.
         #[arg(long)]
-        verify: Option<String>,
-        /// Override the verification timeout (default 300 seconds).
-        #[arg(long, value_name = "SECONDS")]
-        verify_timeout: Option<u64>,
-        /// Stream terminal output without opening the dashboard.
-        #[arg(long)]
-        no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags by default.
-        #[arg(long)]
-        no_sandbox: bool,
-        /// Enable agent auto-approval flags even without OS filesystem sandboxing
-        #[arg(long)]
-        unsafe_auto_approve: bool,
-        /// Command to run after --, or extra arguments for the selected agent.
-        #[arg(last = true)]
-        passthrough: Vec<String>,
+        all: bool,
     },
-    /// Compare agents on the same prompt.
-    Race {
-        /// Comma-separated adapter names (at least one required).
-        #[arg(long, value_delimiter = ',')]
-        agents: Vec<String>,
-        /// Give every contender this prompt.
-        #[arg(short, long)]
-        prompt: String,
-        /// Run this shell command after each successful task, overriding the configured check.
-        #[arg(long)]
-        verify: Option<String>,
-        /// Override the verification timeout (default 300 seconds).
-        #[arg(long, value_name = "SECONDS")]
-        verify_timeout: Option<u64>,
-        /// Print a results table without opening the dashboard.
-        #[arg(long)]
-        no_tui: bool,
-        /// Disable sandboxing and omit agent auto-approval flags by default.
+    /// Show the unified live dashboard for all tasks.
+    Ui {
+        /// Disable sandboxing when resuming tasks from the dashboard.
         #[arg(long)]
         no_sandbox: bool,
-        /// Enable agent auto-approval flags even without OS filesystem sandboxing
+        /// Enable agent auto-approval flags even without OS filesystem sandboxing.
         #[arg(long)]
         unsafe_auto_approve: bool,
     },
-    /// Show the dashboard for existing worktrees.
-    Ui,
     /// List task status, verification results and change counts.
     List {
         /// Print the task list as JSON.
@@ -141,6 +107,7 @@ pub enum Commands {
     },
     /// Show changes since the task's starting commit.
     Diff {
+        /// Task ID from cage list.
         id: String,
         /// Omit the patch and show only statistics and untracked paths.
         #[arg(long)]
@@ -148,10 +115,14 @@ pub enum Commands {
     },
     /// Write saved task terminal output to stdout.
     Logs {
+        /// Task ID from cage list.
         id: String,
         /// Show only the last N lines.
         #[arg(long, value_name = "LINES")]
         tail: Option<usize>,
+        /// Follow a running task's log until it finishes.
+        #[arg(short, long)]
+        follow: bool,
     },
     /// Open a task worktree.
     Open {
@@ -205,7 +176,6 @@ pub fn run_cli() -> Result<()> {
                 &config,
                 &worktree::sanitize_id(&name),
                 base.as_deref(),
-                None,
             )?;
             println!(
                 "Spawned {} path={} branch={} port={} copied={} symlinked={}",
@@ -222,86 +192,64 @@ pub fn run_cli() -> Result<()> {
         Commands::Run {
             agent,
             prompt,
+            resume,
             name,
             base,
             verify,
             verify_timeout,
-            no_tui,
+            wait,
+            ui,
             no_sandbox,
             unsafe_auto_approve,
             passthrough,
         } => run(RunOptions {
             agent,
             prompt,
+            resume,
             name,
             base,
             verify,
             verify_timeout,
-            no_tui,
+            wait,
+            ui,
             no_sandbox,
             unsafe_auto_approve,
             passthrough,
         })?,
-        Commands::Resume {
-            id,
-            agent,
-            prompt,
-            verify,
-            verify_timeout,
-            no_tui,
-            no_sandbox,
-            unsafe_auto_approve,
-            passthrough,
-        } => resume(
-            &id,
-            RunOptions {
-                name: None,
-                base: None,
-                agent,
-                prompt,
-                verify,
-                verify_timeout,
-                no_tui,
-                no_sandbox,
-                unsafe_auto_approve,
-                passthrough,
-            },
-        )?,
-        Commands::Race {
-            agents,
-            prompt,
-            verify,
-            verify_timeout,
-            no_tui,
-            no_sandbox,
-            unsafe_auto_approve,
-        } => {
-            race(
-                agents,
-                &prompt,
-                verify,
-                verify_timeout,
-                no_tui,
-                no_sandbox,
-                unsafe_auto_approve,
-            )?;
+        Commands::Stop { id, all } => {
+            let ctx = git::discover(Path::new("."))?;
+            if all {
+                let stopped = stop_all(&ctx)?;
+                if stopped.is_empty() {
+                    println!("No active tasks.");
+                } else {
+                    println!("Stopped {} tasks: {}", stopped.len(), stopped.join(", "));
+                }
+            } else if let Some(id) = id {
+                match stop_task(&ctx, &id)? {
+                    StopOutcome::Stopped => println!("Stopped {id}"),
+                    StopOutcome::NotRunning => println!("Task '{id}' is not running."),
+                }
+            }
         }
         Commands::List { json } => inspect::list(json)?,
         Commands::Diff { id, stat } => inspect::diff(&id, stat)?,
-        Commands::Logs { id, tail } => inspect::logs(&id, tail)?,
-        Commands::Ui => {
+        Commands::Logs { id, tail, follow } => inspect::logs(&id, tail, follow)?,
+        Commands::Ui {
+            no_sandbox,
+            unsafe_auto_approve,
+        } => {
             let ctx = git::discover(Path::new("."))?;
-            let (tx, rx) = mpsc::channel();
             let config = CageConfig::load(&ctx.repo_root)?;
-            let mut manager = TaskManager::new(tx.clone())
-                .with_scrollback(config.scrollback)
-                .with_repo_context(ctx.clone());
-            for record in worktree::list_metadata(&ctx)? {
-                manager.register_record(record);
-            }
-            let driver = create_driver(config.sandbox.disable);
-            let auto_approve = sandbox::should_auto_approve(driver.tier(), false);
-            dashboard(&ctx, &mut manager, rx, tx, driver.as_ref(), auto_approve)?;
+            dashboard(
+                &ctx,
+                config,
+                None,
+                UiLaunchOptions {
+                    no_sandbox,
+                    unsafe_auto_approve,
+                },
+            )?;
         }
         Commands::Open { id, with } => {
             let ctx = git::discover(Path::new("."))?;
