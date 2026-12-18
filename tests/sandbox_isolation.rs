@@ -45,7 +45,7 @@ impl TempRepo {
                 "CAGE_TEST_ALLOWED",
                 self.0.join("allowed_when_disabled.txt"),
             )
-            .args(["run", "--no-tui", "--name", id]);
+            .args(["run", "--wait", "--name", id]);
         if disabled {
             cage.arg("--no-sandbox");
         }
@@ -211,55 +211,51 @@ mod unix {
     }
 
     #[test]
-    fn run_and_race_require_explicit_approval_without_sandbox() -> Result<()> {
-        for subcommand in ["run", "race"] {
-            for unsafe_approval in [false, true] {
-                let repo = TempRepo::new()?;
-                fs::write(
-                    repo.0.join(".cage.toml"),
-                    r#"
+    fn run_requires_explicit_approval_without_sandbox() -> Result<()> {
+        for unsafe_approval in [false, true] {
+            let repo = TempRepo::new()?;
+            fs::write(
+                repo.0.join(".cage.toml"),
+                r#"
 [adapters.local]
 program = "sh"
 args = ["-c", 'echo "$@" > received', "local"]
 auto_approve_args = ["--yes"]
 "#,
-                )?;
-                let mut command = Command::new(CAGE);
-                command.current_dir(&repo.0).args([
-                    subcommand,
-                    "--no-tui",
-                    "--no-sandbox",
-                    "--prompt",
-                    "hello",
-                ]);
-                if subcommand == "race" {
-                    command.args(["--agents", "local"]);
-                } else {
-                    command.args(["--agent", "local"]);
-                }
-                if unsafe_approval {
-                    command.arg("--unsafe-auto-approve");
-                }
-                let output = command.output()?;
-                ensure!(output.status.success(), "{output:?}");
-                let warning = String::from_utf8(output.stderr)?;
-                assert_eq!(
-                    warning.contains(
-                        "auto-approval without OS filesystem sandboxing (sandbox tier: Disabled)"
-                    ),
-                    unsafe_approval
-                );
-                let tasks = worktree::list_metadata(&git::discover(&repo.0)?)?;
-                let received = fs::read_to_string(tasks[0].path.join("received"))?;
-                assert_eq!(
-                    received.trim(),
-                    if unsafe_approval {
-                        "--yes hello"
-                    } else {
-                        "hello"
-                    }
-                );
+            )?;
+            let mut command = Command::new(CAGE);
+            command.current_dir(&repo.0).args([
+                "run",
+                "--wait",
+                "--no-sandbox",
+                "--prompt",
+                "hello",
+                "--agent",
+                "local",
+            ]);
+            if unsafe_approval {
+                command.arg("--unsafe-auto-approve");
             }
+            let output = command.output()?;
+            if !unsafe_approval {
+                assert!(!output.status.success(), "{output:?}");
+                let error = String::from_utf8(output.stderr)?;
+                assert!(
+                    error.contains("--unsafe-auto-approve")
+                        && error.contains("allow_unsafe_auto_approve"),
+                    "{error}"
+                );
+                assert!(!repo.0.join(".cage").exists());
+                continue;
+            }
+            ensure!(output.status.success(), "{output:?}");
+            let warning = String::from_utf8(output.stderr)?;
+            assert!(warning.contains(
+                "auto-approval without OS filesystem sandboxing (sandbox tier: Disabled)"
+            ));
+            let tasks = worktree::list_metadata(&git::discover(&repo.0)?)?;
+            let received = fs::read_to_string(tasks[0].path.join("received"))?;
+            assert_eq!(received.trim(), "--yes hello");
         }
         Ok(())
     }

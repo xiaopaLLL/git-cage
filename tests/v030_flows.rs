@@ -1,0 +1,947 @@
+#![cfg(unix)]
+
+use anyhow::{ensure, Context, Result};
+use git_cage::{
+    event::VerifyOutcome,
+    git::{
+        self, run_git,
+        worktree::{self, WorktreeRecord},
+    },
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const CAGE: &str = env!("CARGO_BIN_EXE_cage");
+
+struct TempRepo(PathBuf);
+
+impl TempRepo {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cage-v030-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)?;
+        let repo = Self(path);
+        run_git(&repo.0, &["init", "-q", "-b", "main"])?;
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("user.name", "Cage Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            run_git(&repo.0, &["config", key, value])?;
+        }
+        fs::write(repo.0.join("tracked"), "original\n")?;
+        run_git(&repo.0, &["add", "tracked"])?;
+        run_git(&repo.0, &["commit", "-q", "-m", "initial"])?;
+        Ok(repo)
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(CAGE)
+            .current_dir(&self.0)
+            .args(args)
+            .output()?)
+    }
+
+    fn cage(&self, args: &[&str]) -> Result<String> {
+        let output = self.output(args)?;
+        ensure!(
+            output.status.success(),
+            "cage {args:?} failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn commit_config(&self, config: &str) -> Result<()> {
+        fs::write(self.0.join(".cage.toml"), config)?;
+        run_git(&self.0, &["add", ".cage.toml"])?;
+        run_git(&self.0, &["commit", "-q", "-m", "config"])?;
+        Ok(())
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_until(timeout: Duration, mut check: impl FnMut() -> Result<bool>) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if check()? {
+            return Ok(());
+        }
+        ensure!(start.elapsed() < timeout, "condition timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_record(
+    ctx: &git::RepoContext,
+    id: &str,
+    predicate: impl Fn(&WorktreeRecord) -> bool,
+) -> Result<WorktreeRecord> {
+    let start = Instant::now();
+    loop {
+        let record = worktree::load_metadata(ctx, id)?
+            .with_context(|| format!("Missing metadata for {id}"))?;
+        if predicate(&record) {
+            return Ok(record);
+        }
+        ensure!(start.elapsed() < Duration::from_secs(8), "metadata timeout");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_inactive(ctx: &git::RepoContext, id: &str) -> Result<WorktreeRecord> {
+    let start = Instant::now();
+    loop {
+        if !worktree::is_task_active(ctx, id)? {
+            return worktree::load_metadata(ctx, id)?.context("Missing task metadata");
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "task {id} stayed active"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_file(path: &PathBuf) -> Result<String> {
+    let start = Instant::now();
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                return Ok(text);
+            }
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "missing file {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_alive(pid: &str) -> Result<bool> {
+    Ok(Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?
+        .success())
+}
+
+#[test]
+fn detached_worker_lifecycle_and_metadata() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let start = Instant::now();
+    let output = repo.output(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "detached",
+        "--verify",
+        "sleep 0.4; echo VERIFY-OK",
+        "--verify-timeout",
+        "7",
+        "--",
+        "sh",
+        "-c",
+        "echo START; sleep 0.8; echo END",
+    ])?;
+    ensure!(output.status.success(), "{output:?}");
+    assert!(start.elapsed() < Duration::from_secs(2), "cage run blocked");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("Started detached")
+            && stdout.contains("agent=generic")
+            && stdout.contains("branch=cage/detached")
+            && stdout.contains("port="),
+        "{stdout}"
+    );
+    let ctx = git::discover(&repo.0)?;
+    assert!(worktree::is_task_active(&ctx, "detached")?);
+    assert!(!worktree::worker_job_path(&ctx, "detached")?.exists());
+    let error = worktree::acquire_task_lease(&ctx, "detached")
+        .err()
+        .context("active task lease should block")?;
+    assert!(error.to_string().contains("currently active"), "{error}");
+
+    let started = wait_record(&ctx, "detached", |record| {
+        record.has_run && record.verify_cmd.is_some()
+    })?;
+    assert!(!started.killed);
+    assert_eq!(started.verify_timeout_secs, Some(7));
+    assert_eq!(
+        started.verify_cmd.as_deref(),
+        Some("sleep 0.4; echo VERIFY-OK")
+    );
+    assert!(worktree::is_task_active(&ctx, "detached")?);
+
+    wait_record(&ctx, "detached", |record| {
+        record.last_verify == Some(VerifyOutcome::Running)
+    })?;
+    assert!(worktree::is_task_active(&ctx, "detached")?);
+
+    let finished = wait_inactive(&ctx, "detached")?;
+    assert_eq!(finished.last_exit_code, Some(0));
+    assert!(finished.has_run && !finished.killed);
+    assert_eq!(finished.verify_timeout_secs, Some(7));
+    assert_eq!(
+        finished.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "VERIFY-OK".into()
+        })
+    );
+    let log = worktree::read_log(&ctx, "detached")?.context("Missing log")?;
+    let log = String::from_utf8_lossy(&log);
+    assert!(log.contains("START") && log.contains("END"), "{log}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(worktree::log_path(&ctx, "detached")?)?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_terminates_running_worker_and_reaps_process_tree() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "sleeper",
+        "--",
+        "sh",
+        "-c",
+        "sleep 30 & echo $! > child.pid; echo READY; wait",
+    ])?;
+    let ctx = git::discover(&repo.0)?;
+    wait_record(&ctx, "sleeper", |record| record.has_run)?;
+    let pid_file = ctx.worktrees_dir.join("sleeper").join("child.pid");
+    let pid = wait_file(&pid_file)?;
+    assert!(pid_alive(&pid)?);
+    let output = repo.cage(&["stop", "sleeper"])?;
+    assert!(output.contains("Stopped sleeper"), "{output}");
+    let record = wait_inactive(&ctx, "sleeper")?;
+    assert!(record.killed);
+    assert!(record.last_exit_code.is_none());
+    assert!(!worktree::stop_path(&ctx, "sleeper")?.exists());
+    wait_until(Duration::from_secs(3), || Ok(!pid_alive(&pid)?))?;
+    let listed = repo.cage(&["list"])?;
+    assert!(listed.contains("KILLED"), "{listed}");
+    let lease = worktree::acquire_task_lease(&ctx, "sleeper")?;
+    drop(lease);
+
+    // Not running and unknown tasks are reported without side effects.
+    let output = repo.cage(&["stop", "sleeper"])?;
+    assert!(output.contains("not running"), "{output}");
+    let stale = worktree::stop_path(&ctx, "sleeper")?;
+    fs::write(&stale, b"")?;
+    repo.cage(&["stop", "sleeper"])?;
+    assert!(!stale.exists());
+    let unknown = repo.output(&["stop", "missing"])?;
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8(unknown.stderr)?.contains("Unknown task 'missing'"));
+
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "symlink-stop",
+        "--",
+        "sh",
+        "-c",
+        "sleep 30",
+    ])?;
+    wait_record(&ctx, "symlink-stop", |record| record.has_run)?;
+    let sentinel = worktree::stop_path(&ctx, "symlink-stop")?;
+    let target = repo.0.join("stop-target");
+    fs::write(&target, "keep")?;
+    std::os::unix::fs::symlink(&target, &sentinel)?;
+    let refused = repo.output(&["stop", "symlink-stop"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("Refusing stop sentinel symlink"));
+    assert_eq!(fs::read(&target)?, b"keep");
+    fs::remove_file(&sentinel)?;
+    repo.cage(&["stop", "symlink-stop"])?;
+    Ok(())
+}
+
+#[test]
+fn stop_cancels_verification_and_stops_all_active_tasks() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "verifier",
+        "--verify",
+        "sleep 30 & echo $! > verify.pid; wait",
+        "--",
+        "sh",
+        "-c",
+        "echo AGENT-DONE",
+    ])?;
+    let ctx = git::discover(&repo.0)?;
+    wait_record(&ctx, "verifier", |record| {
+        record.last_verify == Some(VerifyOutcome::Running)
+    })?;
+    let pid_file = ctx.worktrees_dir.join("verifier").join("verify.pid");
+    let pid = wait_file(&pid_file)?;
+    assert!(pid_alive(&pid)?);
+    let output = repo.cage(&["stop", "verifier"])?;
+    assert!(output.contains("Stopped verifier"), "{output}");
+    let record = wait_inactive(&ctx, "verifier")?;
+    assert!(record.killed);
+    assert!(record.last_verify.is_none());
+    assert_eq!(record.last_exit_code, Some(0));
+    assert!(!worktree::stop_path(&ctx, "verifier")?.exists());
+    wait_until(Duration::from_secs(3), || Ok(!pid_alive(&pid)?))?;
+
+    for name in ["all-a", "all-b"] {
+        repo.cage(&[
+            "run",
+            "--no-sandbox",
+            "--name",
+            name,
+            "--",
+            "sh",
+            "-c",
+            "sleep 30",
+        ])?;
+    }
+    for name in ["all-a", "all-b"] {
+        wait_record(&ctx, name, |record| record.has_run)?;
+    }
+    let output = repo.cage(&["stop", "--all"])?;
+    assert!(output.contains("Stopped 2 tasks"), "{output}");
+    for name in ["all-a", "all-b"] {
+        let record = wait_inactive(&ctx, name)?;
+        assert!(record.killed, "{name}");
+        assert!(!worktree::stop_path(&ctx, name)?.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn logs_follow_streams_live_and_ctrl_c_keeps_worker_alive() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "follow",
+        "--",
+        "sh",
+        "-c",
+        "echo ONE; sleep 0.3; echo TWO; sleep 0.3; echo THREE",
+    ])?;
+    let mut child = Command::new(CAGE)
+        .current_dir(&repo.0)
+        .args(["logs", "-f", "follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().context("Missing stdout")?;
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || -> Result<String> {
+        let mut reader = BufReader::new(stdout);
+        let mut output = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            output.push_str(&line);
+            let _ = line_tx.send(());
+        }
+        Ok(output)
+    });
+    line_rx.recv_timeout(Duration::from_secs(5))?;
+    assert!(
+        child.try_wait()?.is_none(),
+        "logs -f exited before worker finished"
+    );
+    let status = child.wait()?;
+    assert!(status.success());
+    let output = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+    let one = output.find("ONE").context("Missing ONE")?;
+    let two = output.find("TWO").context("Missing TWO")?;
+    let three = output.find("THREE").context("Missing THREE")?;
+    assert!(one < two && two < three, "{output}");
+
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "long-follow",
+        "--",
+        "sh",
+        "-c",
+        "echo READY; sleep 30",
+    ])?;
+    let ctx = git::discover(&repo.0)?;
+    wait_until(Duration::from_secs(5), || {
+        Ok(worktree::read_log(&ctx, "long-follow")?
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("READY"))
+            .unwrap_or(false))
+    })?;
+    let mut logs = Command::new(CAGE)
+        .current_dir(&repo.0)
+        .args(["logs", "-f", "long-follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = logs.stdout.take().context("Missing logs stdout")?;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 64];
+    while !String::from_utf8_lossy(&seen).contains("READY") {
+        let n = stdout.read(&mut buf)?;
+        ensure!(n > 0, "logs -f closed before printing READY");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert!(Command::new("kill")
+        .args(["-INT", &logs.id().to_string()])
+        .status()?
+        .success());
+    let status = logs.wait()?;
+    assert!(status.success());
+    assert!(worktree::is_task_active(&ctx, "long-follow")?);
+    repo.cage(&["stop", "long-follow"])?;
+    Ok(())
+}
+
+#[test]
+fn multi_agent_ids_deduplicate_and_respect_base_revision() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let older = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+    fs::write(repo.0.join("tracked"), "newer\n")?;
+    run_git(&repo.0, &["commit", "-q", "-am", "newer"])?;
+    repo.commit_config(
+        r#"
+[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.a]
+program = "sh"
+args = ["-c", 'printf "%s:%s" "{prompt}" "$CAGE_RACE_AGENT" > info.txt']
+[adapters.b]
+program = "sh"
+args = ["-c", 'printf "%s:%s" "{prompt}" "$CAGE_RACE_AGENT" > info.txt']
+"#,
+    )?;
+    let table = repo.cage(&[
+        "run", "--wait", "-a", "a,b", "-p", "go", "--name", "batch", "--base", &older,
+    ])?;
+    for (id, agent) in [("batch-a", "a"), ("batch-b", "b")] {
+        let row = table
+            .lines()
+            .find(|line| line.starts_with(id))
+            .with_context(|| format!("Missing {id} in {table}"))?;
+        assert!(row.contains(agent), "{row}");
+        let ctx = git::discover(&repo.0)?;
+        let record = worktree::load_metadata(&ctx, id)?.context("Missing record")?;
+        assert_eq!(run_git(&record.path, &["rev-parse", "HEAD"])?, older);
+        assert_eq!(
+            fs::read_to_string(record.path.join("info.txt"))?,
+            format!("go:{agent}")
+        );
+    }
+    let ctx = git::discover(&repo.0)?;
+    assert_eq!(worktree::list_metadata(&ctx)?.len(), 2);
+
+    let table = repo.cage(&[
+        "run", "--wait", "-a", "a,b", "-p", "go", "--name", "batch", "--base", &older,
+    ])?;
+    for id in ["batch-a-2", "batch-b-2"] {
+        assert!(
+            table.lines().any(|line| line.starts_with(id)),
+            "missing {id} in {table}"
+        );
+    }
+    assert_eq!(worktree::list_metadata(&ctx)?.len(), 4);
+
+    let table = repo.cage(&[
+        "run", "--wait", "-a", "a,a", "-p", "go", "--name", "dup", "--base", &older,
+    ])?;
+    for id in ["dup-a-1", "dup-a-2"] {
+        assert!(
+            table.lines().any(|line| line.starts_with(id)),
+            "missing {id} in {table}"
+        );
+    }
+    let records = worktree::list_metadata(&ctx)?;
+    assert_eq!(records.len(), 6);
+    let ids: std::collections::BTreeSet<_> = records.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(ids.len(), 6);
+    let paths: std::collections::BTreeSet<_> = records.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths.len(), 6);
+
+    let collision = repo.output(&[
+        "run",
+        "--name",
+        "batch-a",
+        "--no-sandbox",
+        "--",
+        "sh",
+        "-c",
+        "true",
+    ])?;
+    assert!(!collision.status.success());
+    let error = String::from_utf8(collision.stderr)?;
+    assert!(
+        error.contains("already exists") && error.contains("cage run -r batch-a"),
+        "{error}"
+    );
+    assert_eq!(worktree::list_metadata(&ctx)?.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn resume_selects_build_or_resume_and_inherits_or_overrides_verify() -> Result<()> {
+    let repo = TempRepo::new()?;
+    repo.commit_config(
+        r#"
+[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.local]
+program = "sh"
+args = ["-c", 'printf "BUILD:%s" "{prompt}" > cmd.txt; cat cmd.txt']
+resume_args = ["-c", 'printf "RESUME:%s" "{prompt}" > cmd.txt; cat cmd.txt']
+[adapters.other]
+program = "sh"
+args = ["-c", 'printf "OTHER:%s" "{prompt}" > cmd.txt; cat cmd.txt']
+"#,
+    )?;
+    let ctx = git::discover(&repo.0)?;
+    repo.cage(&["spawn", "empty"])?;
+    let tree = ctx.worktrees_dir.join("empty");
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-r",
+        "empty",
+        "-a",
+        "local",
+        "-p",
+        "first",
+        "--verify",
+        "cat cmd.txt",
+        "--verify-timeout",
+        "9",
+    ])?;
+    assert!(output.contains("BUILD:first"), "{output}");
+    assert_eq!(fs::read_to_string(tree.join("cmd.txt"))?, "BUILD:first");
+    let record = worktree::load_metadata(&ctx, "empty")?.context("Missing record")?;
+    assert_eq!(record.agent.as_deref(), Some("local"));
+    assert!(record.has_run && !record.killed);
+    assert_eq!(record.verify_cmd.as_deref(), Some("cat cmd.txt"));
+    assert_eq!(record.verify_timeout_secs, Some(9));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "BUILD:first".into()
+        })
+    );
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-r",
+        "empty",
+        "-p",
+        "second",
+    ])?;
+    assert!(output.contains("RESUME:second"), "{output}");
+    let record = worktree::load_metadata(&ctx, "empty")?.context("Missing record")?;
+    assert_eq!(record.agent.as_deref(), Some("local"));
+    assert_eq!(record.verify_cmd.as_deref(), Some("cat cmd.txt"));
+    assert_eq!(record.verify_timeout_secs, Some(9));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "RESUME:second".into()
+        })
+    );
+    let log_bytes = worktree::read_log(&ctx, "empty")?.context("Missing log")?;
+    let log = String::from_utf8_lossy(&log_bytes);
+    assert!(log.contains("BUILD:first") && log.contains("RESUME:second"));
+    assert!(!log.contains("--- cage resume ---"));
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-r",
+        "empty",
+        "-a",
+        "other",
+        "-p",
+        "third",
+    ])?;
+    assert!(output.contains("OTHER:third"), "{output}");
+    let record = worktree::load_metadata(&ctx, "empty")?.context("Missing record")?;
+    assert_eq!(record.agent.as_deref(), Some("other"));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "OTHER:third".into()
+        })
+    );
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-r",
+        "empty",
+        "-a",
+        "local",
+        "-p",
+        "fourth",
+        "--verify",
+        "printf override",
+        "--verify-timeout",
+        "2",
+    ])?;
+    assert!(
+        output.contains("BUILD:fourth") && output.contains("override"),
+        "{output}"
+    );
+    let record = worktree::load_metadata(&ctx, "empty")?.context("Missing record")?;
+    assert_eq!(record.verify_cmd.as_deref(), Some("printf override"));
+    assert_eq!(record.verify_timeout_secs, Some(2));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "override".into()
+        })
+    );
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-r",
+        "empty",
+        "-p",
+        "fifth",
+    ])?;
+    assert!(output.contains("RESUME:fifth"), "{output}");
+    assert_eq!(fs::read_to_string(tree.join("cmd.txt"))?, "RESUME:fifth");
+    let record = worktree::load_metadata(&ctx, "empty")?.context("Missing record")?;
+    assert_eq!(record.verify_cmd.as_deref(), Some("printf override"));
+    assert_eq!(record.verify_timeout_secs, Some(2));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "override".into()
+        })
+    );
+
+    let collision = repo.output(&[
+        "run",
+        "--name",
+        "empty",
+        "--no-sandbox",
+        "--",
+        "sh",
+        "-c",
+        "true",
+    ])?;
+    assert!(!collision.status.success());
+    let error = String::from_utf8(collision.stderr)?;
+    assert!(
+        error.contains("already exists") && error.contains("cage run -r empty"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn prompt_requirement_and_auto_approve_guard() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let output = repo.output(&["run", "--name", "needs-prompt", "-a", "codex"])?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("requires a non-empty prompt"), "{error}");
+    assert!(!repo.0.join(".cage").exists());
+
+    repo.commit_config(
+        r#"
+[adapters.local]
+program = "sh"
+args = ["-c", 'printf "%s" "$*" > args.txt', "_"]
+auto_approve_args = ["--yes"]
+prompt_flag = "-p"
+"#,
+    )?;
+    let output = repo.output(&[
+        "run",
+        "--name",
+        "blank",
+        "--no-sandbox",
+        "-a",
+        "local",
+        "-p",
+        "   ",
+    ])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("requires a non-empty prompt"));
+    assert!(!repo.0.join(".cage").exists());
+
+    let output = repo.cage(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "--name",
+        "generic-ok",
+        "--",
+        "sh",
+        "-c",
+        "echo generic-ok",
+    ])?;
+    assert!(output.contains("generic-ok"), "{output}");
+    let ctx = git::discover(&repo.0)?;
+    assert_eq!(
+        worktree::load_metadata(&ctx, "generic-ok")?
+            .context("Missing record")?
+            .agent
+            .as_deref(),
+        Some("generic")
+    );
+
+    let output = repo.output(&[
+        "run",
+        "--name",
+        "guard-fail",
+        "--no-sandbox",
+        "-a",
+        "local",
+        "-p",
+        "hello",
+    ])?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains("--unsafe-auto-approve")
+            && error.contains("sandbox.allow_unsafe_auto_approve = true")
+            && error.contains("sandbox tier: Disabled"),
+        "{error}"
+    );
+    assert_eq!(worktree::list_metadata(&ctx)?.len(), 1);
+
+    repo.commit_config(
+        r#"
+[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.local]
+program = "sh"
+args = ["-c", 'printf "%s" "$*" > args.txt', "_"]
+auto_approve_args = ["--yes"]
+prompt_flag = "-p"
+"#,
+    )?;
+    let output = repo.output(&[
+        "run",
+        "--wait",
+        "--no-sandbox",
+        "-a",
+        "local",
+        "-p",
+        "hello",
+        "--name",
+        "allowed",
+    ])?;
+    ensure!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("auto-approval without OS filesystem sandboxing (sandbox tier: Disabled)"),
+        "{stderr}"
+    );
+    let record = worktree::load_metadata(&ctx, "allowed")?.context("Missing record")?;
+    assert_eq!(
+        fs::read_to_string(record.path.join("args.txt"))?,
+        "--yes -p hello"
+    );
+    Ok(())
+}
+
+#[test]
+fn accept_lock_serializes_and_rejects_symlink() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    repo.cage(&["spawn", "alpha"])?;
+    let tree = ctx.worktrees_dir.join("alpha");
+    fs::write(tree.join("solution"), "result")?;
+
+    let lock = worktree::lock_accept(&ctx)?;
+    let mut child = Command::new(CAGE)
+        .current_dir(&repo.0)
+        .args(["accept", "alpha"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait()?.is_none(),
+        "accept must wait for the repo-wide accept lock"
+    );
+    drop(lock);
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "accept failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(repo.0.join("solution"))?, b"result");
+    assert!(!tree.exists());
+
+    repo.cage(&["spawn", "beta"])?;
+    let accept_lock = ctx.cage_dir.join("accept.lock");
+    let _ = fs::remove_file(&accept_lock);
+    let target = repo.0.join("target");
+    fs::write(&target, "safe")?;
+    std::os::unix::fs::symlink(&target, &accept_lock)?;
+    let error = worktree::lock_accept(&ctx).unwrap_err().to_string();
+    assert!(error.contains("Refusing symlink"), "{error}");
+    assert_eq!(fs::read(&target)?, b"safe");
+    fs::remove_file(&accept_lock)?;
+    Ok(())
+}
+
+#[test]
+fn worker_startup_failure_rolls_back_new_worktree() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    let log = worktree::log_path(&ctx, "broken")?;
+    fs::create_dir_all(&log)?;
+    let output = repo.output(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "broken",
+        "--",
+        "sh",
+        "-c",
+        "echo never",
+    ])?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("regular log file"), "{error}");
+    assert!(worktree::list_metadata(&ctx)?.is_empty());
+    assert!(!ctx.worktrees_dir.join("broken").exists());
+    assert!(run_git(&repo.0, &["branch", "--list", "cage/broken"])?.is_empty());
+    assert!(!worktree::worker_job_path(&ctx, "broken")?.exists());
+    assert!(!worktree::stop_path(&ctx, "broken")?.exists());
+    Ok(())
+}
+
+#[test]
+fn stop_at_pty_or_verifier_exit_wins_over_success() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    for (id, cmd, check) in [
+        ("exit-stop", ": > \"$1\"", None),
+        ("before-verify", ": > \"$1\"", Some("touch unexpected")),
+        (
+            "finish-stop",
+            "exit 0",
+            Some(": > ../../locks/finish-stop.stop"),
+        ),
+    ] {
+        let sentinel = worktree::stop_path(&ctx, id)?;
+        let mut args = vec!["run", "--no-sandbox", "--name", id, "--wait"];
+        if let Some(check) = check {
+            args.extend(["--verify", check]);
+        }
+        args.extend([
+            "--",
+            "sh",
+            "-c",
+            cmd,
+            "sh",
+            sentinel.to_str().context("Invalid stop path")?,
+        ]);
+        let output = repo.output(&args)?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("stopped"), "{error}");
+        let record = wait_inactive(&ctx, id)?;
+        assert!(record.killed);
+        assert_eq!(record.last_verify, None);
+        assert!(!record.path.join("unexpected").exists());
+        assert!(!sentinel.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_inherits_timeout_even_when_first_run_had_no_check() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = git::discover(&repo.0)?;
+    repo.cage(&[
+        "run",
+        "--wait",
+        "--name",
+        "delayed",
+        "--verify-timeout",
+        "7",
+        "--",
+        "git",
+        "--version",
+    ])?;
+    let record = wait_inactive(&ctx, "delayed")?;
+    assert!(record.verify_cmd.is_none());
+    assert_eq!(record.verify_timeout_secs, Some(7));
+    repo.commit_config("[verify]\ncommand='echo checked'\ntimeout_secs=17\n")?;
+    repo.cage(&["run", "--wait", "-r", "delayed", "--", "git", "--version"])?;
+    let record = wait_inactive(&ctx, "delayed")?;
+    assert_eq!(record.verify_timeout_secs, Some(7));
+    assert_eq!(
+        record.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "checked".into()
+        })
+    );
+    repo.cage(&[
+        "run",
+        "--wait",
+        "-r",
+        "delayed",
+        "--verify-timeout",
+        "4",
+        "--",
+        "git",
+        "--version",
+    ])?;
+    assert_eq!(wait_inactive(&ctx, "delayed")?.verify_timeout_secs, Some(4));
+    Ok(())
+}

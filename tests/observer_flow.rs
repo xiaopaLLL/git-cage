@@ -68,6 +68,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
     let ctx = git::discover(&repo.0)?;
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx.clone());
+    let mut snapshots = Vec::new();
     for id in ["task-b", "task-a"] {
         let path = create_worktree(&ctx, id, None)?;
         fs::create_dir(path.join("assets"))?;
@@ -76,21 +77,30 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
         std::os::unix::fs::symlink("shared.txt", path.join("linked"))?;
         #[cfg(not(unix))]
         fs::write(path.join("linked"), "link placeholder")?;
-        manager.register_record(WorktreeRecord {
-            last_exit_code: None,
-            last_verify: None,
-            hydrated_symlinks: vec!["linked".into()],
-            task: WorktreeMetadata {
-                id: id.into(),
-                branch: branch_name(id),
-                agent: None,
-                base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
-                path,
-                port: 4000,
-                hydrated_copies: vec![Path::new(".").join("assets")],
+        snapshots.push(git_cage::runner::TaskSnapshot {
+            active: false,
+            worktree_exists: true,
+            record: WorktreeRecord {
+                last_exit_code: None,
+                last_verify: None,
+                hydrated_symlinks: vec!["linked".into()],
+                killed: false,
+                has_run: false,
+                verify_cmd: None,
+                verify_timeout_secs: None,
+                task: WorktreeMetadata {
+                    id: id.into(),
+                    branch: branch_name(id),
+                    agent: None,
+                    base_commit: Some(run_git(&repo.0, &["rev-parse", "HEAD"])?),
+                    path,
+                    port: 4000,
+                    hydrated_copies: vec![Path::new(".").join("assets")],
+                },
             },
         });
     }
+    manager.apply_snapshots(&snapshots);
     let _radar = ConflictRadar::start(manager.worktree_targets(), Duration::from_millis(100), tx)?;
     let next = || -> Result<ConflictSnapshot> {
         let AppEvent::ConflictSnapshot(snapshot) = rx.recv_timeout(Duration::from_secs(5))? else {
@@ -251,7 +261,7 @@ fn cli_headless_verify_pass_and_fail() -> Result<()> {
     let run = |id: &str, verify: Option<&str>| -> Result<(bool, String)> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cage"));
         cmd.current_dir(&repo.0)
-            .args(["run", "--no-tui", "--name", id]);
+            .args(["run", "--wait", "--name", id]);
         if let Some(check) = verify {
             cmd.args(["--verify", check]);
         }
@@ -344,7 +354,7 @@ fn cli_timeout_overrides_verify_table() -> Result<()> {
     )?;
     let output = Command::new(env!("CARGO_BIN_EXE_cage"))
         .current_dir(&repo.0)
-        .args(["run", "--no-tui", "--verify-timeout", "0", "--", "true"])
+        .args(["run", "--wait", "--verify-timeout", "0", "--", "true"])
         .output()?;
     assert!(!output.status.success());
     assert!(
@@ -402,7 +412,7 @@ mod process_cleanup {
             .current_dir(&repo.0)
             .args([
                 "run",
-                "--no-tui",
+                "--wait",
                 "--name",
                 "sigterm-test",
                 "--",

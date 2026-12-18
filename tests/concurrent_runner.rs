@@ -68,16 +68,12 @@ impl Drop for TempRepo {
 }
 
 #[test]
-fn concurrent_tasks_route_output_input_resize_and_exit() -> Result<()> {
+fn concurrent_tasks_route_output_resize_and_exit() -> Result<()> {
     let repo = TempRepo::new()?;
     let (tx, rx) = mpsc::channel();
     let mut manager = TaskManager::new(tx);
     manager.spawn_task(
-        repo.task(
-            "a",
-            r#"printf '\033[32mready\033[0m\n'; read line; echo "$PREFIX:$line""#,
-            "echo \x1b[32mready\x1b[0m& set /p line=& echo !PREFIX!:!line!",
-        ),
+        repo.task("a", r#"printf '\033[32mready\033[0m\n'"#, "echo ready"),
         None,
     )?;
     manager.spawn_task(
@@ -97,7 +93,6 @@ fn concurrent_tasks_route_output_input_resize_and_exit() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut dirty = BTreeSet::new();
-    let mut sent = false;
     // The reader and waiter are independent. Require both output and exit notifications.
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
@@ -110,22 +105,10 @@ fn concurrent_tasks_route_output_input_resize_and_exit() -> Result<()> {
             }
             other => panic!("Unexpected event {other:?}"),
         }
-        if !sent
+        if !manager.any_running()
             && dirty.contains("a")
             && dirty.contains("b")
             && a.lock().unwrap().screen().contents().contains("ready")
-        {
-            assert!(manager.get("a").unwrap().is_running());
-            manager.get("a").unwrap().write_input(b"hello\r")?;
-            sent = true;
-        }
-        if !manager.any_running()
-            && sent
-            && a.lock()
-                .unwrap()
-                .screen()
-                .contents()
-                .contains("received:hello")
             && b.lock().unwrap().screen().contents().contains("three")
         {
             break;

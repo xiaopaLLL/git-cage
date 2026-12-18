@@ -94,7 +94,7 @@ fn doctor_inside_and_outside_repo() -> Result<()> {
 #[test]
 fn headless_port_and_cleanup() -> Result<()> {
     let repo = TempRepo::new()?;
-    let mut args = vec!["run", "--no-tui", "--name", "smoke", "--"];
+    let mut args = vec!["run", "--wait", "--name", "smoke", "--"];
     #[cfg(unix)]
     args.extend(["sh", "-c", r#"printf "CAGE_PORT=%s\n" "$CAGE_PORT""#]);
     #[cfg(windows)]
@@ -123,7 +123,7 @@ fn headless_port_and_cleanup() -> Result<()> {
 fn headless_streams_every_line_once() -> Result<()> {
     let repo = TempRepo::new()?;
     fs::write(repo.0.join(".cage.toml"), "scrollback = 0\n")?;
-    let mut args = vec!["run", "--no-tui", "--name", "lines", "--"];
+    let mut args = vec!["run", "--wait", "--name", "lines", "--"];
     #[cfg(unix)]
     args.extend([
         "sh",
@@ -152,7 +152,7 @@ fn headless_preserves_escape_sequences_and_finishes_partial_lines() -> Result<()
     let repo = TempRepo::new()?;
     let output = repo.cage(&[
         "run",
-        "--no-tui",
+        "--wait",
         "--",
         "sh",
         "-c",

@@ -1,21 +1,21 @@
 use anyhow::{ensure, Result};
 use git_cage::{
-    adapter::CommandSpec,
     config::CageConfig,
     event::VerifyOutcome,
     git::{current_branch, diff::*, discover, init_cage_dir, run_git, worktree::*, RepoContext},
-    runner::pty_worker::{PtySpawnConfig, PtyWorker},
     sandbox::hydrate::hydrate_worktree,
 };
+use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Arc, Mutex,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -284,7 +284,7 @@ fn absolute_missing_binary_leaves_no_tasks() -> Result<()> {
         .current_dir(&repo.0)
         .args([
             "run",
-            "--no-tui",
+            "--wait",
             "--name",
             "missing-bin",
             "--",
@@ -304,7 +304,7 @@ fn missing_relative_program_rolls_back_after_hydration() -> Result<()> {
     let program = Path::new(".").join("cage-missing-program");
     let output = Command::new(env!("CARGO_BIN_EXE_cage"))
         .current_dir(&repo.0)
-        .args(["run", "--no-tui", "--name", "relative", "--"])
+        .args(["run", "--wait", "--name", "relative", "--"])
         .arg(program)
         .output()?;
     assert!(!output.status.success());
@@ -319,7 +319,7 @@ fn inspect_headless_run_and_clean_saved_output() -> Result<()> {
     let ctx = discover(&repo.0)?;
     let stdout = repo.cage(&[
         "run",
-        "--no-tui",
+        "--wait",
         "--no-sandbox",
         "--name",
         "demo",
@@ -361,7 +361,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
     task.agent = Some("generic".into());
     task.base_commit = Some(run_git(&tree, &["rev-parse", "HEAD"])?);
     save_metadata(&ctx, &task)?;
-    record_task_exit(&ctx, "demo", 0)?;
+    record_task_running_exit(&ctx, "demo", 0, false)?;
     record_task_verify(
         &ctx,
         "demo",
@@ -433,13 +433,13 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
 }
 
 #[test]
-fn disabling_logs_keeps_stdout_and_exit_status() -> Result<()> {
+fn disabling_logs_keeps_exit_status_without_log_output() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     fs::write(repo.0.join(".cage.toml"), "persist_logs = false")?;
     let stdout = repo.cage(&[
         "run",
-        "--no-tui",
+        "--wait",
         "--no-sandbox",
         "--name",
         "quiet",
@@ -447,7 +447,7 @@ fn disabling_logs_keeps_stdout_and_exit_status() -> Result<()> {
         "git",
         "--version",
     ])?;
-    assert!(stdout.contains("git version"));
+    assert!(stdout.is_empty());
     assert_eq!(
         load_metadata(&ctx, "quiet")?.unwrap().last_exit_code,
         Some(0)
@@ -492,7 +492,7 @@ fn run_keeps_tasks_after_nonzero_exit_or_failed_verification() -> Result<()> {
     let ctx = discover(&repo.0)?;
     for (name, command) in [("nonzero", "exit 7"), ("verify", "exit 0")] {
         let failed = repo.cage(&[
-            "run", "--no-tui", "--name", name, "--verify", "exit 5", "--", "sh", "-c", command,
+            "run", "--wait", "--name", name, "--verify", "exit 5", "--", "sh", "-c", command,
         ]);
         let message = failed.unwrap_err().to_string();
         let expected = if name == "verify" {
@@ -530,7 +530,7 @@ fn run_base_starts_at_requested_revision() -> Result<()> {
         "older",
         "--base",
         "HEAD~1",
-        "--no-tui",
+        "--wait",
         "--no-sandbox",
         "--",
         "git",
@@ -776,9 +776,10 @@ fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
         "echo $CAGE_TASK_ID-$CAGE_PORT"
     };
     let stdout = repo.cage(&[
-        "resume",
+        "run",
+        "--wait",
+        "-r",
         "again",
-        "--no-tui",
         "--no-sandbox",
         "--verify",
         verify,
@@ -807,21 +808,35 @@ fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
         })
     );
     let log = fs::read_to_string(log_path(&ctx, "again")?)?;
-    let (old, new) = log.split_once("--- cage resume ---").unwrap();
-    assert!(old.contains("first run") && new.contains("cage/again"));
+    assert!(log.contains("first run") && log.contains("cage/again"));
+    assert!(!log.contains("--- cage resume ---"));
 
     fs::write(
         repo.0.join(".cage.toml"),
-        "[adapters.local]\nprogram='git'\nresume_args=['--version']",
+        r#"[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.local]
+program = "sh"
+args = ["-c", "echo build-run"]
+resume_args = ["-c", "echo resume-run"]
+"#,
     )?;
-    for args in [&["-a", "local"][..], &[]] {
-        let mut cmd = vec!["resume", "again", "--no-tui", "--no-sandbox"];
+    for (args, expected) in [
+        (&["-a", "local", "-p", "more"][..], "build-run"),
+        (&["-p", "more"][..], "resume-run"),
+    ] {
+        let mut cmd = vec!["run", "--wait", "-r", "again", "--no-sandbox"];
         cmd.extend_from_slice(args);
-        assert!(repo.cage(&cmd)?.contains("git version"));
+        assert!(repo.cage(&cmd)?.contains(expected));
         let record = load_metadata(&ctx, "again")?.unwrap();
         assert_eq!(record.agent.as_deref(), Some("local"));
         assert_eq!(record.hydrated_symlinks, before.hydrated_symlinks);
-        assert!(record.last_verify.is_none());
+        assert_eq!(record.verify_cmd.as_deref(), Some(verify));
+        assert_eq!(record.verify_timeout_secs, Some(10));
+        assert!(matches!(
+            record.last_verify,
+            Some(VerifyOutcome::Passed { .. })
+        ));
     }
     Ok(())
 }
@@ -831,14 +846,23 @@ fn resume_failure_and_active_lease_leave_worktree_intact() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let error = repo
-        .cage(&["resume", "missing", "--no-tui", "--", "git", "--version"])
+        .cage(&[
+            "run",
+            "--wait",
+            "-r",
+            "missing",
+            "--no-sandbox",
+            "--",
+            "git",
+            "--version",
+        ])
         .unwrap_err();
     assert!(error.to_string().contains("Unknown task"));
     assert!(!ctx.cage_dir.exists());
     let tree = create_task(&ctx, "busy")?;
     fs::write(tree.join("tracked"), "keep me")?;
     let resume = |args: &[&str]| {
-        let mut cmd = vec!["resume", "busy", "--no-tui", "--no-sandbox"];
+        let mut cmd = vec!["run", "--wait", "-r", "busy", "--no-sandbox"];
         cmd.extend_from_slice(args);
         repo.cage(&cmd).unwrap_err().to_string()
     };
@@ -847,10 +871,13 @@ fn resume_failure_and_active_lease_leave_worktree_intact() -> Result<()> {
     let lease = acquire_task_lease(&ctx, "busy")?;
     assert!(resume(&["--", "git", "--version"]).contains("currently active"));
     drop(lease);
+    let before = load_metadata(&ctx, "busy")?;
     // Force a startup failure after executable validation and lease acquisition.
     fs::create_dir_all(log_path(&ctx, "busy")?)?;
     assert!(resume(&["--", "git", "--version"]).contains("regular log file"));
     ensure_task_idle(&ctx, "busy")?;
+    assert_eq!(load_metadata(&ctx, "busy")?, before);
+    assert!(!worker_job_path(&ctx, "busy")?.exists());
     assert_eq!(fs::read(tree.join("tracked"))?, b"keep me");
     assert_eq!(current_branch(&tree)?, "cage/busy");
     assert_eq!(load_metadata(&ctx, "busy")?.unwrap().path, tree);
@@ -871,9 +898,10 @@ fn resume_without_logs_persists_failed_check_and_nonzero_exit() -> Result<()> {
         ),
     ] {
         let mut cmd = vec![
-            "resume",
+            "run",
+            "--wait",
+            "-r",
             "quiet",
-            "--no-tui",
             "--no-sandbox",
             "--verify",
             "exit 5",
@@ -900,41 +928,69 @@ fn resume_without_logs_persists_failed_check_and_nonzero_exit() -> Result<()> {
 }
 
 struct Dashboard {
-    worker: PtyWorker,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>,
     rx: mpsc::Receiver<()>,
+    reader: Option<thread::JoinHandle<()>>,
 }
 
 impl Dashboard {
     fn spawn(repo: &TempRepo, args: Vec<String>) -> Result<Self> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 30,
+            cols: 120,
+            ..Default::default()
+        })?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_cage"));
+        cmd.args(&args);
+        cmd.cwd(&repo.0);
+        let child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let killer = child.clone_killer();
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(30, 120, 100)));
+        let output = Arc::clone(&parser);
         let (tx, rx) = mpsc::channel();
-        let worker = PtyWorker::spawn(
-            PtySpawnConfig {
-                command: CommandSpec {
-                    program: env!("CARGO_BIN_EXE_cage").into(),
-                    args,
-                    extra_env: vec![],
-                    rw_config_dirs: vec![],
-                },
-                cwd: repo.0.clone(),
-                env: vec![],
-                rows: 30,
-                cols: 120,
-                scrollback: 100,
-                initial_output: vec![],
-            },
-            move || {
-                let _ = tx.send(());
-            },
-            |_| {},
-        )?;
-        Ok(Self { worker, rx })
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut parser) = output.lock() {
+                            parser.process(&buf[..n]);
+                        }
+                        let _ = tx.send(());
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            master: Some(pair.master),
+            writer,
+            killer,
+            child,
+            parser,
+            rx,
+            reader: Some(handle),
+        })
+    }
+
+    fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.write_all(bytes)?;
+        self.writer.flush()?;
+        Ok(())
     }
 
     fn wait_for(&self, markers: &[&str]) -> Result<()> {
-        let screen = self.worker.parser();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let text = screen.lock().unwrap().screen().contents();
+            let text = self.parser.lock().unwrap().screen().contents();
             if markers.iter().all(|marker| text.contains(marker)) {
                 return Ok(());
             }
@@ -945,6 +1001,41 @@ impl Dashboard {
                 "Missing {markers:?} in {text}"
             );
         }
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status.exit_code() as i32));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        let _ = self.killer.kill();
+        let _ = self.child.try_wait();
+        self.master.take();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_for_idle(ctx: &RepoContext, id: &str) -> Result<WorktreeRecord> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !is_task_active(ctx, id)? {
+            return load_metadata(ctx, id)?.ok_or_else(|| anyhow::anyhow!("Missing task {id}"));
+        }
+        ensure!(Instant::now() < deadline, "Task {id} stayed active");
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -959,25 +1050,22 @@ fn dashboard_clean_retries_dirty_task_with_force_and_stays_open() -> Result<()> 
 
     let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
     dashboard.wait_for(&["Tasks: 1", "saved output"])?;
-    dashboard.worker.write_input(b"c")?;
+    dashboard.write_input(b"c")?;
     dashboard.wait_for(&["Clean task quick?", "unmerged/dirty: no"])?;
-    dashboard.worker.write_input(b"c")?;
+    dashboard.write_input(b"c")?;
     dashboard.wait_for(&["Cannot remove", "Tasks: 1", "IDLE quick"])?;
     assert_eq!(fs::read_to_string(tree.join("tracked"))?, "dirty");
     assert!(load_metadata(&ctx, "quick")?.is_some() && log.is_file());
     assert_eq!(current_branch(&tree)?, "cage/quick");
 
-    dashboard.worker.write_input(b"cf")?;
+    dashboard.write_input(b"cf")?;
     dashboard.wait_for(&["Clean task quick?", "unmerged/dirty: yes"])?;
-    dashboard.worker.write_input(b"c")?;
+    dashboard.write_input(b"c")?;
     dashboard.wait_for(&["Cleaned quick", "Tasks: 0", "No tasks."])?;
     assert!(!tree.exists() && !log.exists());
     assert_clean(&ctx)?;
-    dashboard.worker.write_input(b"q")?;
-    assert_eq!(
-        dashboard.worker.wait_timeout(Duration::from_secs(10))?,
-        Some(0)
-    );
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(10))?, Some(0));
     Ok(())
 }
 
@@ -992,27 +1080,189 @@ fn dashboard_radar_rescans_after_rejected_and_successful_clean() -> Result<()> {
     let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
     dashboard.wait_for(&["Tasks: 3", "Conflicts: 0", "IDLE alpha"])?;
 
-    dashboard.worker.write_input(b"c")?;
+    dashboard.write_input(b"c")?;
     dashboard.wait_for(&["Clean task alpha?"])?;
-    dashboard.worker.write_input(b"c")?;
+    dashboard.write_input(b"c")?;
     dashboard.wait_for(&["Cannot remove"])?;
     fs::write(beta.join("tracked"), "beta")?;
     dashboard.wait_for(&["Conflicts: 1"])?;
 
-    dashboard.worker.write_input(b"cfc")?;
+    dashboard.write_input(b"cfc")?;
     dashboard.wait_for(&["Cleaned alpha", "Tasks: 2", "Conflicts: 0"])?;
     fs::write(gamma.join("tracked"), "gamma")?;
     dashboard.wait_for(&["Conflicts: 1", "Conflict: tracked"])?;
-    dashboard.worker.write_input(b"q")?;
-    assert_eq!(
-        dashboard.worker.wait_timeout(Duration::from_secs(10))?,
-        Some(0)
-    );
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(10))?, Some(0));
     Ok(())
 }
 
 #[test]
-fn resume_from_idle_dashboard_replays_log_and_persists_fast_exit() -> Result<()> {
+fn dashboard_follow_up_prompt_replays_log_and_persists_fast_exit() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    create_task(&ctx, "quick")?;
+    let mut record = load_metadata(&ctx, "quick")?.unwrap();
+    record.agent = Some("local".into());
+    record.verify_timeout_secs = Some(11);
+    save_metadata(&ctx, &record)?;
+    fs::write(
+        repo.0.join(".cage.toml"),
+        r#"
+        verify = "echo checked"
+        [sandbox]
+        disable = true
+        allow_unsafe_auto_approve = true
+        [adapters.local]
+        program = "sh"
+        args = ["-c", "echo build-run"]
+        resume_args = ["-c", "echo resume-run"]
+    "#,
+    )?;
+    open_log_writer(&ctx, "quick", 4096, false)?.write_all(b"previous run\r\n")?;
+
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["r resume", "previous run"])?;
+    dashboard.write_input(b"r")?;
+    dashboard.wait_for(&["Follow-up Prompt"])?;
+    dashboard.write_input(b"do more\r")?;
+    dashboard.wait_for(&["Verify PASSED", "build-run"])?;
+    let finished = wait_for_idle(&ctx, "quick")?;
+    assert_eq!(finished.verify_timeout_secs, Some(11));
+    assert_eq!(finished.last_exit_code, Some(0));
+    assert_eq!(
+        finished.last_verify,
+        Some(VerifyOutcome::Passed {
+            summary: "checked".into()
+        })
+    );
+    let log = fs::read_to_string(log_path(&ctx, "quick")?)?;
+    assert!(log.contains("previous run") && log.contains("build-run"));
+    assert!(!log.contains("--- cage resume ---"));
+
+    dashboard.wait_for(&["OK quick"])?;
+    dashboard.write_input(b"r")?;
+    dashboard.wait_for(&["Follow-up Prompt"])?;
+    dashboard.write_input(b"\x1b[200~again\x1b[201~")?;
+    dashboard.write_input(b"\r")?;
+    dashboard.wait_for(&["resume-run"])?;
+    let finished = wait_for_idle(&ctx, "quick")?;
+    assert_eq!(finished.verify_timeout_secs, Some(11));
+    assert_eq!(finished.last_exit_code, Some(0));
+    let log = fs::read_to_string(log_path(&ctx, "quick")?)?;
+    assert_eq!(log.matches("previous run").count(), 1);
+    assert!(log.contains("build-run") && log.contains("resume-run"));
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(10))?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn dashboard_q_exits_without_killing_background_worker() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    repo.cage(&[
+        "run",
+        "--no-sandbox",
+        "--name",
+        "bg",
+        "--",
+        "sh",
+        "-c",
+        "echo bg-started; sleep 30",
+    ])?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&read_log(&ctx, "bg")?.unwrap_or_default())
+        .contains("bg-started")
+    {
+        ensure!(Instant::now() < deadline, "worker did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["Tasks: 1", "RUN bg", "bg-started"])?;
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
+    assert!(is_task_active(&ctx, "bg")?);
+    assert!(!load_metadata(&ctx, "bg")?.unwrap().killed);
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["Tasks: 1", "RUN bg"])?;
+    dashboard.write_input(&[0x03])?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
+    assert!(is_task_active(&ctx, "bg")?);
+    repo.cage(&["stop", "bg"])?;
+    assert!(!is_task_active(&ctx, "bg")?);
+    Ok(())
+}
+
+#[test]
+fn dashboard_run_ui_focuses_first_task_and_confirms_stop() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    create_task(&ctx, "aaa")?;
+    let mut dashboard = Dashboard::spawn(
+        &repo,
+        vec![
+            "run".into(),
+            "--ui".into(),
+            "--no-sandbox".into(),
+            "--name".into(),
+            "zzz".into(),
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "echo zzz-output; sleep 30".into(),
+        ],
+    )?;
+    dashboard.wait_for(&["Tasks: 2", "zzz · generic", "zzz-output"])?;
+    dashboard.write_input(b"x")?;
+    dashboard.wait_for(&["Confirm Stop", "Stop task zzz?"])?;
+    dashboard.write_input(b"y")?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while is_task_active(&ctx, "zzz")? {
+        ensure!(
+            Instant::now() < deadline,
+            "stop confirmation did not stop task"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(load_metadata(&ctx, "zzz")?.unwrap().killed);
+    dashboard.wait_for(&["KILL zzz"])?;
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn dashboard_live_sync_updates_tasks_and_pins_selection() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    create_task(&ctx, "alpha")?;
+    let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
+    dashboard.wait_for(&["Tasks: 1", "IDLE alpha"])?;
+    repo.cage(&["spawn", "beta"])?;
+    dashboard.wait_for(&["Tasks: 2", "beta"])?;
+    repo.cage(&["spawn", "aaa"])?;
+    dashboard.wait_for(&["Tasks: 3", "aaa"])?;
+    // Inserting a task before the selection must not change which task is selected.
+    dashboard.write_input(b"x")?;
+    dashboard.wait_for(&["Task 'alpha' is not running."])?;
+    repo.cage(&["clean", "--id", "beta"])?;
+    repo.cage(&["clean", "--id", "aaa"])?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let screen = dashboard.parser.lock().unwrap().screen().contents();
+        if screen.contains("Tasks: 1") && !screen.contains("beta") && !screen.contains("aaa") {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "live sync did not remove tasks");
+        thread::sleep(Duration::from_millis(30));
+    }
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
+    Ok(())
+}
+
+#[test]
+fn dashboard_follow_up_uses_ui_safety_flags() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     create_task(&ctx, "quick")?;
@@ -1022,45 +1272,30 @@ fn resume_from_idle_dashboard_replays_log_and_persists_fast_exit() -> Result<()>
     fs::write(
         repo.0.join(".cage.toml"),
         r#"
-        verify = "echo checked"
         [sandbox]
         disable = true
         [adapters.local]
-        program = "git"
-        resume_args = ["--version"]
+        program = "sh"
+        args = ["-c", "echo ui-follow-up"]
     "#,
     )?;
-    open_log_writer(&ctx, "quick", 4096, false)?.write_all(b"previous run\r\n")?;
-
-    for args in [vec!["ui".into()], vec!["resume".into(), "quick".into()]] {
-        let press_resume = args.len() == 1;
-        let mut dashboard = Dashboard::spawn(&repo, args)?;
-        if press_resume {
-            dashboard.wait_for(&["r resume", "previous run"])?;
-            dashboard.worker.write_input(b"r")?;
-        }
-        dashboard.wait_for(&["Verify PASSED", "git version"])?;
-        // ConPTY can clear the viewport on startup.
-        #[cfg(unix)]
-        dashboard.wait_for(&["previous run", "--- cage resume ---"])?;
-        dashboard.worker.write_input(b"q")?;
-        assert_eq!(
-            dashboard.worker.wait_timeout(Duration::from_secs(10))?,
-            Some(0)
-        );
-        let finished = load_metadata(&ctx, "quick")?.unwrap();
-        assert_eq!(finished.last_exit_code, Some(0));
-        assert_eq!(
-            finished.last_verify,
-            Some(VerifyOutcome::Passed {
-                summary: "checked".into()
-            })
-        );
-        ensure_task_idle(&ctx, "quick")?;
-    }
-    let log = fs::read_to_string(log_path(&ctx, "quick")?)?;
-    assert_eq!(log.matches("previous run").count(), 1);
-    assert_eq!(log.matches("--- cage resume ---").count(), 2);
-    assert_eq!(log.matches("git version").count(), 2);
+    let mut dashboard = Dashboard::spawn(
+        &repo,
+        vec![
+            "ui".into(),
+            "--no-sandbox".into(),
+            "--unsafe-auto-approve".into(),
+        ],
+    )?;
+    dashboard.wait_for(&["Tasks: 1", "IDLE quick"])?;
+    dashboard.write_input(b"r")?;
+    dashboard.wait_for(&["Follow-up Prompt"])?;
+    dashboard.write_input(b"hello\r")?;
+    dashboard.wait_for(&["ui-follow-up"])?;
+    let finished = wait_for_idle(&ctx, "quick")?;
+    assert_eq!(finished.last_exit_code, Some(0));
+    assert_eq!(finished.agent.as_deref(), Some("local"));
+    dashboard.write_input(b"q")?;
+    assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
     Ok(())
 }

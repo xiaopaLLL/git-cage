@@ -114,12 +114,15 @@ program = "nonexistent-race-agent-xyz"
     )?;
     run_git(&repo.0, &["commit", "-am", "configure race"])?;
     let mut args = vec![
-        "race",
-        "--agents",
+        "run",
+        "--agent",
         "local,missing",
         "--prompt",
         "hi",
-        "--no-tui",
+        "--wait",
+        "--name",
+        "missing-check",
+        "--unsafe-auto-approve",
     ];
     for disabled in [false, true] {
         if disabled {
@@ -144,18 +147,22 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let table = repo.cage(&[
-        "race",
-        "--agents",
+        "run",
+        "--agent",
         "mock-win,mock-lose",
         "--prompt",
         "build feature",
         "--verify",
         "grep -q winner-impl solution.txt",
-        "--no-tui",
+        "--wait",
+        "--name",
+        "race",
+        "--no-sandbox",
+        "--unsafe-auto-approve",
     ])?;
     for (id, agent, verdict) in [
-        ("race-mock-win-1", "mock-win", "PASS"),
-        ("race-mock-lose-2", "mock-lose", "FAIL"),
+        ("race-mock-win", "mock-win", "PASS"),
+        ("race-mock-lose", "mock-lose", "FAIL"),
     ] {
         let row = table
             .lines()
@@ -178,30 +185,27 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         );
         assert!(repo.cage(&["logs", id])?.contains("prompt:build feature"));
     }
-    let summary = repo.cage(&["accept", "race-mock-win-1"])?;
-    assert!(
-        summary.contains("cage/race-mock-win-1 -> main"),
-        "{summary}"
-    );
+    let summary = repo.cage(&["accept", "race-mock-win"])?;
+    assert!(summary.contains("cage/race-mock-win -> main"), "{summary}");
     assert_eq!(
         fs::read_to_string(repo.0.join("solution.txt"))?,
         "winner-impl\n"
     );
     assert_eq!(
         run_git(&repo.0, &["log", "-1", "--format=%s"])?,
-        "cage: snapshot changes from race-mock-win-1"
+        "cage: snapshot changes from race-mock-win"
     );
-    assert!(worktree::read_log(&ctx, "race-mock-win-1")?.is_none());
-    assert!(worktree::read_log(&ctx, "race-mock-lose-2")?.is_some());
+    assert!(worktree::read_log(&ctx, "race-mock-win")?.is_none());
+    assert!(worktree::read_log(&ctx, "race-mock-lose")?.is_some());
     let remaining = worktree::list_metadata(&ctx)?;
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].id, "race-mock-lose-2");
+    assert_eq!(remaining[0].id, "race-mock-lose");
     assert_eq!(
         fs::read_to_string(remaining[0].path.join("solution.txt"))?,
         "broken-impl\n"
     );
     repo.cage(&["clean", "--force"])?;
-    assert!(worktree::read_log(&ctx, "race-mock-lose-2")?.is_none());
+    assert!(worktree::read_log(&ctx, "race-mock-lose")?.is_none());
     repo.assert_clean()
 }
 
@@ -257,7 +261,18 @@ fn race_rolls_back_only_new_tasks_and_reports_total_failure() -> Result<()> {
     let ctx = discover(&repo.0)?;
     let race = |agents| {
         repo.output(&[
-            "race", "--agents", agents, "-p", "test", "--verify", "exit 1", "--no-tui",
+            "run",
+            "--agent",
+            agents,
+            "-p",
+            "test",
+            "--verify",
+            "exit 1",
+            "--wait",
+            "--name",
+            "race",
+            "--no-sandbox",
+            "--unsafe-auto-approve",
         ])
     };
     let invalid = race("mock-win,unknown")?;
@@ -274,14 +289,14 @@ fn race_rolls_back_only_new_tasks_and_reports_total_failure() -> Result<()> {
     );
     let failed = race("mock-win,mock-error")?;
     assert!(!failed.status.success());
-    assert!(String::from_utf8(failed.stderr)?.contains("All race contenders failed"));
+    assert!(String::from_utf8(failed.stderr)?.contains("All task contenders failed"));
     let table = String::from_utf8(failed.stdout)?;
     assert!(table
         .lines()
-        .any(|row| row.starts_with("race-mock-win-1") && row.ends_with("FAIL")));
+        .any(|row| row.starts_with("race-mock-win") && row.ends_with("FAIL")));
     assert!(table
         .lines()
-        .any(|row| row.starts_with("race-mock-error-2") && row.ends_with('-')));
+        .any(|row| row.starts_with("race-mock-error") && row.ends_with('-')));
     Ok(())
 }
 
@@ -319,8 +334,8 @@ fn missing_agents_and_tasks_are_reported_without_side_effects() -> Result<()> {
     let repo = TempRepo::new()?;
     for (args, message) in [
         (
-            vec!["race", "-p", "test", "--no-tui"],
-            "Specify at least one agent",
+            vec!["run", "-p", "test", "--wait"],
+            "Unknown or missing adapter",
         ),
         (vec!["open", "missing"], "does not exist"),
         (
@@ -345,20 +360,22 @@ fn race_uses_config_verification_and_per_task_environment() -> Result<()> {
 verify = 'test "$CAGE_RACE_AGENT" = local && test -n "$CAGE_PORT" && grep -qx "build feature" "$CAGE_TASK_ID"'
 [adapters.local]
 program = "sh"
-args = ["-c", 'echo "$1" > "$CAGE_TASK_ID"', "_"]
-auto_approve_args = ["unexpected"]
+args = ["-c", 'printf "%s" "{prompt}" > "$CAGE_TASK_ID"']
 "#,
     )?;
     let table = repo.cage(&[
-        "race",
-        "--agents",
+        "run",
+        "--agent",
         "local,local",
         "-p",
         "build feature",
-        "--no-tui",
+        "--wait",
+        "--name",
+        "env",
         "--no-sandbox",
+        "--unsafe-auto-approve",
     ])?;
-    for id in ["race-local-1", "race-local-2"] {
+    for id in ["env-local-1", "env-local-2"] {
         assert!(
             table
                 .lines()
