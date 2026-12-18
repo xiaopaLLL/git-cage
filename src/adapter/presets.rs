@@ -1,4 +1,4 @@
-use super::{AgentAdapter, CommandSpec};
+use super::{require_prompt, AgentAdapter, CommandSpec};
 use crate::config::CustomAdapterConfig;
 use anyhow::{bail, Context, Result};
 use std::{
@@ -97,10 +97,8 @@ impl AgentAdapter for CodexAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
-        let mut args = vec![];
-        if prompt.is_some() {
-            args.push("exec".into());
-        }
+        let prompt = Some(require_prompt(self.id(), prompt)?);
+        let mut args = vec!["exec".into()];
         if auto_approve {
             args.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
@@ -113,15 +111,8 @@ impl AgentAdapter for CodexAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
-        let mut args = if prompt.is_some() {
-            vec!["exec".into(), "resume".into(), "--last".into()]
-        } else {
-            vec![
-                "resume".into(),
-                "--last".into(),
-                "--include-non-interactive".into(),
-            ]
-        };
+        let prompt = Some(require_prompt(self.id(), prompt)?);
+        let mut args = vec!["exec".into(), "resume".into(), "--last".into()];
         if auto_approve {
             args.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
@@ -170,6 +161,7 @@ impl AgentAdapter for ClaudeAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
+        let prompt = Some(require_prompt(self.id(), prompt)?);
         let mut args = vec![];
         if auto_approve {
             args.push("--dangerously-skip-permissions".into());
@@ -206,6 +198,7 @@ impl AgentAdapter for AiderAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
+        let prompt = Some(require_prompt(self.id(), prompt)?);
         let mut args = vec![];
         if auto_approve {
             args.push("--yes-always".into());
@@ -247,8 +240,9 @@ impl AgentAdapter for DshAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
-        let mut args = vec![if prompt.is_some() { "headless" } else { "tui" }.into()];
-        if prompt.is_some() && auto_approve {
+        let prompt = Some(require_prompt(self.id(), prompt)?);
+        let mut args = vec!["headless".into()];
+        if auto_approve {
             args.extend(["--approval-policy".into(), "never".into()]);
         }
         Ok(command(self, builtin_args(args, tail, None, prompt)))
@@ -260,15 +254,13 @@ impl AgentAdapter for DshAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
+        let prompt = Some(require_prompt(self.id(), prompt)?);
         let has_flag = |flag: &str| {
             tail.iter()
                 .any(|arg| arg == flag || arg.split_once('=').is_some_and(|(key, _)| key == flag))
         };
-        if prompt.is_some() && !has_flag("--session-id") {
+        if !has_flag("--session-id") {
             bail!("dsh requires an explicit session id to resume; pass -- --session-id <id>");
-        }
-        if prompt.is_none() && !has_flag("--resume") {
-            bail!("dsh requires an explicit session id to resume; pass -- --resume <id> (interactive tui) or --prompt <text> -- --session-id <id>");
         }
         self.build_command(prompt, auto_approve, tail)
     }
@@ -294,6 +286,7 @@ impl AgentAdapter for GeminiAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
+        let prompt = Some(require_prompt(self.id(), prompt)?);
         let mut args = vec![];
         if auto_approve {
             args.extend(["--approval-mode".into(), "yolo".into()]);
@@ -343,10 +336,8 @@ impl AgentAdapter for OpenCodeAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
-        let mut args = vec![];
-        if prompt.is_some() {
-            args.push("run".into());
-        }
+        let prompt = Some(require_prompt(self.id(), prompt)?);
+        let mut args = vec!["run".into()];
         if auto_approve {
             args.push("--auto".into());
         }
@@ -360,9 +351,7 @@ impl AgentAdapter for OpenCodeAdapter {
         tail: &[String],
     ) -> Result<CommandSpec> {
         let mut spec = self.build_command(prompt, auto_approve, tail)?;
-        // The prompted command starts with the run subcommand.
-        spec.args
-            .insert(usize::from(prompt.is_some()), "--continue".into());
+        spec.args.insert(1, "--continue".into());
         Ok(spec)
     }
 }
@@ -419,25 +408,20 @@ impl CustomAdapter {
         auto_approve: bool,
         tail: &[String],
     ) -> Result<CommandSpec> {
+        let prompt = require_prompt(&self.id, prompt)?;
         let mut substituted = false;
         for arg in &mut args {
             if arg.contains("{prompt}") {
-                let Some(text) = prompt else {
-                    bail!(
-                        "Custom adapter '{}' requires --prompt for {{prompt}} placeholder",
-                        self.id
-                    );
-                };
-                *arg = arg.replace("{prompt}", text);
+                *arg = arg.replace("{prompt}", prompt);
                 substituted = true;
             }
         }
         if auto_approve {
             args.extend_from_slice(&self.cfg.auto_approve_args);
         }
-        if let Some(text) = prompt.filter(|_| !substituted) {
+        if !substituted {
             args.extend(self.cfg.prompt_flag.iter().cloned());
-            args.push(text.into());
+            args.push(prompt.into());
         }
         args.extend_from_slice(tail);
         Ok(command(self, args))
@@ -502,7 +486,6 @@ mod tests {
                     "tail",
                     "do more",
                 ],
-                vec!["resume", "--last", "--include-non-interactive", "tail"],
             ),
             (
                 "claude",
@@ -513,7 +496,6 @@ mod tests {
                     "-p",
                     "do more",
                 ],
-                vec!["--continue", "tail"],
             ),
             (
                 "aider",
@@ -524,7 +506,6 @@ mod tests {
                     "--message",
                     "do more",
                 ],
-                vec!["--restore-chat-history", "tail"],
             ),
             (
                 "gemini",
@@ -537,16 +518,14 @@ mod tests {
                     "--prompt",
                     "do more",
                 ],
-                vec!["--resume", "latest", "tail"],
             ),
             (
                 "opencode",
                 vec!["run", "--continue", "--auto", "tail", "do more"],
-                vec!["--continue", "tail"],
             ),
         ];
         let tail = ["tail".into()];
-        for (id, prompted, interactive) in cases {
+        for (id, prompted) in cases {
             let adapter = resolve_adapter(Some(id), &[], &CageConfig::default())?;
             let spec = adapter.resume_command(Some("do more"), true, &tail)?;
             assert_eq!(spec.program, id);
@@ -554,12 +533,12 @@ mod tests {
             assert_eq!(spec.rw_config_dirs, adapter.config_rw_paths());
             assert_eq!(
                 spec.extra_env,
-                adapter.build_command(None, false, &[])?.extra_env
+                adapter.build_command(Some("hi"), false, &[])?.extra_env
             );
-            assert_eq!(
-                adapter.resume_command(None, false, &tail)?.args,
-                interactive
-            );
+            for prompt in [None, Some(""), Some("   ")] {
+                assert!(adapter.resume_command(prompt, true, &tail).is_err());
+                assert!(adapter.build_command(prompt, true, &tail).is_err());
+            }
         }
         Ok(())
     }
@@ -567,30 +546,32 @@ mod tests {
     #[test]
     fn dsh_resume_requires_mode_specific_session_flags() -> Result<()> {
         let _repo = TempRepo::new()?;
-        for (prompt, flag, wrong) in [
-            (None, "--resume", "--session-id"),
-            (Some("more"), "--session-id", "--resume"),
+        for prompt in [None, Some(""), Some("   ")] {
+            let tail = vec!["--session-id".into(), "123".into()];
+            let error = DshAdapter
+                .resume_command(prompt, true, &tail)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("prompt"), "{error}");
+        }
+        for tail in [vec![], vec!["--resume".into(), "123".into()]] {
+            assert!(DshAdapter
+                .resume_command(Some("more"), true, &tail)
+                .unwrap_err()
+                .to_string()
+                .contains("--session-id"));
+        }
+        for tail in [
+            vec!["--session-id".into(), "123".into()],
+            vec!["--session-id=123".into()],
         ] {
-            for tail in [vec![], vec![wrong.into(), "123".into()]] {
-                assert!(DshAdapter
-                    .resume_command(prompt, true, &tail)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(flag));
-            }
-            for tail in [vec![flag.into(), "123".into()], vec![format!("{flag}=123")]] {
-                let mut expected = if prompt.is_some() {
-                    vec!["headless", "--approval-policy", "never"]
-                } else {
-                    vec!["tui"]
-                };
-                expected.extend(tail.iter().map(String::as_str));
-                expected.extend(prompt);
-                assert_eq!(
-                    DshAdapter.resume_command(prompt, true, &tail)?.args,
-                    expected
-                );
-            }
+            let mut expected = vec!["headless", "--approval-policy", "never"];
+            expected.extend(tail.iter().map(String::as_str));
+            expected.push("more");
+            assert_eq!(
+                DshAdapter.resume_command(Some("more"), true, &tail)?.args,
+                expected
+            );
         }
         Ok(())
     }
@@ -618,18 +599,15 @@ mod tests {
         let mut adapter = CustomAdapter::new("local".into(), cfg);
         let tail = ["tail".into()];
         assert!(adapter
-            .resume_command(None, false, &tail)
+            .resume_command(Some("more"), false, &tail)
             .unwrap_err()
             .to_string()
             .contains("resume_args"));
         adapter.cfg.resume_args = vec!["resume".into()];
+        assert!(adapter.resume_command(None, false, &tail).is_err());
         assert_eq!(
             adapter.resume_command(Some("more"), true, &tail)?.args,
             ["resume", "--yes", "-p", "more", "tail"]
-        );
-        assert_eq!(
-            adapter.resume_command(None, false, &tail)?.args,
-            ["resume", "tail"]
         );
         adapter.cfg.resume_args.push("text={prompt}".into());
         assert_eq!(
@@ -651,15 +629,11 @@ mod tests {
                 "codex",
                 vec!["exec", bypass, "--model", "model name", "two words"],
                 vec!["exec", "two words"],
-                vec![bypass],
-                vec![],
             ),
             (
                 "claude",
                 vec![skip, "--model", "model name", "-p", "two words"],
                 vec!["-p", "two words"],
-                vec![skip],
-                vec![],
             ),
             (
                 "aider",
@@ -671,8 +645,6 @@ mod tests {
                     "two words",
                 ],
                 vec!["--message", "two words"],
-                vec!["--yes-always"],
-                vec![],
             ),
             (
                 "dsh",
@@ -685,8 +657,6 @@ mod tests {
                     "two words",
                 ],
                 vec!["headless", "two words"],
-                vec!["tui"],
-                vec!["tui"],
             ),
             (
                 "gemini",
@@ -699,22 +669,16 @@ mod tests {
                     "two words",
                 ],
                 vec!["--prompt", "two words"],
-                vec!["--approval-mode", "yolo"],
-                vec![],
             ),
             (
                 "opencode",
                 vec!["run", "--auto", "--model", "model name", "two words"],
                 vec!["run", "two words"],
-                vec!["--auto"],
-                vec![],
             ),
         ];
         let adapters = builtin_adapters();
         assert_eq!(adapters.len(), cases.len());
-        for (adapter, (id, approved, plain, interactive_auto, interactive)) in
-            adapters.iter().zip(cases)
-        {
+        for (adapter, (id, approved, plain)) in adapters.iter().zip(cases) {
             assert_eq!(adapter.id(), id);
             let resolved = resolve_adapter(Some(id), &[], &CageConfig::default())?;
             let spec = resolved.build_command(Some("two words"), true, &tail)?;
@@ -726,14 +690,11 @@ mod tests {
                 plain,
                 "{id}"
             );
-            for (auto, mut expected) in [(true, interactive_auto), (false, interactive)] {
-                expected.extend(["--model", "model name"]);
-                assert_eq!(
-                    adapter.build_command(None, auto, &tail)?.args,
-                    expected,
-                    "{id}"
-                );
-            }
+            assert!(adapter.build_command(None, false, &tail).is_err(), "{id}");
+            assert!(
+                adapter.build_command(Some(" "), true, &tail).is_err(),
+                "{id}"
+            );
         }
         Ok(())
     }
@@ -888,7 +849,7 @@ mod tests {
             ["two words", "prefix:two words", "--yes", "tail"]
         );
         let error = adapter.build_command(None, false, &[]).unwrap_err();
-        assert!(error.to_string().contains("requires --prompt"));
+        assert!(error.to_string().contains("prompt"));
         Ok(())
     }
 
@@ -907,10 +868,7 @@ mod tests {
         let tail = ["tail".into()];
         let spec = adapter.build_command(Some("two words"), true, &tail)?;
         assert_eq!(spec.args, ["start", "--yes", "-p", "two words", "tail"]);
-        assert_eq!(
-            adapter.build_command(None, false, &tail)?.args,
-            ["start", "tail"]
-        );
+        assert!(adapter.build_command(None, false, &tail).is_err());
         Ok(())
     }
 
@@ -937,7 +895,7 @@ rw_config_dirs=["~/settings"]
                 "~/settings"
             ))?]
         );
-        assert_eq!(adapter.build_command(None, false, &[])?.args, ["start"]);
+        assert!(adapter.build_command(None, false, &[]).is_err());
         let probes = probe_adapters(&config);
         assert_eq!(probes.len(), builtin_adapters().len());
         assert!(probes

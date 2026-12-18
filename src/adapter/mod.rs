@@ -4,9 +4,10 @@ pub mod probe;
 use crate::config::CageConfig;
 use anyhow::{bail, Result};
 use presets::{builtin_adapters, CustomAdapter, GenericAdapter};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -61,4 +62,13 @@ pub fn resolve_adapter(
         name.unwrap_or(""),
         available.join(", ")
     )
+}
+
+pub fn require_prompt<'a>(adapter_id: &str, prompt: Option<&'a str>) -> Result<&'a str> {
+    match prompt.filter(|text| !text.trim().is_empty()) {
+        Some(text) => Ok(text),
+        None => bail!(
+            "Agent adapter '{adapter_id}' is non-interactive and requires a non-empty prompt; pass -p/--prompt <text>"
+        ),
+    }
 }
