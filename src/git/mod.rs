@@ -17,6 +17,19 @@ pub struct RepoContext {
     pub worktrees_dir: PathBuf,
 }
 
+fn format_command_failure(stdout: &[u8], stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    let stdout = String::from_utf8_lossy(stdout);
+    let stdout = stdout.trim();
+    match (stderr.is_empty(), stdout.is_empty()) {
+        (false, false) => format!("{stderr}\n{stdout}"),
+        (false, true) => stderr.to_owned(),
+        (true, false) => stdout.to_owned(),
+        (true, true) => "no output".to_owned(),
+    }
+}
+
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .env("LC_ALL", "C")
@@ -29,7 +42,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
         "git {args:?} in {} failed ({}): {}",
         cwd.display(),
         output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        format_command_failure(&output.stdout, &output.stderr)
     );
     Ok(output.stdout)
 }
@@ -198,5 +211,42 @@ pub(crate) mod tests {
         assert_eq!(strip_verbatim_str(r"C:\Users\runneradmin\repo"), None);
         assert_eq!(strip_verbatim_str("/tmp/repo"), None);
         assert_eq!(strip_verbatim_str(r"\\?\Volume{1234}\repo"), None);
+    }
+
+    #[test]
+    fn failure_output_preserves_stdout_and_stderr() {
+        assert_eq!(format_command_failure(b"out\n", b"err\n"), "err\nout");
+        assert_eq!(format_command_failure(b"  ", b"err\n"), "err");
+        assert_eq!(
+            format_command_failure(b"CONFLICT (content)\n", b""),
+            "CONFLICT (content)"
+        );
+        assert_eq!(format_command_failure(b" \n", b"\t"), "no output");
+    }
+
+    #[test]
+    fn git_output_includes_merge_conflict_stdout() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let root = &repo.0;
+        run_git(root, &["config", "user.name", "Test"])?;
+        run_git(root, &["config", "user.email", "test@example.invalid"])?;
+        run_git(root, &["config", "commit.gpgsign", "false"])?;
+        fs::write(root.join("README.md"), "base\n")?;
+        run_git(root, &["add", "README.md"])?;
+        run_git(root, &["commit", "-m", "base"])?;
+        run_git(root, &["checkout", "-b", "other"])?;
+        fs::write(root.join("README.md"), "other\n")?;
+        run_git(root, &["commit", "-am", "other"])?;
+        run_git(root, &["checkout", "-"])?;
+        fs::write(root.join("README.md"), "main\n")?;
+        run_git(root, &["commit", "-am", "main"])?;
+        let err = git_output(root, &["merge", "other"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CONFLICT") && err.contains("README.md"),
+            "{err}"
+        );
+        Ok(())
     }
 }

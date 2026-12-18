@@ -189,6 +189,16 @@ pub fn run_worker_command(args: &[OsString]) -> Result<()> {
     result
 }
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
 fn run_worker_inner(
     args: &[OsString],
     handshake_ok: &mut bool,
@@ -213,13 +223,25 @@ fn run_worker_inner(
     let id = job.id.clone();
     let cancelled =
         || terminate.load(Ordering::Acquire) || worktree::stop_sentinel_exists(&ctx, &id);
-    let result = run_job(&ctx, job, handshake_ok, &cancelled);
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_job(&ctx, job, handshake_ok, &cancelled)
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(anyhow::anyhow!(
+            "Worker panicked: {}",
+            panic_message(payload)
+        )),
+    };
     // No stop request can slip between this final check and lease release.
     let _transition = worktree::lock_lifecycle(&ctx)?;
     if cancelled() {
         let killed = worktree::record_task_killed(&ctx, &id);
         worktree::remove_stop_sentinel(&ctx, &id)?;
         killed?;
+    } else if let Err(ref err) = result {
+        if *handshake_ok {
+            let _ = worktree::record_task_error(&ctx, &id, &format!("{err:#}"));
+        }
     }
     drop(lease);
     result
@@ -291,7 +313,12 @@ fn run_job(
             let _ = worker.wait_timeout(Duration::from_secs(1));
             return Ok(());
         }
-        if let Some(code) = worker.wait_timeout(WORKER_POLL)? {
+        let exited = worker.wait_timeout(WORKER_POLL)?;
+        if worker.try_exit_code().is_some() {
+            // Stop any grandchild holding ConPTY open before waiting for reader drain.
+            let _ = guard.terminate();
+        }
+        if let Some(code) = exited {
             break code;
         }
     };

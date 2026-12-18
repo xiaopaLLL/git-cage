@@ -1,4 +1,4 @@
-use super::{check_directory, validate_id, RepoContext};
+use super::{check_directory, retry_windows_io, validate_id, RepoContext};
 use crate::event::VerifyOutcome;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub struct WorktreeRecord {
     pub verify_cmd: Option<String>,
     #[serde(default)]
     pub verify_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl std::ops::Deref for WorktreeRecord {
@@ -128,7 +130,7 @@ pub fn save_metadata(
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &path)
+        retry_windows_io(|| fs::rename(&tmp, &path))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -163,6 +165,30 @@ fn update_record(
     Ok(())
 }
 
+pub fn sanitize_error_message(message: &str) -> String {
+    const MAX_ERROR_CHARS: usize = 512;
+    let cleaned = message
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let end = cleaned
+        .char_indices()
+        .nth(MAX_ERROR_CHARS)
+        .map_or(cleaned.len(), |(idx, _)| idx);
+    cleaned[..end].to_owned()
+}
+
+pub fn record_task_error(ctx: &RepoContext, id: &str, message: &str) -> Result<()> {
+    let sanitized = sanitize_error_message(message);
+    update_record(ctx, id, |record| {
+        record.last_error = Some(sanitized);
+        if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
+            record.last_verify = None;
+        }
+    })
+}
+
 pub fn record_task_verify(ctx: &RepoContext, id: &str, outcome: VerifyOutcome) -> Result<()> {
     update_record(ctx, id, |record| record.last_verify = Some(outcome))
 }
@@ -180,6 +206,7 @@ pub fn mark_task_started(
         record.killed = false;
         record.last_exit_code = None;
         record.last_verify = None;
+        record.last_error = None;
         record.verify_cmd = verify_cmd;
         record.verify_timeout_secs = verify_timeout_secs;
     })
@@ -202,6 +229,7 @@ pub fn record_task_killed(ctx: &RepoContext, id: &str) -> Result<()> {
     update_record(ctx, id, |record| {
         record.killed = true;
         record.last_verify = None;
+        record.last_error = None;
     })
 }
 

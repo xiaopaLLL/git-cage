@@ -132,12 +132,12 @@ fn prepare_adapter_command(
         policy.effective_unsafe,
         &mut policy.warned,
     )?;
-    let command = if resume_agent == Some(adapter.id()) {
+    let mut command = if resume_agent == Some(adapter.id()) {
         adapter.resume_command(policy.prompt, auto_approve, policy.passthrough)?
     } else {
         adapter.build_command(policy.prompt, auto_approve, policy.passthrough)?
     };
-    check_executable(&command, cwd)?;
+    adapter::resolve::resolve_executable(&mut command, cwd)?;
     Ok(ResolvedAgent {
         agent_id: adapter.id().to_owned(),
         command,
@@ -205,10 +205,11 @@ fn dispatch(
                 &verify,
             )?;
             created.push(id);
-            if !Path::new(&agent.command.program).is_absolute() {
-                check_executable(&agent.command, &record.path)?;
+            let mut command = agent.command;
+            if !Path::new(&command.program).is_absolute() {
+                adapter::resolve::resolve_executable(&mut command, &record.path)?;
             }
-            PreparedLaunch::new(ctx, config, record, lease, agent.command, disabled, false)
+            PreparedLaunch::new(ctx, config, record, lease, command, disabled, false)
         })();
         match result {
             Ok(mut plan) => {
@@ -357,12 +358,6 @@ fn adapter_auto_approve(
         *warned = true;
     }
     Ok(sandbox::should_auto_approve(tier, effective_unsafe))
-}
-
-fn check_executable(command: &CommandSpec, cwd: &Path) -> Result<()> {
-    which::which_in(&command.program, std::env::var_os("PATH"), cwd)
-        .with_context(|| format!("Cannot find executable {}", command.program))?;
-    Ok(())
 }
 
 #[derive(Default)]

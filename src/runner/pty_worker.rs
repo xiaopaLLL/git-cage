@@ -142,6 +142,8 @@ fn process_chunk(
     Ok(())
 }
 
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct PtyWorker {
     master: Option<Box<dyn MasterPty + Send>>,
     input: Option<InputChannel>,
@@ -149,6 +151,7 @@ pub struct PtyWorker {
     pid: Option<u32>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    exited_at: Option<Instant>,
     finished: mpsc::Receiver<Result<i32>>,
     reader: Option<JoinHandle<Result<()>>>,
 }
@@ -267,6 +270,7 @@ impl PtyWorker {
             pid,
             killer,
             exit_code,
+            exited_at: None,
             finished,
             reader: None,
         };
@@ -337,6 +341,7 @@ impl PtyWorker {
                 }
                 Err(error) => return Err(error).context("PTY waiter stopped"),
             };
+            self.exited_at.get_or_insert_with(Instant::now);
             self.close_input();
             // Closing ConPTY lets the reader drain the last output and see EOF.
             self.master.take();
@@ -346,6 +351,18 @@ impl PtyWorker {
             .as_ref()
             .is_some_and(|reader| !reader.is_finished())
         {
+            if self
+                .exited_at
+                .is_some_and(|at| at.elapsed() >= READER_DRAIN_TIMEOUT)
+            {
+                // Detach a lingering reader handle (e.g. ConPTY handle kept alive)
+                // instead of hanging forever after the child already exited.
+                let _ = self.reader.take();
+                return self
+                    .try_exit_code()
+                    .context("Missing PTY exit status")
+                    .map(Some);
+            }
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Ok(None);

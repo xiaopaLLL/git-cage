@@ -1,5 +1,6 @@
 pub mod presets;
 pub mod probe;
+pub mod resolve;
 
 use crate::config::CageConfig;
 use anyhow::{bail, Result};

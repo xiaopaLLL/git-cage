@@ -15,8 +15,8 @@ pub use locks::{
 };
 pub use logs::{log_path, open_log_writer, read_log, TaskLogWriter};
 pub use store::{
-    list_metadata, load_metadata, mark_task_started, record_task_killed, record_task_running_exit,
-    record_task_verify, save_metadata, WorktreeMetadata, WorktreeRecord,
+    list_metadata, load_metadata, mark_task_started, record_task_error, record_task_killed,
+    record_task_running_exit, record_task_verify, save_metadata, WorktreeMetadata, WorktreeRecord,
 };
 use store::{metadata_files, metadata_path};
 
@@ -400,6 +400,38 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
         cleanup_control_files(ctx, id)?;
     }
     Ok(cleaned)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn is_transient_windows_io_error(raw_os_error: Option<i32>) -> bool {
+    // ERROR_ACCESS_DENIED (5, delete-pending) and ERROR_SHARING_VIOLATION (32).
+    matches!(raw_os_error, Some(5 | 32))
+}
+
+pub(super) fn retry_windows_io<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut op = op;
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 10;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+        let mut attempt = 1;
+        loop {
+            match op() {
+                Err(err)
+                    if attempt < MAX_ATTEMPTS
+                        && is_transient_windows_io_error(err.raw_os_error()) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        op()
+    }
 }
 
 #[cfg(test)]

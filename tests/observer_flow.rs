@@ -87,6 +87,7 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
                 has_run: false,
                 verify_cmd: None,
                 verify_timeout_secs: None,
+                last_error: None,
                 task: WorktreeMetadata {
                     id: id.into(),
                     branch: branch_name(id),

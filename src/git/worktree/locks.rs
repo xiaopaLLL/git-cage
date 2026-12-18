@@ -1,4 +1,4 @@
-use super::{check_directory, validate_id, RepoContext};
+use super::{check_directory, retry_windows_io, validate_id, RepoContext};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -103,7 +103,7 @@ pub fn ensure_task_idle(ctx: &RepoContext, id: &str) -> Result<()> {
 
 pub fn is_task_active(ctx: &RepoContext, id: &str) -> Result<bool> {
     let path = lock_path(ctx, id)?;
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+    let file = match retry_windows_io(|| OpenOptions::new().read(true).write(true).open(&path)) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         result => result.with_context(|| format!("Opening task lock {}", path.display()))?,
     };
@@ -222,7 +222,7 @@ pub(super) fn cleanup_control_files(ctx: &RepoContext, id: &str) -> Result<()> {
     let dir = locks_dir(ctx)?;
     for suffix in [".stop", ".job.json", ".lock"] {
         let path = dir.join(format!("{id}{suffix}"));
-        match fs::remove_file(&path) {
+        match retry_windows_io(|| fs::remove_file(&path)) {
             Err(err) if err.kind() == ErrorKind::NotFound => (),
             Ok(()) => (),
             Err(err) => return Err(err).with_context(|| format!("Removing {}", path.display())),

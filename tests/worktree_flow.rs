@@ -416,12 +416,24 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
         rows,
         serde_json::json!([{
             "id": "demo", "agent": "generic", "state": "EXITED(0)", "last_exit_code": 0,
-            "branch": "cage/demo", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2
+            "branch": "cage/demo", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2,
+            "last_error": null
         }])
     );
     let lease = acquire_task_lease(&ctx, "demo")?;
     assert!(repo.cage(&["list"])?.contains("ACTIVE"));
     drop(lease);
+    record_task_error(&ctx, "demo", "post-run\nfailure")?;
+    let rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
+    assert_eq!(rows[0]["last_error"], "post-run failure");
+    let table = repo.cage(&["list"])?;
+    assert!(table.contains("error: post-run failure"), "{table}");
+    let mut err_task = load_metadata(&ctx, "demo")?.unwrap();
+    err_task.last_exit_code = None;
+    save_metadata(&ctx, &err_task)?;
+    let table = repo.cage(&["list"])?;
+    assert!(table.contains("ERROR"), "{table}");
+    assert!(table.contains("error: post-run failure"), "{table}");
     repo.cage(&["clean", "--id", "demo", "--force"])?;
     assert!(!log_path(&ctx, "demo")?.exists());
     assert!(repo
@@ -927,13 +939,36 @@ fn resume_without_logs_persists_failed_check_and_nonzero_exit() -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct DsrScanner {
+    matched: usize,
+}
+
+impl DsrScanner {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+
+    fn advance(&mut self, byte: u8) -> bool {
+        if byte == Self::QUERY[self.matched] {
+            self.matched += 1;
+            if self.matched == Self::QUERY.len() {
+                self.matched = 0;
+                return true;
+            }
+        } else {
+            self.matched = usize::from(byte == Self::QUERY[0]);
+        }
+        false
+    }
+}
+
 struct Dashboard {
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Box<dyn Write + Send>,
+    writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     child: Box<dyn Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     rx: mpsc::Receiver<()>,
+    reader_done: mpsc::Receiver<()>,
     reader: Option<thread::JoinHandle<()>>,
 }
 
@@ -945,7 +980,7 @@ impl Dashboard {
             ..Default::default()
         })?;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_cage"));
         cmd.args(&args);
         cmd.cwd(&repo.0);
@@ -954,36 +989,69 @@ impl Dashboard {
         let killer = child.clone_killer();
         let parser = Arc::new(Mutex::new(vt100::Parser::new(30, 120, 100)));
         let output = Arc::clone(&parser);
+        let dsr_writer = Arc::clone(&writer);
         let (tx, rx) = mpsc::channel();
+        let (done_tx, reader_done) = mpsc::channel();
         let handle = thread::spawn(move || {
+            let mut scanner = DsrScanner::default();
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Ok(mut parser) = output.lock() {
-                            parser.process(&buf[..n]);
+                        let chunk = &buf[..n];
+                        let mut start = 0;
+                        for (idx, &byte) in chunk.iter().enumerate() {
+                            if scanner.advance(byte) {
+                                let end = idx + 1;
+                                let pos = output.lock().ok().map(|mut parser| {
+                                    parser.process(&chunk[start..end]);
+                                    parser.screen().cursor_position()
+                                });
+                                if let Some((row, col)) = pos {
+                                    if let Ok(mut w) = dsr_writer.lock() {
+                                        let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+                                        let _ = w.write_all(reply.as_bytes());
+                                        let _ = w.flush();
+                                    }
+                                }
+                                start = end;
+                            }
+                        }
+                        if start < chunk.len() {
+                            if let Ok(mut parser) = output.lock() {
+                                parser.process(&chunk[start..]);
+                            }
                         }
                         let _ = tx.send(());
                     }
                     Err(_) => break,
                 }
             }
+            let _ = done_tx.send(());
         });
         Ok(Self {
             master: Some(pair.master),
-            writer,
+            writer: Some(writer),
             killer,
             child,
             parser,
             rx,
+            reader_done,
             reader: Some(handle),
         })
     }
 
     fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()?;
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Dashboard PTY writer closed"))?;
+        let mut writer = writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Dashboard PTY writer lock poisoned"))?;
+        writer.write_all(bytes)?;
+        writer.flush()?;
         Ok(())
     }
 
@@ -1019,11 +1087,24 @@ impl Dashboard {
 
 impl Drop for Dashboard {
     fn drop(&mut self) {
-        let _ = self.killer.kill();
+        match self.killer.kill() {
+            Ok(()) => {}
+            // portable-pty 0.9.0 inverts TerminateProcess's non-zero success check on Windows.
+            #[cfg(windows)]
+            Err(err) if err.raw_os_error() == Some(0) => {}
+            Err(_) => {}
+        }
         let _ = self.child.try_wait();
+        self.writer.take();
         self.master.take();
         if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
+            if self
+                .reader_done
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok()
+            {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -1105,8 +1186,18 @@ fn dashboard_follow_up_prompt_replays_log_and_persists_fast_exit() -> Result<()>
     record.agent = Some("local".into());
     record.verify_timeout_secs = Some(11);
     save_metadata(&ctx, &record)?;
-    fs::write(
-        repo.0.join(".cage.toml"),
+    let adapter_cfg = if cfg!(windows) {
+        r#"
+        verify = "echo checked"
+        [sandbox]
+        disable = true
+        allow_unsafe_auto_approve = true
+        [adapters.local]
+        program = "cmd"
+        args = ["/d", "/c", "echo build-run"]
+        resume_args = ["/d", "/c", "echo resume-run"]
+    "#
+    } else {
         r#"
         verify = "echo checked"
         [sandbox]
@@ -1116,8 +1207,9 @@ fn dashboard_follow_up_prompt_replays_log_and_persists_fast_exit() -> Result<()>
         program = "sh"
         args = ["-c", "echo build-run"]
         resume_args = ["-c", "echo resume-run"]
-    "#,
-    )?;
+    "#
+    };
+    fs::write(repo.0.join(".cage.toml"), adapter_cfg)?;
     open_log_writer(&ctx, "quick", 4096, false)?.write_all(b"previous run\r\n")?;
 
     let mut dashboard = Dashboard::spawn(&repo, vec!["ui".into()])?;
@@ -1160,16 +1252,31 @@ fn dashboard_follow_up_prompt_replays_log_and_persists_fast_exit() -> Result<()>
 fn dashboard_q_exits_without_killing_background_worker() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
-    repo.cage(&[
-        "run",
-        "--no-sandbox",
-        "--name",
-        "bg",
-        "--",
-        "sh",
-        "-c",
-        "echo bg-started; sleep 30",
-    ])?;
+    let args = if cfg!(windows) {
+        vec![
+            "run",
+            "--no-sandbox",
+            "--name",
+            "bg",
+            "--",
+            "cmd",
+            "/d",
+            "/c",
+            "echo bg-started& ping -n 31 127.0.0.1 >nul",
+        ]
+    } else {
+        vec![
+            "run",
+            "--no-sandbox",
+            "--name",
+            "bg",
+            "--",
+            "sh",
+            "-c",
+            "echo bg-started; sleep 30",
+        ]
+    };
+    repo.cage(&args)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !String::from_utf8_lossy(&read_log(&ctx, "bg")?.unwrap_or_default())
         .contains("bg-started")
@@ -1198,20 +1305,33 @@ fn dashboard_run_ui_focuses_first_task_and_confirms_stop() -> Result<()> {
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     create_task(&ctx, "aaa")?;
-    let mut dashboard = Dashboard::spawn(
-        &repo,
-        vec![
-            "run".into(),
-            "--ui".into(),
-            "--no-sandbox".into(),
-            "--name".into(),
-            "zzz".into(),
-            "--".into(),
-            "sh".into(),
-            "-c".into(),
-            "echo zzz-output; sleep 30".into(),
-        ],
-    )?;
+    let mut run_args = vec![
+        "run".into(),
+        "--ui".into(),
+        "--no-sandbox".into(),
+        "--name".into(),
+        "zzz".into(),
+        "--".into(),
+    ];
+    if cfg!(windows) {
+        run_args.extend(
+            [
+                "cmd",
+                "/d",
+                "/c",
+                "echo zzz-output& ping -n 31 127.0.0.1 >nul",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+    } else {
+        run_args.extend(
+            ["sh", "-c", "echo zzz-output; sleep 30"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+    let mut dashboard = Dashboard::spawn(&repo, run_args)?;
     dashboard.wait_for(&["Tasks: 2", "zzz · generic", "zzz-output"])?;
     dashboard.write_input(b"x")?;
     dashboard.wait_for(&["Confirm Stop", "Stop task zzz?"])?;
@@ -1269,16 +1389,24 @@ fn dashboard_follow_up_uses_ui_safety_flags() -> Result<()> {
     let mut record = load_metadata(&ctx, "quick")?.unwrap();
     record.agent = Some("local".into());
     save_metadata(&ctx, &record)?;
-    fs::write(
-        repo.0.join(".cage.toml"),
+    let adapter_cfg = if cfg!(windows) {
+        r#"
+        [sandbox]
+        disable = true
+        [adapters.local]
+        program = "cmd"
+        args = ["/d", "/c", "echo ui-follow-up"]
+    "#
+    } else {
         r#"
         [sandbox]
         disable = true
         [adapters.local]
         program = "sh"
         args = ["-c", "echo ui-follow-up"]
-    "#,
-    )?;
+    "#
+    };
+    fs::write(repo.0.join(".cage.toml"), adapter_cfg)?;
     let mut dashboard = Dashboard::spawn(
         &repo,
         vec![

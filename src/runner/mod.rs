@@ -91,6 +91,7 @@ pub struct ManagedTask {
     pub port: u16,
     pub status: TaskStatus,
     pub verify: Option<VerifyOutcome>,
+    pub last_error: Option<String>,
     pub changed_files: usize,
     pub has_conflict: bool,
     pub worktree_exists: bool,
@@ -109,6 +110,7 @@ impl ManagedTask {
             port: meta.port,
             status: TaskStatus::Idle,
             verify: None,
+            last_error: None,
             changed_files: 0,
             has_conflict: false,
             worktree_exists: true,
@@ -179,6 +181,7 @@ impl TaskManager {
                 .extend_from_slice(&record.hydrated_symlinks);
             task.worktree_exists = snapshot.worktree_exists;
             task.verify = record.last_verify.clone();
+            task.last_error = record.last_error.clone();
             if !snapshot.active && task.is_verifying() {
                 task.verify = Some(VerifyOutcome::Failed {
                     exit_code: -1,

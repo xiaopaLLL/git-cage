@@ -29,6 +29,7 @@ struct TaskRow<'a> {
     path: &'a Path,
     verify: String,
     changes: usize,
+    last_error: Option<&'a str>,
 }
 
 fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Result<TaskRow<'a>> {
@@ -41,6 +42,8 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
         }
     } else if record.killed {
         "KILLED".into()
+    } else if record.last_error.is_some() && record.last_exit_code.is_none() {
+        "ERROR".into()
     } else if let Some(code) = record.last_exit_code {
         format!("EXITED({code})")
     } else {
@@ -78,6 +81,7 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
         path: &record.path,
         verify,
         changes,
+        last_error: record.last_error.as_deref(),
     })
 }
 
@@ -109,6 +113,9 @@ pub(super) fn list(json: bool) -> Result<()> {
                 row.verify,
                 row.changes
             );
+            if let Some(err) = row.last_error {
+                println!("  error: {err}");
+            }
         }
     }
     Ok(())

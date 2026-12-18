@@ -58,6 +58,7 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
             has_run: true,
             verify_cmd: Some("check".into()),
             verify_timeout_secs: Some(30),
+            last_error: None,
         },
     }]);
     manager.tasks_mut()[0].set_log_parser(tailer.parser_for("saved"));
@@ -463,5 +464,27 @@ fn follow_up_prompt_and_confirm_stop_modals_render() -> Result<()> {
     for text in ["Confirm Stop", "Stop task live?", "x / y / Enter  Stop"] {
         assert!(screen.contains(text), "missing {text} in {screen}");
     }
+    Ok(())
+}
+
+#[test]
+fn dashboard_renders_err_badge_and_error_banner() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let mut manager = dashboard_tasks(&repo)?;
+    let task = manager.get_mut("idle").unwrap();
+    task.last_error = Some("worker panicked: boom".into());
+    let mut state = AppState::new(SandboxTier::Disabled);
+    state.selected = 1;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("ERR idle -"), "{screen}");
+    assert!(screen.contains("Error: worker panicked: boom"), "{screen}");
     Ok(())
 }

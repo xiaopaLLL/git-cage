@@ -183,3 +183,46 @@ fn reserved_device_names_and_stems_are_safe_task_ids() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn transient_windows_io_error_matches_sharing_and_access_denied() {
+    assert!(is_transient_windows_io_error(Some(5)));
+    assert!(is_transient_windows_io_error(Some(32)));
+    assert!(!is_transient_windows_io_error(Some(2)));
+    assert!(!is_transient_windows_io_error(Some(87)));
+    assert!(!is_transient_windows_io_error(None));
+}
+
+#[test]
+fn last_error_sanitizes_utf8_and_clears_running_verify() -> Result<()> {
+    let sanitized = store::sanitize_error_message("  first\r\nsecond\n\nthird  ");
+    assert_eq!(sanitized, "first second third");
+    let long = "界".repeat(600);
+    let truncated = store::sanitize_error_message(&long);
+    assert_eq!(truncated.chars().count(), 512);
+    assert_eq!(truncated, "界".repeat(512));
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    fs::create_dir_all(metadata_dir(&ctx)?)?;
+    fs::write(
+        metadata_path(&ctx, "err")?,
+        br#"{
+            "id":"err","branch":"cage/err","path":"err","port":4000,
+            "agent":null,"base_commit":null,"hydrated_copies":[],"hydrated_symlinks":[]
+        }"#,
+    )?;
+    let record = || load_metadata(&ctx, "err")?.context("Missing record");
+    assert_eq!(record()?.last_error, None);
+    record_task_running_exit(&ctx, "err", 0, true)?;
+    assert_eq!(record()?.last_verify, Some(VerifyOutcome::Running));
+    record_task_error(&ctx, "err", "worker\r\nfailed")?;
+    assert_eq!(record()?.last_error.as_deref(), Some("worker failed"));
+    assert_eq!(record()?.last_verify, None);
+    record_task_killed(&ctx, "err")?;
+    assert_eq!(record()?.last_error, None);
+    record_task_error(&ctx, "err", "second error")?;
+    mark_task_started(&ctx, "err", "generic".into(), None, None)?;
+    assert_eq!(record()?.last_error, None);
+    Ok(())
+}

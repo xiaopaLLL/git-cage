@@ -92,6 +92,9 @@ fn report_single(ctx: &RepoContext, id: &str) -> Result<()> {
     if record.killed {
         bail!("Task {id} was stopped (killed)");
     }
+    if let Some(err) = &record.last_error {
+        bail!("Task {id} failed: {err}");
+    }
     match record.last_exit_code {
         Some(0) => {}
         Some(code) => bail!("Task {id} exited with code {code}"),
@@ -122,6 +125,8 @@ fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
             .with_context(|| format!("Missing metadata for task '{}'", task.id))?;
         let status = if record.killed {
             "Killed".to_owned()
+        } else if record.last_error.is_some() {
+            "Error".to_owned()
         } else if let Some(code) = record.last_exit_code {
             format!("Exited({code})")
         } else {
@@ -136,7 +141,13 @@ fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
             "{:<24} {:<16} {:<30} {:<12} {verdict}",
             task.id, task.agent, task.branch, status
         );
+        if !record.killed {
+            if let Some(err) = &record.last_error {
+                println!("  error: {err}");
+            }
+        }
         let passed = !record.killed
+            && record.last_error.is_none()
             && record.last_exit_code == Some(0)
             && (record.verify_cmd.is_none()
                 || matches!(record.last_verify, Some(VerifyOutcome::Passed { .. })));
@@ -146,4 +157,71 @@ fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
         bail!("All task contenders failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{
+        discover,
+        tests::TempRepo,
+        worktree::{self, WorktreeMetadata, WorktreeRecord},
+    };
+
+    fn seed_task(ctx: &RepoContext, id: &str) -> Result<LaunchedTask> {
+        worktree::save_metadata(
+            ctx,
+            &WorktreeRecord {
+                task: WorktreeMetadata {
+                    id: id.into(),
+                    branch: worktree::branch_name(id),
+                    path: ctx.worktrees_dir.join(id),
+                    port: 4000,
+                    agent: Some("generic".into()),
+                    base_commit: None,
+                    hydrated_copies: Vec::new(),
+                },
+                hydrated_symlinks: Vec::new(),
+                last_exit_code: None,
+                last_verify: None,
+                killed: false,
+                has_run: true,
+                verify_cmd: None,
+                verify_timeout_secs: None,
+                last_error: None,
+            },
+        )?;
+        Ok(LaunchedTask {
+            id: id.into(),
+            agent: "generic".into(),
+            branch: worktree::branch_name(id),
+            port: 4000,
+            log_tracker: None,
+        })
+    }
+
+    #[test]
+    fn report_single_and_summary_surface_last_error() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let task = seed_task(&ctx, "errtask")?;
+        worktree::record_task_error(&ctx, "errtask", "Worker panicked: boom")?;
+        let single = report_single(&ctx, "errtask").unwrap_err().to_string();
+        assert!(
+            single.contains("Task errtask failed: Worker panicked: boom"),
+            "{single}"
+        );
+        let summary = report_summary(&ctx, &[task, seed_task(&ctx, "other")?])
+            .unwrap_err()
+            .to_string();
+        assert!(summary.contains("All task contenders failed"), "{summary}");
+        // Even if the child exited 0, a recorded last_error must fail report_single.
+        worktree::record_task_running_exit(&ctx, "errtask", 0, false)?;
+        let single_with_exit = report_single(&ctx, "errtask").unwrap_err().to_string();
+        assert!(
+            single_with_exit.contains("Task errtask failed: Worker panicked: boom"),
+            "{single_with_exit}"
+        );
+        Ok(())
+    }
 }

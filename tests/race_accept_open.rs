@@ -470,7 +470,10 @@ fn conflicting_accept(squash: bool) -> Result<()> {
     assert_rollback(&repo, &head)?;
     assert_eq!(fs::read(repo.0.join("README.md"))?, b"main edit");
     assert_eq!(fs::read(tree.join("README.md"))?, b"task edit");
-    assert!(String::from_utf8(failed.stderr)?.contains("aborted"));
+    let stderr = String::from_utf8(failed.stderr)?;
+    assert!(stderr.contains("aborted"), "{stderr}");
+    assert!(stderr.contains("CONFLICT"), "{stderr}");
+    assert!(stderr.contains("README.md"), "{stderr}");
     Ok(())
 }
 

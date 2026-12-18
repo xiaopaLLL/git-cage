@@ -139,6 +139,7 @@ pub(super) fn create_task_record(
             has_run: false,
             verify_cmd: verify.command.clone(),
             verify_timeout_secs: verify.timeout_secs,
+            last_error: None,
         };
         worktree::save_metadata(ctx, &record)?;
         Ok((record, report))

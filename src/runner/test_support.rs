@@ -59,6 +59,7 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 has_run: true,
                 verify_cmd: None,
                 verify_timeout_secs: None,
+                last_error: None,
             },
         },
         TaskSnapshot {
@@ -81,6 +82,7 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 has_run: false,
                 verify_cmd: None,
                 verify_timeout_secs: None,
+                last_error: None,
             },
         },
     ]);

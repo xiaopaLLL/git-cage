@@ -52,6 +52,8 @@ fn header(state: &AppState, count: usize) -> Line<'static> {
 fn task_item(task: &ManagedTask) -> ListItem<'_> {
     let status = if task.is_running() && task.is_verifying() {
         "VER".yellow()
+    } else if !task.is_running() && task.last_error.is_some() && task.status == TaskStatus::Idle {
+        "ERR".red()
     } else {
         match task.status {
             TaskStatus::Idle => "IDLE".gray(),
@@ -123,6 +125,19 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
     };
     if offset > 0 {
         block = block.title_bottom(format!(" Scrollback +{offset} · G bottom ").cyan());
+    }
+    if let Some(err) = &task.last_error {
+        let max_len = usize::from(area.width).saturating_sub(12).max(16);
+        let end = err
+            .char_indices()
+            .nth(max_len)
+            .map_or(err.len(), |(i, _)| i);
+        let shown = if end < err.len() {
+            format!(" Error: {}... ", &err[..end])
+        } else {
+            format!(" Error: {err} ")
+        };
+        block = block.title_bottom(shown.red());
     }
     if let Some(outcome) = &task.verify {
         block = block.title_bottom(match outcome {
