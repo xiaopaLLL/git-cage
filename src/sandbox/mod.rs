@@ -53,6 +53,10 @@ pub struct SandboxPolicy {
     pub repo_root: PathBuf,
     pub git_common_dir: PathBuf,
     pub worktree_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub tmp_dir: Option<PathBuf>,
     pub extra_rw_paths: Vec<PathBuf>,
     pub disabled: bool,
 }
@@ -83,11 +87,35 @@ pub trait SandboxDriver: Send + Sync {
     fn discard_wrapped(&self, _wrapped_cmd: &CommandSpec, _policy: &SandboxPolicy) {}
 }
 
-fn cage_namespaces(git: &Path) -> [PathBuf; 2] {
-    [
-        git.join("refs").join("heads").join("cage"),
-        git.join("logs").join("refs").join("heads").join("cage"),
-    ]
+fn effective_task_id(policy: &SandboxPolicy) -> &str {
+    if policy.task_id.is_empty() {
+        &policy.worktree_id
+    } else {
+        &policy.task_id
+    }
+}
+
+fn safe_namespace_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+fn cage_namespaces(git: &Path, task_id: &str) -> Option<[PathBuf; 2]> {
+    if !safe_namespace_segment(task_id) {
+        return None;
+    }
+    Some([
+        git.join("refs").join("heads").join("cage").join(task_id),
+        git.join("logs")
+            .join("refs")
+            .join("heads")
+            .join("cage")
+            .join(task_id),
+    ])
 }
 
 fn resolved(path: &Path) -> PathBuf {
@@ -138,9 +166,21 @@ pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]
     if policy.disabled {
         return Ok(());
     }
-    for path in cage_namespaces(&policy.git_common_dir) {
-        fs::create_dir_all(&path)
-            .with_context(|| format!("Creating Git namespace {}", path.display()))?;
+    let task_id = effective_task_id(policy);
+    let namespaces = cage_namespaces(&policy.git_common_dir, task_id)
+        .with_context(|| format!("Invalid task id for sandbox Git namespace: {task_id:?}"))?;
+    for path in namespaces {
+        // Legacy tasks store refs/heads/cage/<id> as a file, not a directory.
+        if !path
+            .try_exists()
+            .with_context(|| format!("Checking Git namespace {}", path.display()))?
+        {
+            fs::create_dir_all(&path)
+                .with_context(|| format!("Creating Git namespace {}", path.display()))?;
+        }
+    }
+    if let Some(tmp_dir) = &policy.tmp_dir {
+        crate::git::worktree::ensure_private_dir(tmp_dir)?;
     }
     for path in dirs {
         if covers_repo(&path, policy)
@@ -162,32 +202,137 @@ pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]
 
 pub fn compute_rw_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
     let git = &policy.git_common_dir;
-    let mut paths = vec![
-        policy.worktree_path.clone(),
-        std::env::temp_dir(),
-        #[cfg(unix)]
-        PathBuf::from("/tmp"),
-        git.join("worktrees").join(&policy.worktree_id),
-        git.join("objects"),
-    ];
-    paths.extend(cage_namespaces(git));
+    let task_id = effective_task_id(policy);
+    let mut paths = vec![policy.worktree_path.clone()];
+    if let Some(tmp_dir) = &policy.tmp_dir {
+        paths.push(tmp_dir.clone());
+    }
+    paths.push(git.join("worktrees").join(&policy.worktree_id));
+    paths.push(git.join("objects"));
+    paths.extend(cage_namespaces(git, task_id).into_iter().flatten());
     paths.extend_from_slice(&policy.extra_rw_paths);
     let mut seen = std::collections::HashSet::new();
-    // Extra paths and aliases must not reopen the shared refs or reflogs.
+    // Extra paths and aliases must not reopen the repo root, shared Git internals,
+    // or another task's refs/reflogs.
+    let repo_root = resolved(&policy.repo_root);
     let git = resolved(git);
-    let namespaces = cage_namespaces(&git);
+    let namespaces = cage_namespaces(&git, task_id);
     let refs = git.join("refs");
     let logs = git.join("logs");
+    let blocked_git = [
+        git.join("HEAD"),
+        git.join("config"),
+        git.join("hooks"),
+        git.join("packed-refs"),
+    ];
     paths.retain(|path| {
         let target = resolved(path);
-        path != &policy.repo_root
+        let has_parent_dir = target
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        let allowed_git_ref = !(target.starts_with(&refs) || target.starts_with(&logs))
+            || namespaces
+                .iter()
+                .flatten()
+                .any(|dir| target.starts_with(dir));
+        let blocked_internal = blocked_git
+            .iter()
+            .any(|blocked| target.starts_with(blocked));
+        !has_parent_dir
+            && path != &policy.repo_root
+            && target != repo_root
             && target != git
             && !protected_home(&target)
-            && (!(target.starts_with(&refs) || target.starts_with(&logs))
-                || namespaces.iter().any(|dir| target.starts_with(dir)))
+            && !blocked_internal
+            && allowed_git_ref
             && seen.insert(path.clone())
     });
     paths
+}
+
+fn abs_env_dir(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn collect_verify_cache_dirs(policy: &SandboxPolicy, candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let git = resolved(&policy.git_common_dir);
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = Vec::new();
+    for path in candidates {
+        if !path.is_dir() {
+            continue;
+        }
+        let target = resolved(&path);
+        if covers_repo(&path, policy) || protected_home(&target) || target.starts_with(&git) {
+            continue;
+        }
+        if seen.insert(target) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+pub(crate) fn default_verify_cache_dirs(policy: &SandboxPolicy) -> Vec<PathBuf> {
+    let home = if cfg!(windows) {
+        abs_env_dir("USERPROFILE")
+    } else {
+        abs_env_dir("HOME")
+    };
+    let mut candidates = Vec::new();
+    if let Some(cargo) =
+        abs_env_dir("CARGO_HOME").or_else(|| home.as_ref().map(|h| h.join(".cargo")))
+    {
+        candidates.push(cargo);
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH").filter(|val| !val.is_empty()) {
+        for root in std::env::split_paths(&gopath) {
+            if root.is_absolute() {
+                candidates.push(root.join("pkg").join("mod"));
+            }
+        }
+    } else if let Some(h) = &home {
+        candidates.push(h.join("go").join("pkg").join("mod"));
+    }
+    let go_cache = abs_env_dir("GOCACHE").or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            home.as_ref()
+                .map(|h| h.join("Library").join("Caches").join("go-build"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            home.as_ref().map(|h| h.join(".cache").join("go-build"))
+        }
+        #[cfg(windows)]
+        {
+            abs_env_dir("LOCALAPPDATA").map(|dir| dir.join("go-build"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    });
+    if let Some(dir) = go_cache {
+        candidates.push(dir);
+    }
+    if let Some(npm) = abs_env_dir("NPM_CONFIG_CACHE")
+        .or_else(|| abs_env_dir("npm_config_cache"))
+        .or_else(|| home.as_ref().map(|h| h.join(".npm")))
+    {
+        candidates.push(npm);
+    }
+    if let Some(h) = &home {
+        for name in ["yarn", "pnpm", "pip", "uv"] {
+            candidates.push(h.join(".cache").join(name));
+        }
+    }
+    collect_verify_cache_dirs(policy, candidates)
 }
 
 fn covers_repo(path: &Path, policy: &SandboxPolicy) -> bool {
@@ -326,9 +471,11 @@ mod tests {
         let ctx = discover(&repo.0)?;
         Ok(SandboxPolicy {
             worktree_path: ctx.worktrees_dir.join("one"),
+            tmp_dir: Some(ctx.cage_dir.join("tmp").join("one")),
             repo_root: ctx.repo_root,
             git_common_dir: ctx.git_common_dir,
             worktree_id: "one".into(),
+            task_id: "one".into(),
             extra_rw_paths: vec![],
             disabled: false,
         })
@@ -339,33 +486,66 @@ mod tests {
         let repo = TempRepo::new()?;
         let mut policy = policy(&repo)?;
         let extra = repo.0.join("cache");
+        let git = policy.git_common_dir.clone();
+        let tmp_dir = policy.tmp_dir.clone().context("Missing tmp_dir")?;
+        let own_refs = git.join("refs").join("heads").join("cage").join("one");
+        let own_logs = git
+            .join("logs")
+            .join("refs")
+            .join("heads")
+            .join("cage")
+            .join("one");
         policy.extra_rw_paths = vec![
             policy.repo_root.clone(),
             policy.worktree_path.clone(),
-            policy.git_common_dir.clone(),
-            policy.git_common_dir.join("refs"),
-            policy.git_common_dir.join("refs").join("heads"),
-            policy.git_common_dir.join("logs"),
+            git.clone(),
+            git.join("refs"),
+            git.join("refs").join("heads"),
+            git.join("refs").join("heads").join("cage"),
+            git.join("refs").join("heads").join("cage").join("other"),
+            git.join("logs"),
+            git.join("HEAD"),
+            git.join("config"),
+            git.join("hooks"),
+            git.join("hooks").join("pre-commit"),
+            git.join("packed-refs"),
+            own_refs.join("..").join("other"),
             extra.clone(),
             extra.clone(),
         ];
-        let git = &policy.git_common_dir;
-        let mut expected = vec![policy.worktree_path.clone(), std::env::temp_dir()];
-        #[cfg(unix)]
-        if !expected.contains(&PathBuf::from("/tmp")) {
-            expected.push("/tmp".into());
-        }
-        expected.extend([
+        let expected = vec![
+            policy.worktree_path.clone(),
+            tmp_dir.clone(),
             git.join("worktrees").join("one"),
             git.join("objects"),
-            git.join("refs").join("heads").join("cage"),
-            git.join("logs").join("refs").join("heads").join("cage"),
+            own_refs.clone(),
+            own_logs.clone(),
             extra,
-        ]);
+        ];
         let paths = compute_rw_paths(&policy);
         assert_eq!(paths, expected);
-        assert!(!paths.contains(&git.join("refs")));
-        assert!(!paths.contains(&git.join("logs")));
+        assert!(!paths.contains(&std::env::temp_dir()));
+        #[cfg(unix)]
+        assert!(!paths.contains(&PathBuf::from("/tmp")));
+        assert!(paths.contains(&tmp_dir));
+        assert!(paths.contains(&own_refs));
+        assert!(paths.contains(&own_logs));
+        for forbidden in [
+            git.join("refs"),
+            git.join("refs").join("heads").join("cage"),
+            git.join("refs").join("heads").join("cage").join("other"),
+            git.join("logs"),
+            git.join("HEAD"),
+            git.join("config"),
+            git.join("hooks"),
+            git.join("hooks").join("pre-commit"),
+            git.join("packed-refs"),
+        ] {
+            assert!(
+                !paths.contains(&forbidden),
+                "unexpectedly allowed {forbidden:?}"
+            );
+        }
         Ok(())
     }
 
@@ -405,8 +585,14 @@ mod tests {
         let repo = TempRepo::new()?;
         let mut policy = policy(&repo)?;
         let git = &policy.git_common_dir;
-        let refs = git.join("refs").join("heads").join("cage");
-        let logs = git.join("logs").join("refs").join("heads").join("cage");
+        let refs = git.join("refs").join("heads").join("cage").join("one");
+        let logs = git
+            .join("logs")
+            .join("refs")
+            .join("heads")
+            .join("cage")
+            .join("one");
+        let tmp_dir = policy.tmp_dir.clone().context("Missing tmp_dir")?;
         let config = repo.0.join(".config").join("codex");
         let file = repo.0.join(".claude.json");
         let existing = repo.0.join("single-file");
@@ -415,13 +601,47 @@ mod tests {
         policy.extra_rw_paths.push(repo.0.join("unselected"));
         policy.disabled = true;
         prepare_sandbox_paths(&policy, &dirs)?;
-        assert!(!refs.exists() && !logs.exists() && !config.exists());
+        assert!(!refs.exists() && !logs.exists() && !tmp_dir.exists() && !config.exists());
         policy.disabled = false;
         prepare_sandbox_paths(&policy, &dirs)?;
         prepare_sandbox_paths(&policy, &dirs)?;
-        assert!(refs.is_dir() && logs.is_dir() && config.is_dir());
+        assert!(refs.is_dir() && logs.is_dir() && tmp_dir.is_dir() && config.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&tmp_dir)?.permissions().mode() & 0o777, 0o700);
+        }
         assert!(existing.is_file());
         assert!(!file.exists() && !repo.0.join("unselected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_cache_dirs_skip_repo_git_and_home() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let policy = policy(&repo)?;
+        let valid_cache = repo.0.join("toolchain-cache");
+        let file_cache = repo.0.join("cache-file");
+        fs::create_dir(&valid_cache)?;
+        fs::write(&file_cache, "not a dir")?;
+        let parent = repo.0.parent().context("Missing repo parent")?.to_owned();
+        let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(key).map(PathBuf::from);
+        let mut candidates = vec![
+            policy.repo_root.clone(),
+            parent,
+            policy.git_common_dir.clone(),
+            policy.git_common_dir.join("objects"),
+            repo.0.join("missing-cache"),
+            file_cache,
+            valid_cache.clone(),
+            valid_cache.clone(),
+        ];
+        if let Some(home) = &home {
+            candidates.push(home.clone());
+        }
+        let filtered = collect_verify_cache_dirs(&policy, candidates);
+        assert_eq!(filtered, vec![valid_cache]);
         Ok(())
     }
 
@@ -485,6 +705,7 @@ mod tests {
         policy.extra_rw_paths.push(repo.0.join("a\"b\\c"));
         let profile = macos::render_seatbelt_profile(&policy);
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"));
+        assert!(!profile.contains("\"/private/tmp\""));
         assert!(profile.contains(r#"a\"b\\c"#));
         let driver = macos::MacOsSandboxDriver::new();
         if driver.tier() == SandboxTier::OsFilesystem {

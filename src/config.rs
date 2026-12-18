@@ -33,11 +33,19 @@ pub enum VerifyConfig {
         command: Option<String>,
         #[serde(default = "default_timeout_secs")]
         timeout_secs: u64,
+        #[serde(default = "default_verify_sandbox")]
+        sandbox: bool,
+        #[serde(default)]
+        extra_rw_paths: Vec<PathBuf>,
     },
 }
 
 fn default_timeout_secs() -> u64 {
     crate::observer::verifier::DEFAULT_VERIFY_TIMEOUT.as_secs()
+}
+
+fn default_verify_sandbox() -> bool {
+    true
 }
 
 impl VerifyConfig {
@@ -52,6 +60,20 @@ impl VerifyConfig {
         match self {
             Self::Command(_) => crate::observer::verifier::DEFAULT_VERIFY_TIMEOUT,
             Self::Table { timeout_secs, .. } => Duration::from_secs(*timeout_secs),
+        }
+    }
+
+    pub fn sandbox(&self) -> bool {
+        match self {
+            Self::Command(_) => true,
+            Self::Table { sandbox, .. } => *sandbox,
+        }
+    }
+
+    pub fn extra_rw_paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Table { extra_rw_paths, .. } => extra_rw_paths,
         }
     }
 }
@@ -132,6 +154,12 @@ base_port = 4000
 
 # Run this check after a task succeeds. Override it with --verify.
 # verify = "cargo test"
+# Or configure verification options as a table:
+# [verify]
+# command = "cargo test"
+# timeout_secs = 300
+# sandbox = true
+# extra_rw_paths = []
 
 [hydrate]
 # To copy local files, replace the next line with copy = [".env"].
@@ -223,20 +251,30 @@ rw_config_dirs = ["settings"]
     #[test]
     fn verify_accepts_legacy_strings_and_tables() -> Result<()> {
         let repo = TempRepo::new()?;
-        for (value, cmd, secs) in [
-            ("verify = 'cargo test'", Some("cargo test"), 300),
-            ("[verify]\ncommand = 'cargo test'", Some("cargo test"), 300),
-            ("[verify]\ntimeout_secs = 45", None, 45),
+        for (value, cmd, secs, sandbox, extra) in [
+            ("verify = 'cargo test'", Some("cargo test"), 300, true, vec![]),
             (
-                "[verify]\ncommand = 'make'\ntimeout_secs = 12",
+                "[verify]\ncommand = 'cargo test'",
+                Some("cargo test"),
+                300,
+                true,
+                vec![],
+            ),
+            ("[verify]\ntimeout_secs = 45", None, 45, true, vec![]),
+            (
+                "[verify]\ncommand = 'make'\ntimeout_secs = 12\nsandbox = false\nextra_rw_paths = ['cache', '~/tools']",
                 Some("make"),
                 12,
+                false,
+                vec![PathBuf::from("cache"), PathBuf::from("~/tools")],
             ),
         ] {
             fs::write(repo.0.join(".cage.toml"), value)?;
             let verify = CageConfig::load(&repo.0)?.verify.unwrap();
             assert_eq!(verify.command(), cmd);
             assert_eq!(verify.timeout(), Duration::from_secs(secs));
+            assert_eq!(verify.sandbox(), sandbox);
+            assert_eq!(verify.extra_rw_paths(), extra.as_slice());
         }
         Ok(())
     }

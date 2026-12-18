@@ -171,7 +171,7 @@ fn detached_worker_lifecycle_and_metadata() -> Result<()> {
     assert!(
         stdout.contains("Started detached")
             && stdout.contains("agent=generic")
-            && stdout.contains("branch=cage/detached")
+            && stdout.contains("branch=cage/detached/work")
             && stdout.contains("port="),
         "{stdout}"
     );
@@ -858,7 +858,7 @@ fn worker_startup_failure_rolls_back_new_worktree() -> Result<()> {
     assert!(error.contains("regular log file"), "{error}");
     assert!(worktree::list_metadata(&ctx)?.is_empty());
     assert!(!ctx.worktrees_dir.join("broken").exists());
-    assert!(run_git(&repo.0, &["branch", "--list", "cage/broken"])?.is_empty());
+    assert!(run_git(&repo.0, &["branch", "--list", "cage/broken/work"])?.is_empty());
     assert!(!worktree::worker_job_path(&ctx, "broken")?.exists());
     assert!(!worktree::stop_path(&ctx, "broken")?.exists());
     Ok(())

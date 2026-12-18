@@ -24,7 +24,7 @@ static PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
-    let system = ["/dev/null", "/dev/tty", "/dev/dtracehelper", "/private/tmp"];
+    let system = ["/dev/null", "/dev/tty", "/dev/dtracehelper"];
     for path in compute_rw_paths(policy)
         .into_iter()
         .chain(system.map(PathBuf::from))
@@ -57,9 +57,22 @@ impl MacOsSandboxDriver {
 
     fn create_profile(&self, policy: &SandboxPolicy) -> Result<String> {
         let profile = render_seatbelt_profile(policy);
+        let profile_dir = match policy.tmp_dir.as_deref().and_then(Path::parent) {
+            Some(dir) => dir.to_owned(),
+            None => {
+                let cage_dir = policy.repo_root.join(".cage");
+                ensure!(
+                    !cage_dir.is_symlink(),
+                    "Refusing symlink directory {}",
+                    cage_dir.display()
+                );
+                cage_dir.join("tmp")
+            }
+        };
+        crate::git::worktree::ensure_private_dir(&profile_dir)?;
         loop {
             let seq = PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = policy.git_common_dir.join(seatbelt_profile_filename(
+            let path = profile_dir.join(seatbelt_profile_filename(
                 &policy.worktree_id,
                 std::process::id(),
                 seq,
@@ -147,7 +160,9 @@ impl SandboxDriver for MacOsSandboxDriver {
         ];
         args.extend_from_slice(&cmd.args);
         let mut extra_env = cmd.extra_env.clone();
-        if covers_repo(&std::env::temp_dir(), policy) {
+        if let Some(tmp) = &policy.tmp_dir {
+            extra_env.push(("TMPDIR".into(), tmp.to_string_lossy().into_owned()));
+        } else if covers_repo(&std::env::temp_dir(), policy) {
             extra_env.push((
                 "TMPDIR".into(),
                 policy.worktree_path.to_string_lossy().into_owned(),

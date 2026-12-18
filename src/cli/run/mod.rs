@@ -5,14 +5,17 @@ mod wait;
 
 pub(super) use dashboard::{dashboard, UiLaunchOptions};
 pub(super) use prepare::spawn;
-use prepare::{allocate_task_ids, create_task_record, rollback_created, sandbox_policy};
+use prepare::{
+    allocate_task_ids, create_task_record, resolve_verify_extra_rw_paths, rollback_created,
+    sandbox_policy,
+};
 use stop::stop_and_wait;
 pub(super) use stop::{stop_all, stop_task, StopOutcome};
 use wait::wait_for_tasks;
 
 use crate::{
     adapter::{self, CommandSpec},
-    config::CageConfig,
+    config::{CageConfig, VerifyConfig},
     git::{
         self,
         worktree::{self, TaskLease, WorktreeRecord},
@@ -40,6 +43,7 @@ pub(super) struct RunOptions {
     pub(super) wait: bool,
     pub(super) ui: bool,
     pub(super) no_sandbox: bool,
+    pub(super) unsafe_verify: bool,
     pub(super) unsafe_auto_approve: bool,
     pub(super) passthrough: Vec<String>,
 }
@@ -50,6 +54,12 @@ struct LaunchedTask {
     branch: String,
     port: u16,
     log_tracker: Option<LogTracker>,
+}
+
+struct LaunchFlags {
+    disabled: bool,
+    unsafe_verify: bool,
+    append_log: bool,
 }
 
 struct PreparedLaunch {
@@ -79,6 +89,7 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
             focus,
             UiLaunchOptions {
                 no_sandbox: options.no_sandbox,
+                unsafe_verify: options.unsafe_verify,
                 unsafe_auto_approve: options.unsafe_auto_approve,
             },
         );
@@ -209,7 +220,18 @@ fn dispatch(
             if !Path::new(&command.program).is_absolute() {
                 adapter::resolve::resolve_executable(&mut command, &record.path)?;
             }
-            PreparedLaunch::new(ctx, config, record, lease, command, disabled, false)
+            PreparedLaunch::new(
+                ctx,
+                config,
+                record,
+                lease,
+                command,
+                LaunchFlags {
+                    disabled,
+                    unsafe_verify: options.unsafe_verify,
+                    append_log: false,
+                },
+            )
         })();
         match result {
             Ok(mut plan) => {
@@ -248,10 +270,13 @@ impl PreparedLaunch {
         record: WorktreeRecord,
         lease: TaskLease,
         command: CommandSpec,
-        disabled: bool,
-        append_log: bool,
+        flags: LaunchFlags,
     ) -> Result<Self> {
-        let policy = sandbox_policy(ctx, &record, config, &command, disabled)?;
+        let policy = sandbox_policy(ctx, &record, config, &command, flags.disabled)?;
+        let verify_sandbox = !flags.disabled
+            && !flags.unsafe_verify
+            && config.verify.as_ref().is_none_or(VerifyConfig::sandbox);
+        let verify_extra_rw_paths = resolve_verify_extra_rw_paths(ctx, config)?;
         let task = record.task;
         let job = WorkerJob {
             id: task.id,
@@ -260,11 +285,13 @@ impl PreparedLaunch {
             extra_env: Vec::new(),
             verify_cmd: record.verify_cmd,
             verify_timeout_secs: record.verify_timeout_secs,
+            verify_sandbox,
+            verify_extra_rw_paths,
             policy,
             persist_logs: config.persist_logs,
             max_log_bytes: config.max_log_bytes,
             scrollback: config.scrollback,
-            append_log,
+            append_log: flags.append_log,
         };
         Ok(Self {
             job,
@@ -333,8 +360,19 @@ fn dispatch_resume(
     record.task.agent = Some(resolved.agent_id);
     record.verify_cmd = verify.command;
     record.verify_timeout_secs = verify.timeout_secs;
-    PreparedLaunch::new(ctx, config, record, lease, resolved.command, disabled, true)?
-        .launch(ctx, request.wait)
+    PreparedLaunch::new(
+        ctx,
+        config,
+        record,
+        lease,
+        resolved.command,
+        LaunchFlags {
+            disabled,
+            unsafe_verify: request.unsafe_verify,
+            append_log: true,
+        },
+    )?
+    .launch(ctx, request.wait)
 }
 
 fn adapter_auto_approve(

@@ -1,9 +1,9 @@
 use super::{check_directory, retry_windows_io, validate_id, RepoContext};
 use anyhow::{ensure, Context, Result};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
@@ -234,4 +234,115 @@ pub(super) fn cleanup_control_files(ctx: &RepoContext, id: &str) -> Result<()> {
 // Serialize the metadata snapshot, port probe and publication across cage processes.
 pub(crate) fn lock_port_allocation(ctx: &RepoContext) -> Result<fs::File> {
     lock_file(ctx, "ports.lock")
+}
+
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
+    check_directory(path)?;
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("Creating directory {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Restricting permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn tmp_root(ctx: &RepoContext) -> Result<PathBuf> {
+    check_directory(&ctx.cage_dir)?;
+    let dir = ctx.cage_dir.join("tmp");
+    check_directory(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn task_tmp_dir(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    validate_id(id)?;
+    let path = tmp_root(ctx)?.join(id);
+    check_directory(&path)?;
+    Ok(path)
+}
+
+pub(crate) fn ensure_task_tmp_dir(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
+    let root = tmp_root(ctx)?;
+    let path = task_tmp_dir(ctx, id)?;
+    ensure_private_dir(&root)?;
+    ensure_private_dir(&path)?;
+    Ok(path)
+}
+
+pub(crate) fn cleanup_task_tmp_dir(ctx: &RepoContext, id: &str) -> Result<()> {
+    let path = task_tmp_dir(ctx, id)?;
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("Refusing symlink directory {}", path.display())
+        }
+        Ok(meta) if meta.is_dir() => match retry_windows_io(|| fs::remove_dir_all(&path)) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            result => result.with_context(|| format!("Removing {}", path.display())),
+        },
+        Ok(_) => anyhow::bail!("Expected directory at {}", path.display()),
+        Err(err) => Err(err).with_context(|| format!("Checking {}", path.display())),
+    }
+}
+
+fn parse_seatbelt_profile_id(filename: &str) -> Option<&str> {
+    let inner = filename
+        .strip_prefix("cage-seatbelt-")?
+        .strip_suffix(".sb")?;
+    let (rest, seq) = inner.rsplit_once('-')?;
+    seq.parse::<u64>().ok()?;
+    let (worktree_id, pid) = rest.rsplit_once('-')?;
+    pid.parse::<u32>().ok()?;
+    (!worktree_id.is_empty()).then_some(worktree_id)
+}
+
+fn is_orphan_task_id(ctx: &RepoContext, id: &str) -> bool {
+    if validate_id(id).is_err() || !matches!(is_task_active(ctx, id), Ok(false)) {
+        return false;
+    }
+    let metadata_exists = super::store::metadata_path(ctx, id)
+        .and_then(|path| path.try_exists().context("Checking metadata"))
+        .unwrap_or(true);
+    let worktree_exists = ctx.worktrees_dir.join(id).try_exists().unwrap_or(true);
+    !metadata_exists && !worktree_exists
+}
+
+pub(crate) fn sweep_orphan_tmp_files(ctx: &RepoContext) {
+    let Ok(dir) = tmp_root(ctx) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if file_type.is_dir() && is_orphan_task_id(ctx, name) {
+            let _ = retry_windows_io(|| fs::remove_dir_all(entry.path()));
+        } else if file_type.is_file() {
+            if let Some(id) = parse_seatbelt_profile_id(name) {
+                if is_orphan_task_id(ctx, id) {
+                    let _ = retry_windows_io(|| fs::remove_file(entry.path()));
+                }
+            }
+        }
+    }
 }

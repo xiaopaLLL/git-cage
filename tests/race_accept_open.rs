@@ -77,7 +77,7 @@ args = ["-c", "exit 7", "_"]
             &ctx,
             &worktree::WorktreeMetadata {
                 id: "alpha".into(),
-                branch: "cage/alpha".into(),
+                branch: worktree::branch_name("alpha"),
                 path: tree.clone(),
                 port: 4000,
                 agent: None,
@@ -170,7 +170,10 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
             .unwrap_or_default();
         let fields: Vec<_> = row.split_whitespace().collect();
         assert_eq!(fields.get(1), Some(&agent), "{table}");
-        assert_eq!(fields.get(2).copied(), Some(format!("cage/{id}").as_str()));
+        assert_eq!(
+            fields.get(2).copied(),
+            Some(format!("cage/{id}/work").as_str())
+        );
         assert_eq!(fields.get(3), Some(&"Exited(0)"), "{table}");
         assert_eq!(fields.last(), Some(&verdict), "{table}");
         let record = worktree::load_metadata(&ctx, id)?.unwrap();
@@ -186,7 +189,10 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
         assert!(repo.cage(&["logs", id])?.contains("prompt:build feature"));
     }
     let summary = repo.cage(&["accept", "race-mock-win"])?;
-    assert!(summary.contains("cage/race-mock-win -> main"), "{summary}");
+    assert!(
+        summary.contains("cage/race-mock-win/work -> main"),
+        "{summary}"
+    );
     assert_eq!(
         fs::read_to_string(repo.0.join("solution.txt"))?,
         "winner-impl\n"
@@ -249,7 +255,10 @@ fn empty_squash_preserves_tasks_and_keep_skips_cleanup() -> Result<()> {
     fs::write(tree.join("solution.txt"), "kept")?;
     repo.cage(&["accept", "alpha", "--keep"])?;
     assert_eq!(fs::read_to_string(repo.0.join("solution.txt"))?, "kept");
-    assert_eq!(run_git(&tree, &["branch", "--show-current"])?, "cage/alpha");
+    assert_eq!(
+        run_git(&tree, &["branch", "--show-current"])?,
+        "cage/alpha/work"
+    );
     Ok(())
 }
 
@@ -285,7 +294,7 @@ fn race_rolls_back_only_new_tasks_and_reports_total_failure() -> Result<()> {
             &repo.0,
             &["branch", "--list", "--format=%(refname:short)", "cage/*"]
         )?,
-        "cage/existing"
+        "cage/existing/work"
     );
     let failed = race("mock-win,mock-error")?;
     assert!(!failed.status.success());
@@ -340,7 +349,7 @@ fn missing_agents_and_tasks_are_reported_without_side_effects() -> Result<()> {
         (vec!["open", "missing"], "does not exist"),
         (
             vec!["accept", "missing"],
-            "Cannot find task branch cage/missing",
+            "Cannot find task branch cage/missing/work",
         ),
     ] {
         let output = repo.output(&args)?;
@@ -406,12 +415,12 @@ fn accept_only_prunes_other_tasks_when_requested() -> Result<()> {
             repo.cage(&["accept", "winner"])?;
             assert_eq!(
                 run_git(&other, &["branch", "--show-current"])?,
-                "cage/other"
+                "cage/other/work"
             );
             assert_eq!(fs::read(other.join("draft"))?, b"keep");
         }
         assert!(!winner.exists());
-        assert!(run_git(&repo.0, &["branch", "--list", "cage/winner"])?.is_empty());
+        assert!(run_git(&repo.0, &["branch", "--list", "cage/winner/work"])?.is_empty());
         assert_eq!(fs::read(repo.0.join("solution"))?, b"result");
     }
     Ok(())
@@ -448,7 +457,7 @@ fn assert_rollback(repo: &TempRepo, head: &str) -> Result<()> {
             &ctx.worktrees_dir.join("alpha"),
             &["branch", "--show-current"]
         )?,
-        "cage/alpha"
+        "cage/alpha/work"
     );
     Ok(())
 }
@@ -695,7 +704,7 @@ fn snapshot_keeps_staged_copies_out_and_handles_literal_paths_and_deletions() ->
         &worktree::WorktreeMetadata {
             id: "alpha".into(),
             path: tree.clone(),
-            branch: "cage/alpha".into(),
+            branch: worktree::branch_name("alpha"),
             port: 4000,
             agent: None,
             base_commit: None,

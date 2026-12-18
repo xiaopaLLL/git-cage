@@ -11,6 +11,7 @@ use std::sync::mpsc;
 
 pub(in crate::cli) struct UiLaunchOptions {
     pub(in crate::cli) no_sandbox: bool,
+    pub(in crate::cli) unsafe_verify: bool,
     pub(in crate::cli) unsafe_auto_approve: bool,
 }
 
@@ -55,6 +56,7 @@ pub(in crate::cli) fn dashboard(
                 &RunOptions {
                     prompt: Some(prompt),
                     no_sandbox: ui_options.no_sandbox,
+                    unsafe_verify: ui_options.unsafe_verify,
                     unsafe_auto_approve: ui_options.unsafe_auto_approve,
                     ..Default::default()
                 },

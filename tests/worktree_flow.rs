@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use git_cage::{
     config::CageConfig,
     event::VerifyOutcome,
@@ -114,7 +114,7 @@ fn hydration() -> Result<()> {
     fs::write(root.join(".env"), "fixture")?;
     fs::create_dir(root.join("node_modules"))?;
     let tree = create_worktree(&ctx, "alpha", Some("HEAD"))?;
-    assert_eq!(current_branch(&tree)?, "cage/alpha");
+    assert_eq!(current_branch(&tree)?, "cage/alpha/work");
     let mut config = CageConfig::default();
     let empty = hydrate_worktree(root, &tree, &config, &Default::default())?;
     assert!(empty.copied.is_empty() && empty.symlinked.is_empty());
@@ -170,7 +170,7 @@ fn changes_metadata_and_cleanup() -> Result<()> {
         .contains("--force"));
     assert!(tree.exists());
     create_worktree(&ctx, "beta", None)?;
-    run_git(root, &["branch", "cage/orphan"])?;
+    run_git(root, &["branch", "cage/orphan/work"])?;
     assert_eq!(clean_all(&ctx, true)?, ["alpha", "beta", "orphan"]);
     assert_clean(&ctx)
 }
@@ -189,13 +189,13 @@ fn cli_lifecycle() -> Result<()> {
     let output = repo.cage(&["spawn", "Alpha", "--base", "HEAD"])?;
     let meta = load_metadata(&ctx, "alpha")?.unwrap();
     assert_eq!(meta.path, ctx.worktrees_dir.join("alpha"));
-    assert_eq!(meta.branch, "cage/alpha");
+    assert_eq!(meta.branch, "cage/alpha/work");
     assert_eq!(
         meta.base_commit,
         Some(run_git(&repo.0, &["rev-parse", "HEAD"])?)
     );
     for field in [
-        "cage/alpha",
+        "cage/alpha/work",
         "copied=0",
         "symlinked=0",
         &format!("port={}", meta.port),
@@ -268,7 +268,7 @@ fn clean_refuses_unmerged_tasks_before_removing_checkout() -> Result<()> {
     for args in [vec!["clean", "--id", "unmerged"], vec!["clean"]] {
         let error = repo.cage(&args).unwrap_err().to_string();
         assert!(error.contains("--force"), "{error}");
-        assert_eq!(current_branch(&tree)?, "cage/unmerged");
+        assert_eq!(current_branch(&tree)?, "cage/unmerged/work");
         assert_eq!(fs::read(tree.join("tracked"))?, b"valuable");
         assert!(load_metadata(&ctx, "unmerged")?.is_some());
     }
@@ -405,7 +405,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
             "demo",
             "generic",
             "EXITED(0)",
-            "cage/demo",
+            "cage/demo/work",
             &task.port.to_string(),
             "PASS",
             "2"
@@ -416,7 +416,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
         rows,
         serde_json::json!([{
             "id": "demo", "agent": "generic", "state": "EXITED(0)", "last_exit_code": 0,
-            "branch": "cage/demo", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2,
+            "branch": "cage/demo/work", "port": task.port, "path": task.path, "verify": "PASS", "changes": 2,
             "last_error": null
         }])
     );
@@ -611,8 +611,8 @@ fn active_lease_prevents_single_and_bulk_cleanup_even_with_force() -> Result<()>
             );
         }
         assert_eq!(run_git(&repo.0, &["show-ref"])?, refs);
-        assert_eq!(current_branch(&first)?, "cage/alpha");
-        assert_eq!(current_branch(&second)?, "cage/beta");
+        assert_eq!(current_branch(&first)?, "cage/alpha/work");
+        assert_eq!(current_branch(&second)?, "cage/beta/work");
         assert_eq!(list_metadata(&ctx)?.len(), 2);
         assert!(locks.join("beta.lock").is_file());
     }
@@ -657,7 +657,7 @@ fn clean_all_preflights_orphan_branches_and_metadata_before_any_removal() -> Res
     let repo = TempRepo::new()?;
     let ctx = discover(&repo.0)?;
     let tree = create_task(&ctx, "alpha")?;
-    run_git(&repo.0, &["branch", "cage/orphan"])?;
+    run_git(&repo.0, &["branch", "cage/orphan/work"])?;
     let metadata = ctx.cage_dir.join("meta").join("stale.json");
     fs::write(&metadata, "stale")?;
     let refs = run_git(&repo.0, &["show-ref"])?;
@@ -689,7 +689,7 @@ fn clean_all_checks_for_dirty_tasks_before_removing_any() -> Result<()> {
     fs::write(second.join("draft"), "keep")?;
     let error = repo.cage(&["clean"]).unwrap_err().to_string();
     assert!(error.contains("--force"), "{error}");
-    assert_eq!(current_branch(&first)?, "cage/alpha");
+    assert_eq!(current_branch(&first)?, "cage/alpha/work");
     assert_eq!(fs::read(second.join("draft"))?, b"keep");
     repo.cage(&["clean", "--id", "beta", "--force"])?;
     repo.cage(&["clean"])?;
@@ -712,7 +712,7 @@ fn clean_keeps_checkout_when_upstream_would_reject_branch_deletion() -> Result<(
         .unwrap_err()
         .to_string();
     assert!(error.contains("--force"), "{error}");
-    assert_eq!(current_branch(&tree)?, "cage/alpha");
+    assert_eq!(current_branch(&tree)?, "cage/alpha/work");
     Ok(())
 }
 
@@ -802,7 +802,7 @@ fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
         "branch",
         "--show-current",
     ])?;
-    assert!(stdout.contains("cage/again") && stdout.contains("again-4000"));
+    assert!(stdout.contains("cage/again/work") && stdout.contains("again-4000"));
     assert!(!stdout.contains("first run"));
     let after = load_metadata(&ctx, "again")?.unwrap();
     assert_eq!(after.path, tree);
@@ -820,7 +820,7 @@ fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
         })
     );
     let log = fs::read_to_string(log_path(&ctx, "again")?)?;
-    assert!(log.contains("first run") && log.contains("cage/again"));
+    assert!(log.contains("first run") && log.contains("cage/again/work"));
     assert!(!log.contains("--- cage resume ---"));
 
     fs::write(
@@ -891,7 +891,7 @@ fn resume_failure_and_active_lease_leave_worktree_intact() -> Result<()> {
     assert_eq!(load_metadata(&ctx, "busy")?, before);
     assert!(!worker_job_path(&ctx, "busy")?.exists());
     assert_eq!(fs::read(tree.join("tracked"))?, b"keep me");
-    assert_eq!(current_branch(&tree)?, "cage/busy");
+    assert_eq!(current_branch(&tree)?, "cage/busy/work");
     assert_eq!(load_metadata(&ctx, "busy")?.unwrap().path, tree);
     Ok(())
 }
@@ -1137,7 +1137,7 @@ fn dashboard_clean_retries_dirty_task_with_force_and_stays_open() -> Result<()> 
     dashboard.wait_for(&["Cannot remove", "Tasks: 1", "IDLE quick"])?;
     assert_eq!(fs::read_to_string(tree.join("tracked"))?, "dirty");
     assert!(load_metadata(&ctx, "quick")?.is_some() && log.is_file());
-    assert_eq!(current_branch(&tree)?, "cage/quick");
+    assert_eq!(current_branch(&tree)?, "cage/quick/work");
 
     dashboard.write_input(b"cf")?;
     dashboard.wait_for(&["Clean task quick?", "unmerged/dirty: yes"])?;
@@ -1426,4 +1426,70 @@ fn dashboard_follow_up_uses_ui_safety_flags() -> Result<()> {
     dashboard.write_input(b"q")?;
     assert_eq!(dashboard.wait_timeout(Duration::from_secs(5))?, Some(0));
     Ok(())
+}
+
+#[test]
+fn legacy_cage_branch_supports_discovery_resume_accept_and_clean() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    init_cage_dir(&ctx)?;
+
+    // Branch-only legacy task: discovered by existing_task_ids and removed by clean --id.
+    run_git(&repo.0, &["branch", "cage/legacy-only"])?;
+    assert!(existing_task_ids(&ctx)?.contains("legacy-only"));
+    repo.cage(&["clean", "--id", "legacy-only"])?;
+    assert!(run_git(&repo.0, &["branch", "--list", "cage/legacy-only"])?.is_empty());
+
+    // Branch-only legacy task cleaned by clean_all.
+    run_git(&repo.0, &["branch", "cage/legacy-all"])?;
+    assert!(existing_task_ids(&ctx)?.contains("legacy-all"));
+    assert_eq!(clean_all(&ctx, true)?, ["legacy-all"]);
+    assert!(run_git(&repo.0, &["branch", "--list", "cage/legacy-all"])?.is_empty());
+
+    // Full legacy task with metadata on cage/legacy: discover, resume, and accept.
+    let tree = ctx.worktrees_dir.join("legacy");
+    run_git(
+        &repo.0,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "cage/legacy",
+            "--",
+            tree.to_str().context("Non-UTF-8 test path")?,
+        ],
+    )?;
+    let base = run_git(&tree, &["rev-parse", "HEAD"])?;
+    save_metadata(
+        &ctx,
+        &WorktreeMetadata {
+            id: "legacy".into(),
+            branch: "cage/legacy".into(),
+            path: tree.clone(),
+            port: 4000,
+            agent: Some("generic".into()),
+            base_commit: Some(base),
+            hydrated_copies: Vec::new(),
+        },
+    )?;
+    assert!(existing_task_ids(&ctx)?.contains("legacy"));
+    let stdout = repo.cage(&[
+        "run",
+        "-r",
+        "legacy",
+        "--wait",
+        "--",
+        "git",
+        "branch",
+        "--show-current",
+    ])?;
+    assert!(stdout.contains("cage/legacy"), "{stdout}");
+    assert_eq!(current_branch(&tree)?, "cage/legacy");
+    fs::write(tree.join("legacy.txt"), "kept\n")?;
+    let summary = repo.cage(&["accept", "legacy"])?;
+    assert!(summary.contains("cage/legacy ->"), "{summary}");
+    assert_eq!(fs::read_to_string(repo.0.join("legacy.txt"))?, "kept\n");
+    assert!(!tree.exists());
+    assert!(run_git(&repo.0, &["branch", "--list", "cage/legacy"])?.is_empty());
+    assert_clean(&ctx)
 }

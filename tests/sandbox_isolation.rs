@@ -109,8 +109,9 @@ fn worktree_commit_and_host_tier() -> Result<()> {
     let ctx = git::discover(&repo.0)?;
     let task = worktree::load_metadata(&ctx, "git-ok")?.unwrap();
     assert!(task.path.join("inside.txt").is_file());
-    let log = run_git(&repo.0, &["log", "-1", "--oneline", "cage/git-ok"])?;
+    let log = run_git(&repo.0, &["log", "-1", "--oneline", "cage/git-ok/work"])?;
     assert!(log.contains("sandbox commit"), "{log}");
+    assert!(!ctx.cage_dir.join("tmp").join("git-ok").exists());
     Ok(())
 }
 
@@ -144,11 +145,16 @@ mod unix {
     #[cfg(target_os = "linux")]
     fn policy(repo: &TempRepo, id: &str) -> Result<git_cage::sandbox::SandboxPolicy> {
         let ctx = git::discover(&repo.0)?;
+        let worktree_path = worktree::create_worktree(&ctx, id, None)?;
+        let tmp_dir = ctx.cage_dir.join("tmp").join(id);
+        fs::create_dir_all(&tmp_dir)?;
         Ok(git_cage::sandbox::SandboxPolicy {
-            worktree_path: worktree::create_worktree(&ctx, id, None)?,
+            worktree_path,
             repo_root: ctx.repo_root,
             git_common_dir: ctx.git_common_dir,
             worktree_id: id.into(),
+            task_id: id.into(),
+            tmp_dir: Some(tmp_dir),
             extra_rw_paths: vec![],
             disabled: false,
         })
@@ -189,7 +195,7 @@ mod unix {
         let commit = run(&["commit", "--allow-empty", "-m", "allowed"])?;
         ensure!(commit.status.success(), "{commit:?}");
         assert_ne!(
-            run_git(&repo.0, &["rev-parse", "cage/namespace"])?,
+            run_git(&repo.0, &["rev-parse", "cage/namespace/work"])?,
             original
         );
         for args in [
@@ -205,6 +211,185 @@ mod unix {
         }
         assert_eq!(run_git(&repo.0, &["rev-parse", "main"])?, original);
         assert!(run_git(&repo.0, &["tag", "--list", "should-fail"])?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_isolates_per_task_refs_git_internals_and_private_tmp() -> Result<()> {
+        use git_cage::{
+            adapter::CommandSpec,
+            sandbox::{linux::LinuxSandboxDriver, prepare_sandbox_paths, SandboxDriver},
+        };
+
+        if detect_host_tier() != SandboxTier::OsFilesystem {
+            eprintln!("Landlock unavailable, skipping per-task isolation checks");
+            return Ok(());
+        }
+        let repo = TempRepo::new()?;
+        run_git(&repo.0, &["branch", "-M", "main"])?;
+        let main_head = run_git(&repo.0, &["rev-parse", "main"])?;
+        let alpha = policy(&repo, "alpha")?;
+        let beta = policy(&repo, "beta")?;
+        let beta_head = run_git(&repo.0, &["rev-parse", "cage/beta/work"])?;
+        prepare_sandbox_paths(&alpha, &[])?;
+        prepare_sandbox_paths(&beta, &[])?;
+        let driver = LinuxSandboxDriver::with_trampoline_exe(CAGE);
+        let run = |program: &str, args: &[&str]| -> Result<Output> {
+            let spec = CommandSpec {
+                program: program.into(),
+                args: args.iter().map(|arg| (*arg).into()).collect(),
+                extra_env: vec![],
+                rw_config_dirs: vec![],
+            };
+            let wrapped = driver.wrap_command(&spec, &alpha)?;
+            Ok(Command::new(wrapped.program)
+                .current_dir(&alpha.worktree_path)
+                .env("LC_ALL", "C")
+                .args(wrapped.args)
+                .output()?)
+        };
+
+        let commit = run("git", &["commit", "--allow-empty", "-m", "allowed"])?;
+        ensure!(commit.status.success(), "{commit:?}");
+        assert_ne!(
+            run_git(&repo.0, &["rev-parse", "cage/alpha/work"])?,
+            main_head
+        );
+
+        for args in [
+            &["update-ref", "refs/heads/cage/beta/work", "HEAD"][..],
+            &["update-ref", "refs/heads/main", "HEAD"],
+            &["tag", "should-fail"],
+        ] {
+            let denied = run("git", args)?;
+            ensure!(!denied.status.success(), "{args:?} unexpectedly succeeded");
+            ensure!(
+                String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+                "{denied:?}"
+            );
+        }
+        assert_eq!(
+            run_git(&repo.0, &["rev-parse", "cage/beta/work"])?,
+            beta_head
+        );
+        assert_eq!(run_git(&repo.0, &["rev-parse", "main"])?, main_head);
+        assert!(run_git(&repo.0, &["tag", "--list", "should-fail"])?.is_empty());
+
+        let git = &alpha.git_common_dir;
+        for target in [
+            git.join("hooks").join("pre-commit"),
+            git.join("config"),
+            git.join("HEAD"),
+            git.join("packed-refs"),
+        ] {
+            let denied = run(
+                "sh",
+                &[
+                    "-c",
+                    r#"echo nope >> "$1""#,
+                    "test",
+                    &target.to_string_lossy(),
+                ],
+            )?;
+            ensure!(
+                !denied.status.success(),
+                "{} was unexpectedly writable: {denied:?}",
+                target.display()
+            );
+            ensure!(
+                String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+                "{denied:?}"
+            );
+        }
+
+        let tmp_escape = PathBuf::from(format!("/tmp/cage-escape-{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_escape);
+        let denied = run("touch", &[&tmp_escape.to_string_lossy()])?;
+        ensure!(!denied.status.success(), "{denied:?}");
+        ensure!(
+            String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+            "{denied:?}"
+        );
+        assert!(!tmp_escape.exists());
+
+        let ok = run("sh", &["-c", r#"echo ok > "$TMPDIR/ok.txt""#])?;
+        ensure!(ok.status.success(), "{ok:?}");
+        let private_tmp = alpha.tmp_dir.as_ref().unwrap();
+        assert_eq!(fs::read_to_string(private_tmp.join("ok.txt"))?, "ok\n");
+        Ok(())
+    }
+
+    #[test]
+    fn verify_is_sandboxed_by_default_and_unsafe_verify_overrides() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let escape = repo.0.join("escape.txt");
+        let run_verify = |name: &str, unsafe_verify: bool| -> Result<Output> {
+            let mut cmd = Command::new(CAGE);
+            cmd.current_dir(&repo.0)
+                .env("CAGE_TEST_ESCAPE", &escape)
+                .args([
+                    "run",
+                    "--wait",
+                    "--name",
+                    name,
+                    "--verify",
+                    r#"touch "$CAGE_TEST_ESCAPE""#,
+                ]);
+            if unsafe_verify {
+                cmd.arg("--unsafe-verify");
+            }
+            Ok(cmd.args(["--", "sh", "-c", "echo ok"]).output()?)
+        };
+        let default_out = run_verify("vfence", false)?;
+        let ctx = git::discover(&repo.0)?;
+        assert!(!ctx.cage_dir.join("tmp").join("vfence").exists());
+        if detect_host_tier() == SandboxTier::OsFilesystem {
+            assert!(!default_out.status.success(), "{default_out:?}");
+            assert!(!escape.exists());
+            let stderr = String::from_utf8_lossy(&default_out.stderr);
+            assert!(
+                stderr.contains("--unsafe-verify") && stderr.contains("extra_rw_paths"),
+                "{stderr}"
+            );
+        } else {
+            ensure!(default_out.status.success(), "{default_out:?}");
+            assert!(escape.exists());
+            fs::remove_file(&escape)?;
+        }
+        let unsafe_out = run_verify("vfence-unsafe", true)?;
+        ensure!(unsafe_out.status.success(), "{unsafe_out:?}");
+        assert!(escape.exists());
+        assert!(!ctx.cage_dir.join("tmp").join("vfence-unsafe").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn tmp_dir_is_cleaned_up_by_clean_and_accept() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = git::discover(&repo.0)?;
+        let clean_tree = worktree::create_worktree(&ctx, "toclean", None)?;
+        let clean_tmp = ctx.cage_dir.join("tmp").join("toclean");
+        fs::create_dir_all(&clean_tmp)?;
+        fs::write(clean_tmp.join("leftover"), "data")?;
+        let cleaned = Command::new(CAGE)
+            .current_dir(&repo.0)
+            .args(["clean", "--id", "toclean", "--force"])
+            .output()?;
+        ensure!(cleaned.status.success(), "{cleaned:?}");
+        assert!(!clean_tree.exists() && !clean_tmp.exists());
+
+        let accept_tree = worktree::create_worktree(&ctx, "toaccept", None)?;
+        fs::write(accept_tree.join("note.txt"), "hi")?;
+        let accept_tmp = ctx.cage_dir.join("tmp").join("toaccept");
+        fs::create_dir_all(&accept_tmp)?;
+        fs::write(accept_tmp.join("leftover"), "data")?;
+        let accepted = Command::new(CAGE)
+            .current_dir(&repo.0)
+            .args(["accept", "toaccept"])
+            .output()?;
+        ensure!(accepted.status.success(), "{accepted:?}");
+        assert!(!accept_tree.exists() && !accept_tmp.exists());
         Ok(())
     }
 
@@ -298,7 +483,7 @@ auto_approve_args = ["--yes"]
         assert_eq!(fs::read_to_string(&file)?, "yes\n");
         assert!(policy.worktree_path.join("inside.txt").is_file());
         assert!(
-            run_git(&repo.0, &["log", "-1", "--oneline", "cage/direct"])?
+            run_git(&repo.0, &["log", "-1", "--oneline", "cage/direct/work"])?
                 .contains("sandbox commit")
         );
         policy.disabled = true;

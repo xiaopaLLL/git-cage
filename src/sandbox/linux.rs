@@ -30,6 +30,10 @@ struct WirePolicy {
     repo_root: Vec<u8>,
     git_common_dir: Vec<u8>,
     worktree_id: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    tmp_dir: Option<Vec<u8>>,
     extra_rw_paths: Vec<Vec<u8>>,
     disabled: bool,
 }
@@ -42,6 +46,8 @@ impl From<&SandboxPolicy> for WirePolicy {
             repo_root: bytes(&policy.repo_root),
             git_common_dir: bytes(&policy.git_common_dir),
             worktree_id: policy.worktree_id.clone(),
+            task_id: policy.task_id.clone(),
+            tmp_dir: policy.tmp_dir.as_ref().map(bytes),
             extra_rw_paths: policy.extra_rw_paths.iter().map(bytes).collect(),
             disabled: policy.disabled,
         }
@@ -56,6 +62,8 @@ impl From<WirePolicy> for SandboxPolicy {
             repo_root: path(policy.repo_root),
             git_common_dir: path(policy.git_common_dir),
             worktree_id: policy.worktree_id,
+            task_id: policy.task_id,
+            tmp_dir: policy.tmp_dir.map(path),
             extra_rw_paths: policy.extra_rw_paths.into_iter().map(path).collect(),
             disabled: policy.disabled,
         }
@@ -212,7 +220,9 @@ pub fn run_trampoline(args: &[OsString]) -> Result<()> {
     let mut cmd = Command::new(program);
     cmd.args(program_args);
     if !policy.disabled {
-        if covers_repo(&std::env::temp_dir(), &policy) {
+        if let Some(tmp) = &policy.tmp_dir {
+            cmd.env("TMPDIR", tmp);
+        } else if covers_repo(&std::env::temp_dir(), &policy) {
             cmd.env("TMPDIR", &policy.worktree_path);
         }
         apply_landlock(&policy)?;
@@ -286,6 +296,8 @@ mod tests {
             repo_root: bad.clone(),
             git_common_dir: bad.join(".git"),
             worktree_id: "task".into(),
+            task_id: "task".into(),
+            tmp_dir: Some(bad.join(".cage").join("tmp").join("task")),
             extra_rw_paths: vec![bad.join("config")],
             disabled: false,
         };
@@ -306,6 +318,8 @@ mod tests {
         assert_eq!(decoded.repo_root, policy.repo_root);
         assert_eq!(decoded.git_common_dir, policy.git_common_dir);
         assert_eq!(decoded.worktree_id, policy.worktree_id);
+        assert_eq!(decoded.task_id, policy.task_id);
+        assert_eq!(decoded.tmp_dir, policy.tmp_dir);
         assert_eq!(decoded.extra_rw_paths, policy.extra_rw_paths);
         assert_eq!(decoded.disabled, policy.disabled);
         Ok(())

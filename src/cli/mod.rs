@@ -74,6 +74,9 @@ pub(crate) enum Commands {
         /// Disable sandboxing. Agents require explicit unsafe auto-approval.
         #[arg(long)]
         no_sandbox: bool,
+        /// Disable OS filesystem write sandboxing for --verify commands.
+        #[arg(long)]
+        unsafe_verify: bool,
         /// Enable agent auto-approval flags even without OS filesystem sandboxing.
         #[arg(long)]
         unsafe_auto_approve: bool,
@@ -95,6 +98,9 @@ pub(crate) enum Commands {
         /// Disable sandboxing when resuming tasks from the dashboard.
         #[arg(long)]
         no_sandbox: bool,
+        /// Disable OS filesystem write sandboxing for --verify commands.
+        #[arg(long)]
+        unsafe_verify: bool,
         /// Enable agent auto-approval flags even without OS filesystem sandboxing.
         #[arg(long)]
         unsafe_auto_approve: bool,
@@ -200,6 +206,7 @@ pub fn run_cli() -> Result<()> {
             wait,
             ui,
             no_sandbox,
+            unsafe_verify,
             unsafe_auto_approve,
             passthrough,
         } => run(RunOptions {
@@ -213,6 +220,7 @@ pub fn run_cli() -> Result<()> {
             wait,
             ui,
             no_sandbox,
+            unsafe_verify,
             unsafe_auto_approve,
             passthrough,
         })?,
@@ -237,6 +245,7 @@ pub fn run_cli() -> Result<()> {
         Commands::Logs { id, tail, follow } => inspect::logs(&id, tail, follow)?,
         Commands::Ui {
             no_sandbox,
+            unsafe_verify,
             unsafe_auto_approve,
         } => {
             let ctx = git::discover(Path::new("."))?;
@@ -247,6 +256,7 @@ pub fn run_cli() -> Result<()> {
                 None,
                 UiLaunchOptions {
                     no_sandbox,
+                    unsafe_verify,
                     unsafe_auto_approve,
                 },
             )?;

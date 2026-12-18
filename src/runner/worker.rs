@@ -4,9 +4,9 @@ use crate::{
     adapter::CommandSpec,
     event::TaskId,
     git::{self, worktree},
-    observer::verifier::{run_until_cancelled, DEFAULT_VERIFY_TIMEOUT},
+    observer::verifier::{run_until_cancelled_sandboxed, DEFAULT_VERIFY_TIMEOUT},
     runner::{guard::spawn_sandboxed_worker, pty_worker::PtySpawnConfig},
-    sandbox::{create_driver, SandboxPolicy},
+    sandbox::{create_driver, default_verify_cache_dirs, prepare_sandbox_paths, SandboxPolicy},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,10 @@ const WORKER_ROWS: u16 = 40;
 const WORKER_COLS: u16 = 120;
 const WORKER_POLL: Duration = Duration::from_millis(30);
 
+fn default_verify_sandbox() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WorkerJob {
     pub id: TaskId,
@@ -35,6 +39,10 @@ pub(crate) struct WorkerJob {
     pub extra_env: Vec<(String, String)>,
     pub verify_cmd: Option<String>,
     pub verify_timeout_secs: Option<u64>,
+    #[serde(default = "default_verify_sandbox")]
+    pub verify_sandbox: bool,
+    #[serde(default)]
+    pub verify_extra_rw_paths: Vec<PathBuf>,
     pub policy: SandboxPolicy,
     pub persist_logs: bool,
     pub max_log_bytes: u64,
@@ -233,7 +241,7 @@ fn run_worker_inner(
         )),
     };
     // No stop request can slip between this final check and lease release.
-    let _transition = worktree::lock_lifecycle(&ctx)?;
+    let transition = worktree::lock_lifecycle(&ctx)?;
     if cancelled() {
         let killed = worktree::record_task_killed(&ctx, &id);
         worktree::remove_stop_sentinel(&ctx, &id)?;
@@ -243,13 +251,30 @@ fn run_worker_inner(
             let _ = worktree::record_task_error(&ctx, &id, &format!("{err:#}"));
         }
     }
+    let _ = worktree::cleanup_task_tmp_dir(&ctx, &id);
     drop(lease);
+    drop(transition);
+    worktree::sweep_orphan_tmp_files(&ctx);
     result
+}
+
+fn push_tmp_env(env: &mut Vec<(String, String)>, tmp_dir: Option<&Path>) {
+    let Some(tmp) = tmp_dir else {
+        return;
+    };
+    let value = tmp.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    env.push(("TMPDIR".into(), value));
+    #[cfg(windows)]
+    {
+        env.push(("TEMP".into(), value.clone()));
+        env.push(("TMP".into(), value));
+    }
 }
 
 fn run_job(
     ctx: &git::RepoContext,
-    job: WorkerJob,
+    mut job: WorkerJob,
     handshake_ok: &mut bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -275,6 +300,7 @@ fn run_job(
     } else {
         None
     };
+    push_tmp_env(&mut job.extra_env, job.policy.tmp_dir.as_deref());
     let verify_env = if job.verify_cmd.is_some() {
         job.command
             .extra_env
@@ -333,12 +359,32 @@ fn run_job(
             .verify_timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_VERIFY_TIMEOUT);
-        let outcome = run_until_cancelled(
+        let verify_disabled = job.policy.disabled || !job.verify_sandbox;
+        let mut extra_rw_paths = job.verify_extra_rw_paths;
+        if !verify_disabled {
+            extra_rw_paths.extend(default_verify_cache_dirs(&job.policy));
+        }
+        let verify_policy = SandboxPolicy {
+            worktree_path: job.policy.worktree_path.clone(),
+            repo_root: job.policy.repo_root.clone(),
+            git_common_dir: job.policy.git_common_dir.clone(),
+            worktree_id: job.policy.worktree_id.clone(),
+            task_id: job.policy.task_id.clone(),
+            tmp_dir: job.policy.tmp_dir.clone(),
+            extra_rw_paths,
+            disabled: verify_disabled,
+        };
+        if !verify_policy.disabled {
+            prepare_sandbox_paths(&verify_policy, &[])?;
+        }
+        let verify_driver = create_driver(verify_policy.disabled);
+        let outcome = run_until_cancelled_sandboxed(
             &job.policy.worktree_path,
             &command,
             &verify_env,
             timeout,
             cancelled,
+            Some((verify_driver.as_ref(), &verify_policy)),
         );
         if !cancelled() {
             worktree::record_task_verify(ctx, id, outcome)?;

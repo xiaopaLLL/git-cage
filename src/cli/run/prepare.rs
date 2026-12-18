@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -170,6 +170,26 @@ pub(in crate::cli) fn spawn(
     Ok((record.task, report, lease))
 }
 
+pub(super) fn resolve_verify_extra_rw_paths(
+    ctx: &RepoContext,
+    config: &CageConfig,
+) -> Result<Vec<PathBuf>> {
+    let Some(verify) = &config.verify else {
+        return Ok(Vec::new());
+    };
+    verify
+        .extra_rw_paths()
+        .iter()
+        .map(|path| {
+            if path.starts_with("~") {
+                sandbox::resolve_config_rw_dir(path)
+            } else {
+                Ok(ctx.repo_root.join(path))
+            }
+        })
+        .collect()
+}
+
 pub(super) fn sandbox_policy(
     ctx: &RepoContext,
     task: &WorktreeMetadata,
@@ -191,11 +211,14 @@ pub(super) fn sandbox_policy(
     for dir in &command.rw_config_dirs {
         extra_rw_paths.push(sandbox::resolve_config_rw_dir(dir)?);
     }
+    let tmp_dir = Some(worktree::ensure_task_tmp_dir(ctx, &task.id)?);
     let policy = SandboxPolicy {
         worktree_path: task.path.clone(),
         repo_root: ctx.repo_root.clone(),
         git_common_dir: ctx.git_common_dir.clone(),
         worktree_id: worktree_id.to_owned(),
+        task_id: task.id.clone(),
+        tmp_dir,
         extra_rw_paths,
         disabled,
     };

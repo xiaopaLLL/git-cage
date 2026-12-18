@@ -1,6 +1,10 @@
 //! Automatic post-exit verification runner (`--verify`).
 
-use crate::event::VerifyOutcome;
+use crate::{
+    adapter::CommandSpec,
+    event::VerifyOutcome,
+    sandbox::{SandboxDriver, SandboxPolicy, SandboxTier},
+};
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     collections::VecDeque,
@@ -14,6 +18,14 @@ use std::{
 
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTPUT_LIMIT: usize = 16 * 1024;
+const PERMISSION_MARKERS: &[&str] = &[
+    "Permission denied",
+    "Read-only file system",
+    "Operation not permitted",
+    "EACCES",
+    "EPERM",
+];
+const SANDBOX_HINT: &str = "\n[cage] Hint: verification ran inside the OS write sandbox. Configure [verify].extra_rw_paths in .cage.toml or pass --unsafe-verify.";
 
 fn read_tail(mut reader: impl Read) -> io::Result<String> {
     let mut tail = VecDeque::with_capacity(OUTPUT_LIMIT);
@@ -53,35 +65,46 @@ fn poll_child(
     }
 }
 
-fn spawn_shell(
-    path: &Path,
-    command: &str,
-    env: &[(String, String)],
-) -> Result<(Child, io::PipeReader)> {
-    #[cfg(unix)]
-    let (shell, flag) = ("sh", "-c");
-    #[cfg(windows)]
-    let (shell, flag) = ("cmd", "/C");
-
+fn spawn_command_spec(path: &Path, spec: &CommandSpec) -> Result<(Child, io::PipeReader)> {
     // A shared pipe preserves write order and lets one reader drain both streams.
     let (reader, writer) = io::pipe().context("Creating verification pipe")?;
-    let mut cmd = Command::new(shell);
+    let mut cmd = Command::new(&spec.program);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     let child = cmd
-        .arg(flag)
-        .arg(command)
+        .args(&spec.args)
         .current_dir(path)
-        .envs(env.iter().map(|(k, v)| (k, v)))
+        .envs(spec.extra_env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(writer.try_clone().context("Cloning verification pipe")?)
         .stderr(writer)
         .spawn()
         .context("Starting verification")?;
     Ok((child, reader))
+}
+
+fn append_sandbox_hint(outcome: VerifyOutcome, sandboxed: bool) -> VerifyOutcome {
+    if !sandboxed {
+        return outcome;
+    }
+    match outcome {
+        VerifyOutcome::Failed {
+            exit_code,
+            mut output,
+        } => {
+            if PERMISSION_MARKERS
+                .iter()
+                .any(|marker| output.contains(marker))
+            {
+                output.push_str(SANDBOX_HINT);
+            }
+            VerifyOutcome::Failed { exit_code, output }
+        }
+        other => other,
+    }
 }
 
 fn completed(status: ExitStatus, output: String) -> VerifyOutcome {
@@ -107,12 +130,40 @@ fn execute(
     env: &[(String, String)],
     timeout: Duration,
     cancel: &dyn Fn() -> bool,
+    sandbox: Option<(&dyn SandboxDriver, &SandboxPolicy)>,
 ) -> Result<VerifyOutcome> {
     if cancel() {
         bail!("Verification cancelled");
     }
-    let (mut child, reader) = spawn_shell(path, command, env)?;
-    let attached = crate::sandbox::attach_process_tree(child.id());
+    #[cfg(unix)]
+    let (shell, flag) = ("sh", "-c");
+    #[cfg(windows)]
+    let (shell, flag) = ("cmd", "/C");
+    let spec = CommandSpec {
+        program: shell.into(),
+        args: vec![flag.into(), command.into()],
+        extra_env: env.to_vec(),
+        rw_config_dirs: Vec::new(),
+    };
+    let active_sandbox = sandbox
+        .filter(|(driver, policy)| driver.tier() == SandboxTier::OsFilesystem && !policy.disabled);
+    let (wrapped, sandboxed) = match active_sandbox {
+        Some((driver, policy)) => (driver.wrap_command(&spec, policy)?, true),
+        None => (spec, false),
+    };
+    let (mut child, reader) = match spawn_command_spec(path, &wrapped) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some((driver, policy)) = active_sandbox {
+                driver.discard_wrapped(&wrapped, policy);
+            }
+            return Err(err);
+        }
+    };
+    let attached = match active_sandbox {
+        Some((driver, policy)) => driver.attach_guard_for(Some(child.id()), policy, &wrapped),
+        None => crate::sandbox::attach_process_tree(child.id()),
+    };
     #[cfg(target_os = "windows")]
     let attached = attached.or_else(|error| -> Result<Box<dyn crate::sandbox::SandboxGuard>> {
         if child
@@ -129,6 +180,9 @@ fn execute(
         .inspect_err(|_| {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some((driver, policy)) = active_sandbox {
+                driver.discard_wrapped(&wrapped, policy);
+            }
         })
         .context("Guarding verification process tree")?;
     let reader = thread::Builder::new()
@@ -153,7 +207,7 @@ fn execute(
         .context("Reading verification output")?;
     stopped.context("Stopping verification process tree")?;
     waited.context("Reaping verification")?;
-    Ok(match result {
+    let outcome = match result {
         Ok(status) => completed(status, output),
         Err(error) => {
             let mut message = format!("{error:#}");
@@ -166,7 +220,8 @@ fn execute(
                 output: message,
             }
         }
-    })
+    };
+    Ok(append_sandbox_hint(outcome, sandboxed))
 }
 
 pub fn run_verify(
@@ -202,7 +257,18 @@ pub(crate) fn run_until_cancelled(
     timeout: Duration,
     cancel: &dyn Fn() -> bool,
 ) -> VerifyOutcome {
-    execute(worktree_path, command, extra_env, timeout, cancel).unwrap_or_else(|err| {
+    run_until_cancelled_sandboxed(worktree_path, command, extra_env, timeout, cancel, None)
+}
+
+pub(crate) fn run_until_cancelled_sandboxed(
+    worktree_path: &Path,
+    command: &str,
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+    sandbox: Option<(&dyn SandboxDriver, &SandboxPolicy)>,
+) -> VerifyOutcome {
+    execute(worktree_path, command, extra_env, timeout, cancel, sandbox).unwrap_or_else(|err| {
         VerifyOutcome::Failed {
             exit_code: -1,
             output: format!("{err:#}"),

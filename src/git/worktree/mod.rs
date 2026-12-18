@@ -6,8 +6,9 @@ mod store;
 pub use accept::{accept_worktree, AcceptReport};
 use locks::cleanup_control_files;
 pub(crate) use locks::{
-    acquire_launch_lease, acquire_worker_lease, lock_lifecycle, lock_path, lock_port_allocation,
-    locks_dir,
+    acquire_launch_lease, acquire_worker_lease, cleanup_task_tmp_dir, ensure_private_dir,
+    ensure_task_tmp_dir, lock_lifecycle, lock_path, lock_port_allocation, locks_dir,
+    sweep_orphan_tmp_files,
 };
 pub use locks::{
     acquire_task_lease, create_stop_sentinel, ensure_task_idle, is_task_active, lock_accept,
@@ -77,7 +78,40 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
 }
 
 pub fn branch_name(id: &str) -> String {
+    format!("cage/{id}/work")
+}
+
+pub(crate) fn legacy_branch_name(id: &str) -> String {
     format!("cage/{id}")
+}
+
+fn parse_cage_branch_id(branch: &str) -> Option<&str> {
+    let rest = branch.strip_prefix("cage/")?;
+    if let Some(id) = rest.strip_suffix("/work") {
+        (!id.is_empty() && !id.contains('/')).then_some(id)
+    } else {
+        (!rest.is_empty() && !rest.contains('/')).then_some(rest)
+    }
+}
+
+pub(crate) fn resolve_task_branch(
+    ctx: &RepoContext,
+    id: &str,
+    record: Option<&WorktreeRecord>,
+) -> Result<String> {
+    if let Some(record) = record {
+        return Ok(record.branch.clone());
+    }
+    let branches = cage_branches(ctx)?;
+    let current = branch_name(id);
+    if branches.contains(&current) {
+        return Ok(current);
+    }
+    let legacy = legacy_branch_name(id);
+    if branches.contains(&legacy) {
+        return Ok(legacy);
+    }
+    Ok(current)
 }
 
 pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
@@ -126,7 +160,7 @@ pub fn existing_task_ids(ctx: &RepoContext) -> Result<BTreeSet<String>> {
         }
     }
     for branch in cage_branches(ctx)? {
-        if let Some(id) = branch.strip_prefix("cage/") {
+        if let Some(id) = parse_cage_branch_id(&branch) {
             ids.insert(id.to_owned());
         }
     }
@@ -244,7 +278,8 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
     validate_id(id)?;
     let lease = acquire_task_lease(ctx, id)?;
     check_directory(&ctx.worktrees_dir)?;
-    let branch = branch_name(id);
+    let record = load_metadata(ctx, id)?;
+    let branch = resolve_task_branch(ctx, id, record.as_ref())?;
     let exists = cage_branches(ctx)?.contains(&branch);
     if exists && !force {
         ensure_merged(ctx, &branch)?;
@@ -255,6 +290,7 @@ pub fn remove_worktree(ctx: &RepoContext, id: &str, force: bool) -> Result<()> {
         delete_branch(ctx, &branch, force)?;
     }
     remove_task_files(ctx, [id])?;
+    cleanup_task_tmp_dir(ctx, id)?;
     let _transition = lock_lifecycle(ctx)?;
     drop(lease);
     cleanup_control_files(ctx, id)?;
@@ -312,7 +348,8 @@ struct CleanupScope {
 fn cleanup_scope(ctx: &RepoContext) -> Result<CleanupScope> {
     check_directory(&ctx.cage_dir)?;
     check_directory(&ctx.worktrees_dir)?;
-    let branches = cage_branches(ctx)?;
+    let mut branches = cage_branches(ctx)?;
+    branches.retain(|branch| parse_cage_branch_id(branch).is_some());
     let tasks: Vec<_> = list_worktrees(ctx)?
         .into_iter()
         .filter(|entry| entry.path.parent() == Some(&ctx.worktrees_dir))
@@ -328,7 +365,7 @@ fn cleanup_scope(ctx: &RepoContext) -> Result<CleanupScope> {
         ids.insert(id.to_owned());
     }
     for branch in &branches {
-        if let Some(id) = branch.strip_prefix("cage/") {
+        if let Some(id) = parse_cage_branch_id(branch) {
             ids.insert(id.to_owned());
         }
     }
@@ -382,23 +419,29 @@ fn remove_scope(ctx: &RepoContext, scope: &CleanupScope, force: bool) -> Result<
         delete_branch(ctx, branch, force)?;
     }
     remove_task_files(ctx, scope.ids.iter().map(String::as_str))?;
+    for id in &scope.ids {
+        cleanup_task_tmp_dir(ctx, id)?;
+    }
     Ok(())
 }
 
 pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
     let scope = cleanup_scope(ctx)?;
     if scope.ids.is_empty() {
+        sweep_orphan_tmp_files(ctx);
         return Ok(Vec::new());
     }
     let leases = acquire_scope_leases(ctx, &scope.ids)?;
     validate_scope(ctx, &scope, force)?;
     remove_scope(ctx, &scope, force)?;
     let cleaned: Vec<String> = scope.ids.into_iter().collect();
-    let _transition = lock_lifecycle(ctx)?;
+    let transition = lock_lifecycle(ctx)?;
     drop(leases);
     for id in &cleaned {
         cleanup_control_files(ctx, id)?;
     }
+    drop(transition);
+    sweep_orphan_tmp_files(ctx);
     Ok(cleaned)
 }
 

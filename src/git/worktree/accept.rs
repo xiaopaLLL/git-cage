@@ -1,7 +1,7 @@
 use super::{
-    acquire_scope_leases, acquire_task_lease, branch_name, cleanup_control_files, cleanup_scope,
-    delete_branch, git_path, load_metadata, lock_accept, remove_checkout, remove_scope,
-    remove_task_files, sanitize_id, TaskLease,
+    acquire_scope_leases, acquire_task_lease, cleanup_control_files, cleanup_scope,
+    cleanup_task_tmp_dir, delete_branch, git_path, load_metadata, lock_accept, remove_checkout,
+    remove_scope, remove_task_files, resolve_task_branch, sanitize_id, TaskLease,
 };
 use crate::git::{
     attached_branch, current_branch, diff::status_porcelain, git_output, resolve_git_dir, run_git,
@@ -45,7 +45,8 @@ pub fn accept_worktree(
     prune_others: bool,
 ) -> Result<AcceptReport> {
     let id = sanitize_id(id);
-    let branch = branch_name(&id);
+    let record = load_metadata(ctx, &id)?;
+    let branch = resolve_task_branch(ctx, &id, record.as_ref())?;
     check_branch(&ctx.repo_root, &branch)?;
     let _accept_lock = lock_accept(ctx)?;
     let scope = if !keep && prune_others {
@@ -61,8 +62,9 @@ pub fn accept_worktree(
     };
     let root = &ctx.repo_root;
     let target_branch = attached_branch(root)?;
-    check_branch(root, &branch)?;
     let record = load_metadata(ctx, &id)?;
+    let branch = resolve_task_branch(ctx, &id, record.as_ref())?;
+    check_branch(root, &branch)?;
     let fallback = ctx.worktrees_dir.join(&id);
     let path = record.as_ref().map_or(&fallback, |meta| &meta.path);
     ensure!(
@@ -116,6 +118,7 @@ pub fn accept_worktree(
         run_git(&ctx.repo_root, &["worktree", "prune"])?;
         delete_branch(ctx, &branch, true)?;
         remove_task_files(ctx, [id.as_str()])?;
+        cleanup_task_tmp_dir(ctx, &id)?;
         vec![id.clone()]
     };
     let _transition = super::lock_lifecycle(ctx)?;
