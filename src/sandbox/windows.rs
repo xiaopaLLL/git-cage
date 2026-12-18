@@ -1,7 +1,7 @@
 //! Windows Win32 Job Object process-tree isolation driver.
 
 use super::{
-    is_windows_process_gone, DisabledGuard, SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
+    is_windows_missing_pid, DisabledGuard, SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
 };
 use crate::adapter::CommandSpec;
 use anyhow::{Context, Result};
@@ -107,7 +107,7 @@ impl WindowsJobGuard {
             let process = OpenProcess(access, 0, pid);
             if process.is_null() {
                 let err = io::Error::last_os_error();
-                if is_windows_process_gone(err.raw_os_error(), false) {
+                if is_windows_missing_pid(err.raw_os_error()) {
                     return Ok(false);
                 }
                 return Err(err).context("Opening PTY process");
@@ -116,7 +116,8 @@ impl WindowsJobGuard {
                 let mut code = 0;
                 let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE;
                 let _ = CloseHandle(process);
-                if is_windows_process_gone(err.raw_os_error(), exited) {
+                // ERROR_INVALID_PARAMETER only establishes a missing PID at OpenProcess.
+                if exited {
                     return Ok(false);
                 }
                 return Err(err).context("Assigning PTY process to sandbox job");

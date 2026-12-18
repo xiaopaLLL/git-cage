@@ -88,6 +88,28 @@ fn logs_append_trim_and_truncate_in_place() -> Result<()> {
 }
 
 #[test]
+fn log_compaction_can_regrow_past_the_previous_offset_between_polls() -> Result<()> {
+    use crate::runner::tailer::{LogTracker, LogUpdate};
+
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    let path = log_path(&ctx, "regrow")?;
+    let mut writer = open_log_writer(&ctx, "regrow", 2048, false)?;
+    let mut original = [b'a'; 1024];
+    original[512] = b'b';
+    writer.write_all(&original)?;
+    let mut tracker = LogTracker::at_end(&path)?;
+    writer.write_all(b"aa")?;
+    assert_eq!(tracker.poll(&path)?, LogUpdate::Appended(b"aa".to_vec()));
+    writer.write_all(&[b'a'; 1022])?;
+    writer.write_all(&[b'a'; 512])?;
+    writer.write_all(&[b'a'; 128])?;
+    assert_eq!(tracker.poll(&path)?, LogUpdate::Reset(vec![b'a'; 1152]));
+    assert_eq!(tracker.poll(&path)?, LogUpdate::Unchanged);
+    Ok(())
+}
+
+#[test]
 fn log_compaction_is_amortized_and_works_with_tracker() -> Result<()> {
     use crate::runner::tailer::{LogTracker, LogUpdate};
 
@@ -344,5 +366,26 @@ fn last_error_sanitizes_utf8_and_clears_running_verify() -> Result<()> {
     record_task_error(&ctx, "err", "second error")?;
     mark_task_started(&ctx, "err", "generic".into(), None, None)?;
     assert_eq!(record()?.last_error, None);
+    Ok(())
+}
+
+#[test]
+fn cleanup_rejects_metadata_pointing_to_another_task() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let ctx = discover(&repo.0)?;
+    save_metadata(
+        &ctx,
+        &WorktreeMetadata {
+            id: "one".into(),
+            branch: branch_name("two"),
+            path: ctx.worktrees_dir.join("one"),
+            port: 4000,
+            agent: None,
+            base_commit: None,
+            hydrated_copies: Vec::new(),
+        },
+    )?;
+    let record = load_metadata(&ctx, "one")?;
+    assert!(resolve_task_branch(&ctx, "one", record.as_ref()).is_err());
     Ok(())
 }

@@ -6,28 +6,25 @@ use std::path::{Path, PathBuf};
 
 const NPM_TRAMPOLINE_PREFIX: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% &";
 
-#[cfg(any(windows, test))]
-fn is_batch_script(path: &Path) -> bool {
-    is_batch_path(path)
-}
-
 fn is_batch_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+pub(crate) fn find_executable(program: &str, cwd: &Path) -> Result<PathBuf> {
+    which::which_in(program, std::env::var_os("PATH"), cwd)
+        .with_context(|| format!("Cannot find executable {program}"))
+}
+
 pub fn resolve_executable(command: &mut CommandSpec, cwd: &Path) -> Result<()> {
-    let resolved = which::which_in(&command.program, std::env::var_os("PATH"), cwd)
-        .with_context(|| format!("Cannot find executable {}", command.program))?;
+    let resolved = find_executable(&command.program, cwd)?;
     #[cfg(windows)]
-    if is_batch_script(&resolved) {
+    if is_batch_path(&resolved) {
         let content = std::fs::read_to_string(&resolved)
             .with_context(|| format!("Reading batch script {}", resolved.display()))?;
         if let Some((program, mut prefix_args)) =
-            parse_windows_cmd_shim(&resolved, &content, |name| {
-                which::which_in(name, std::env::var_os("PATH"), cwd).ok()
-            })
+            parse_windows_cmd_shim(&resolved, &content, |name| find_executable(name, cwd).ok())
         {
             let program = program
                 .to_str()
@@ -50,14 +47,16 @@ pub fn resolve_executable(command: &mut CommandSpec, cwd: &Path) -> Result<()> {
             command.program = wrapped.program;
             command.args = wrapped.args;
         }
+    } else {
+        // Pin the checked executable so ConPTY cannot select a different PATHEXT match.
+        command.program = resolved
+            .to_str()
+            .context("Executable path is not UTF-8")?
+            .to_owned();
     }
     #[cfg(not(windows))]
     let _ = resolved;
     Ok(())
-}
-
-fn contains_ci(haystack: &str, needle: &str) -> bool {
-    haystack.to_ascii_lowercase().contains(needle)
 }
 
 fn strip_leading_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -97,7 +96,7 @@ fn extract_inline_prog_assignments(line: &str, prog_candidates: &mut Vec<String>
                         prog_candidates.push(val.trim().to_owned());
                     }
                 }
-                search = start + (rest.len() - quoted.len()) + end + 1;
+                search = line.len() - quoted.len() + end + 1;
                 continue;
             }
         } else if let Some(val_start) = strip_leading_prefix_ci(rest, "_prog=") {
@@ -113,7 +112,7 @@ fn extract_inline_prog_assignments(line: &str, prog_candidates: &mut Vec<String>
 
 fn classify_line<'a>(line: &'a str, prog_candidates: &mut Vec<String>) -> LineKind<'a> {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with("::") || trimmed.starts_with(':') {
+    if trimmed.is_empty() || trimmed.starts_with(':') {
         return LineKind::Boilerplate;
     }
     let body = trimmed.trim_start_matches('@').trim_start();
@@ -146,7 +145,7 @@ fn classify_line<'a>(line: &'a str, prog_candidates: &mut Vec<String>) -> LineKi
             return LineKind::Boilerplate;
         }
     }
-    if lower.starts_with("if ") {
+    if lower.starts_with("if exist ") && lower.contains("node.exe") {
         extract_inline_prog_assignments(body, prog_candidates);
         return LineKind::Boilerplate;
     }
@@ -228,30 +227,17 @@ fn join_shim_relative(shim_dir: &Path, relative: &str) -> PathBuf {
     path
 }
 
-fn strip_dp0_prefix(token: &str) -> Option<&str> {
-    for prefix in ["%~dp0", "%dp0%"] {
-        if let Some(rest) = strip_leading_prefix_ci(token, prefix) {
-            return Some(rest);
-        }
-    }
-    None
-}
-
-fn expand_dp0_token(token: &str, shim_dir: &Path) -> Option<(String, bool)> {
-    if let Some(rest) = strip_dp0_prefix(token) {
-        let joined = join_shim_relative(shim_dir, rest);
-        return Some((joined.to_str()?.to_owned(), true));
-    }
+fn expand_dp0_token(token: &str, shim_dir: &Path) -> Option<String> {
     let lower = token.to_ascii_lowercase();
     for needle in ["%~dp0", "%dp0%"] {
         if let Some(idx) = lower.find(needle) {
             let prefix = &token[..idx];
             let rest = &token[idx + needle.len()..];
             let joined = join_shim_relative(shim_dir, rest);
-            return Some((format!("{prefix}{}", joined.to_str()?), false));
+            return Some(format!("{prefix}{}", joined.to_str()?));
         }
     }
-    Some((token.to_owned(), false))
+    Some(token.to_owned())
 }
 
 fn has_unexpanded_var(text: &str) -> bool {
@@ -262,8 +248,7 @@ fn path_basename(raw: &str) -> &str {
     raw.rsplit(['\\', '/']).next().unwrap_or(raw)
 }
 
-fn is_node_name(raw: &str) -> bool {
-    let name = path_basename(raw);
+fn is_node_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe")
 }
 
@@ -281,39 +266,34 @@ fn resolve_target_program(
     prog_candidates: &[String],
     find_in_path: &mut impl FnMut(&str) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let expanded_targets = if raw_program.eq_ignore_ascii_case("%_prog%") {
-        if prog_candidates.is_empty() {
+    let mut resolve = |target: &str| {
+        let expanded = expand_dp0_token(target, shim_dir)?;
+        if has_unexpanded_var(&expanded) {
             return None;
         }
-        prog_candidates.to_vec()
-    } else {
-        vec![raw_program.to_owned()]
-    };
-    for target in expanded_targets {
-        let (expanded, from_dp0) = expand_dp0_token(&target, shim_dir)?;
-        if has_unexpanded_var(&expanded) {
-            continue;
-        }
-        let resolved = if is_node_name(&expanded) {
-            let local = shim_dir.join("node.exe");
-            if local.is_file() {
-                Some(local)
-            } else {
-                find_in_path("node.exe").or_else(|| find_in_path("node"))
-            }
-        } else if from_dp0 || expanded.contains(['\\', '/']) {
-            let path = PathBuf::from(&expanded);
-            path.is_file().then_some(path)
+        let resolved = if expanded.contains(['\\', '/']) {
+            Some(PathBuf::from(expanded))
+        } else if is_node_name(&expanded) {
+            find_in_path("node.exe").or_else(|| find_in_path("node"))
         } else {
             find_in_path(&expanded)
         };
         if let Some(path) = resolved {
-            if path.is_file() && !is_batch_path(&path) {
+            // Unwrapping a command interpreter would bypass batch argument validation.
+            let interpreter = path
+                .file_stem()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cmd"));
+            if !interpreter && !is_batch_path(&path) && path.is_file() {
                 return Some(path);
             }
         }
+        None
+    };
+    if raw_program.eq_ignore_ascii_case("%_prog%") {
+        prog_candidates.iter().find_map(|target| resolve(target))
+    } else {
+        resolve(raw_program)
     }
-    None
 }
 
 pub fn parse_windows_cmd_shim(
@@ -324,15 +304,23 @@ pub fn parse_windows_cmd_shim(
     let shim_dir = shim_path.parent()?;
     let mut prog_candidates = Vec::new();
     let mut invocations = Vec::new();
-    for line in content.lines() {
+    let mut node_fallback = false;
+    for line in content.trim_start_matches('\u{feff}').lines() {
+        if invocations.len() == 1 && line.trim().eq_ignore_ascii_case(") else (") {
+            node_fallback = true;
+        }
         match classify_line(line, &mut prog_candidates) {
             LineKind::Boilerplate => {}
             LineKind::Invocation(invocation) => invocations.push(invocation),
             LineKind::Unknown => return None,
         }
     }
+    // pnpm/yarn shims may invoke node once per branch. Never drop a second command.
+    if invocations.len() > 1 && !(node_fallback && invocations.len() == 2) {
+        return None;
+    }
     for invocation in invocations {
-        if contains_ci(invocation, "%*") {
+        if invocation.contains("%*") {
             continue;
         }
         let Some(tokens) = tokenize_cmd_line(invocation) else {
@@ -347,7 +335,7 @@ pub fn parse_windows_cmd_shim(
         let mut args = Vec::with_capacity(arg_tokens.len());
         let mut valid = true;
         for token in arg_tokens {
-            let Some((expanded, _)) = expand_dp0_token(token, shim_dir) else {
+            let Some(expanded) = expand_dp0_token(token, shim_dir) else {
                 valid = false;
                 break;
             };
@@ -368,6 +356,12 @@ pub fn parse_windows_cmd_shim(
     None
 }
 
+// Match portable-pty 0.9 CommandBuilder::append_quoted after token validation.
+// Unicode whitespace alone does not cause the PTY to quote shell metacharacters.
+fn pty_quotes_token(value: &str) -> bool {
+    value.is_empty() || value.contains([' ', '\t', '\x0b'])
+}
+
 fn validate_batch_token(value: &str, label: &str) -> Result<()> {
     ensure!(
         !value.contains(['\r', '\n', '\0']),
@@ -379,14 +373,14 @@ fn validate_batch_token(value: &str, label: &str) -> Result<()> {
         );
     }
     ensure!(
-        !(value.chars().any(char::is_whitespace) && value.ends_with('\\')),
+        !(pty_quotes_token(value) && value.ends_with('\\')),
         "Cannot safely pass {label} containing whitespace and a trailing backslash to a Windows batch script (BatBadBut defense); use a .exe binary or direct node entrypoint instead"
     );
     Ok(())
 }
 
 fn escape_batch_arg(raw: &str) -> String {
-    if raw.chars().any(char::is_whitespace) {
+    if pty_quotes_token(raw) {
         return raw.to_owned();
     }
     let mut escaped = String::with_capacity(raw.len());
@@ -407,6 +401,16 @@ pub fn wrap_windows_batch_command(
     args: &[String],
     comspec: &str,
 ) -> Result<CommandSpec> {
+    let comspec = comspec.trim();
+    let comspec = comspec
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(comspec);
+    ensure!(
+        !comspec.contains(['"', '\r', '\n', '\0'])
+            && path_basename(comspec).eq_ignore_ascii_case("cmd.exe"),
+        "ComSpec must name cmd.exe without arguments"
+    );
     let script_str = script
         .to_str()
         .with_context(|| format!("Batch script path {} is not UTF-8", script.display()))?;
@@ -574,6 +578,48 @@ IF EXIST \"%dp0%\\node.exe\" ( SET \"_prog=%dp0%\\node.exe\" ) ELSE ( SET \"_pro
     }
 
     #[test]
+    fn shim_respects_explicit_node_path_with_spaces() -> Result<()> {
+        let repo = crate::git::tests::TempRepo::new()?;
+        let dir = repo.0.join("shim folder");
+        let bin = dir.join("node bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(dir.join("node.exe"), "")?;
+        let node = bin.join("node.exe");
+        fs::write(&node, "")?;
+        let shim = dir.join("tool.cmd");
+        let body = r#"@"%~dp0node bin\node.exe" "--dir=%~dp0data files" %*"#;
+        let (program, args) =
+            parse_windows_cmd_shim(&shim, body, |_| None).context("expected explicit node path")?;
+        assert_eq!(program, node);
+        assert_eq!(
+            args,
+            [format!("--dir={}", dir.join("data files").display())]
+        );
+        let multiple = "@node first %*\r\n@node second %*";
+        assert!(parse_windows_cmd_shim(&shim, multiple, |_| Some(node.clone())).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_escaping_matches_pty_quoting_and_normalizes_comspec() -> Result<()> {
+        let repo = crate::git::tests::TempRepo::new()?;
+        let script = repo.0.join("tool & test.cmd");
+        let cmd = r"C:\System Folder\cmd.exe";
+        let wrapped = wrap_windows_batch_command(
+            &script,
+            &["x\u{a0}&y".into(), "x\t&y".into(), "".into()],
+            &format!(" \"{cmd}\" "),
+        )?;
+        assert_eq!(wrapped.program, cmd);
+        assert_eq!(wrapped.args[5], script.to_string_lossy());
+        assert_eq!(&wrapped.args[6..], ["x\u{a0}^&y", "x\t&y", ""]);
+        for invalid in ["cmd.exe /c", "cmd.exe\0", "other.cmd", "\"cmd.exe"] {
+            assert!(wrap_windows_batch_command(&script, &[], invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_non_shim_scripts_and_unexpanded_vars() -> Result<()> {
         let dir = TempDir::new()?;
         let exe = dir.touch("tool.exe")?;
@@ -581,6 +627,10 @@ IF EXIST \"%dp0%\\node.exe\" ( SET \"_prog=%dp0%\\node.exe\" ) ELSE ( SET \"_pro
         let side_effect = "@echo off\r\necho side-effect\r\n\"%dp0%\\tool.exe\" %*\r\n";
         assert!(parse_windows_cmd_shim(&shim, side_effect, |_| None).is_none());
 
+        let cmd = dir.touch("cmd.exe")?;
+        assert!(
+            parse_windows_cmd_shim(&shim, "cmd.exe /c tool %*", |_| Some(cmd.clone())).is_none()
+        );
         let env_set = "@echo off\r\nSET \"NODE_PATH=%dp0%\\lib\"\r\n\"%dp0%\\tool.exe\" %*\r\n";
         assert!(parse_windows_cmd_shim(&shim, env_set, |_| None).is_none());
 
@@ -593,9 +643,9 @@ IF EXIST \"%dp0%\\node.exe\" ( SET \"_prog=%dp0%\\node.exe\" ) ELSE ( SET \"_pro
         let missing_js = "node \"%dp0%\\missing.js\" %*\r\n";
         assert!(parse_windows_cmd_shim(&shim, missing_js, |_| Some(exe.clone())).is_none());
 
-        assert!(is_batch_script(Path::new("tool.CMD")));
-        assert!(is_batch_script(Path::new("tool.bat")));
-        assert!(!is_batch_script(Path::new("tool.exe")));
+        assert!(is_batch_path(Path::new("tool.CMD")));
+        assert!(is_batch_path(Path::new("tool.bat")));
+        assert!(!is_batch_path(Path::new("tool.exe")));
         Ok(())
     }
 

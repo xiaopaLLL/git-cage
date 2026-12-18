@@ -54,7 +54,7 @@ try {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $UserEntries = @()
     if ($UserPath) {
-        $UserEntries = $UserPath -split ";" | Where-Object { $_ -and $_.Trim() }
+        $UserEntries = @($UserPath -split ";" | Where-Object { $_ -and $_.Trim() })
     }
     if (-not ($UserEntries | Where-Object { $_.Trim().TrimEnd("\") -ieq $NormalizedInstall })) {
         $NewUserPath = ($UserEntries + $InstallDir) -join ";"
@@ -64,7 +64,7 @@ try {
 
     $SessionEntries = @()
     if ($env:Path) {
-        $SessionEntries = $env:Path -split ";" | Where-Object { $_ -and $_.Trim() }
+        $SessionEntries = @($env:Path -split ";" | Where-Object { $_ -and $_.Trim() })
     }
     if (-not ($SessionEntries | Where-Object { $_.Trim().TrimEnd("\") -ieq $NormalizedInstall })) {
         $env:Path = ($SessionEntries + $InstallDir) -join ";"

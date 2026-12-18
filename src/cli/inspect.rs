@@ -45,7 +45,7 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
         }
     } else if record.killed {
         "KILLED".into()
-    } else if record.last_error.is_some() && record.last_exit_code.is_none() {
+    } else if record.last_error.is_some() {
         "ERROR".into()
     } else if let Some(code) = record.last_exit_code {
         format!("EXITED({code})")

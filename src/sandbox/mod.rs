@@ -37,9 +37,9 @@ pub fn should_auto_approve(tier: SandboxTier, unsafe_auto_approve: bool) -> bool
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn is_windows_process_gone(raw_os_error: Option<i32>, exited: bool) -> bool {
+pub(crate) fn is_windows_missing_pid(raw_os_error: Option<i32>) -> bool {
     // OpenProcess reports ERROR_INVALID_PARAMETER once the PID has vanished.
-    exited || raw_os_error == Some(87)
+    raw_os_error == Some(87)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -201,51 +201,46 @@ pub fn prepare_sandbox_paths(policy: &SandboxPolicy, adapter_rw_dirs: &[PathBuf]
 }
 
 pub fn compute_rw_paths(policy: &SandboxPolicy) -> Vec<PathBuf> {
-    let git = &policy.git_common_dir;
     let task_id = effective_task_id(policy);
     let mut paths = vec![policy.worktree_path.clone()];
     if let Some(tmp_dir) = &policy.tmp_dir {
         paths.push(tmp_dir.clone());
     }
-    paths.push(git.join("worktrees").join(&policy.worktree_id));
-    paths.push(git.join("objects"));
-    paths.extend(cage_namespaces(git, task_id).into_iter().flatten());
+    let git = resolved(&policy.git_common_dir);
+    let mut git_grants = Vec::with_capacity(4);
+    if safe_namespace_segment(&policy.worktree_id) {
+        git_grants.push(git.join("worktrees").join(&policy.worktree_id));
+    }
+    git_grants.push(git.join("objects"));
+    git_grants.extend(cage_namespaces(&git, task_id).into_iter().flatten());
+    paths.extend_from_slice(&git_grants);
     paths.extend_from_slice(&policy.extra_rw_paths);
+
+    // Even explicit grants and symlink aliases must respect per-task boundaries.
+    let repo = resolved(&policy.repo_root);
+    let cage = repo.join(".cage");
     let mut seen = std::collections::HashSet::new();
-    // Extra paths and aliases must not reopen the repo root, shared Git internals,
-    // or another task's refs/reflogs.
-    let repo_root = resolved(&policy.repo_root);
-    let git = resolved(git);
-    let namespaces = cage_namespaces(&git, task_id);
-    let refs = git.join("refs");
-    let logs = git.join("logs");
-    let blocked_git = [
-        git.join("HEAD"),
-        git.join("config"),
-        git.join("hooks"),
-        git.join("packed-refs"),
-    ];
     paths.retain(|path| {
         let target = resolved(path);
-        let has_parent_dir = target
+        if (path.starts_with(&git) || target.starts_with(&git))
+            && !git_grants.iter().any(|root| target.starts_with(root))
+        {
+            return false;
+        }
+        if (path.starts_with(&cage) || target.starts_with(&cage))
+            && !(safe_namespace_segment(task_id)
+                && (target.starts_with(cage.join("worktrees").join(task_id))
+                    || target.starts_with(cage.join("tmp").join(task_id))))
+        {
+            return false;
+        }
+        !target
             .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir));
-        let allowed_git_ref = !(target.starts_with(&refs) || target.starts_with(&logs))
-            || namespaces
-                .iter()
-                .flatten()
-                .any(|dir| target.starts_with(dir));
-        let blocked_internal = blocked_git
-            .iter()
-            .any(|blocked| target.starts_with(blocked));
-        !has_parent_dir
-            && path != &policy.repo_root
-            && target != repo_root
-            && target != git
+            .any(|part| part == std::path::Component::ParentDir)
+            && !repo.starts_with(&target)
+            && !git.starts_with(&target)
             && !protected_home(&target)
-            && !blocked_internal
-            && allowed_git_ref
-            && seen.insert(path.clone())
+            && seen.insert(target)
     });
     paths
 }
@@ -260,6 +255,7 @@ fn abs_env_dir(name: &str) -> Option<PathBuf> {
 }
 
 fn collect_verify_cache_dirs(policy: &SandboxPolicy, candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let repo = resolved(&policy.repo_root);
     let git = resolved(&policy.git_common_dir);
     let mut seen = std::collections::HashSet::new();
     let mut dirs = Vec::new();
@@ -268,7 +264,11 @@ fn collect_verify_cache_dirs(policy: &SandboxPolicy, candidates: Vec<PathBuf>) -
             continue;
         }
         let target = resolved(&path);
-        if covers_repo(&path, policy) || protected_home(&target) || target.starts_with(&git) {
+        if covers_repo(&path, policy)
+            || protected_home(&target)
+            || target.starts_with(&git)
+            || target.starts_with(&repo)
+        {
             continue;
         }
         if seen.insert(target) {
@@ -499,6 +499,12 @@ mod tests {
             policy.repo_root.clone(),
             policy.worktree_path.clone(),
             git.clone(),
+            git.join("worktrees"),
+            git.join("worktrees").join("other"),
+            git.join("info"),
+            policy.repo_root.join(".cage"),
+            policy.repo_root.join(".cage").join("tmp"),
+            policy.repo_root.join(".cage").join("tmp").join("other"),
             git.join("refs"),
             git.join("refs").join("heads"),
             git.join("refs").join("heads").join("cage"),
@@ -546,6 +552,20 @@ mod tests {
                 "unexpectedly allowed {forbidden:?}"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_grants_cannot_be_redirected_into_the_checkout() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let policy = policy(&repo)?;
+        let refs = cage_namespaces(&policy.git_common_dir, "one").unwrap()[0].clone();
+        fs::create_dir_all(refs.parent().unwrap())?;
+        let checkout = repo.0.join("checkout-data");
+        fs::create_dir(&checkout)?;
+        std::os::unix::fs::symlink(checkout, &refs)?;
+        assert!(!compute_rw_paths(&policy).contains(&refs));
         Ok(())
     }
 
@@ -620,7 +640,10 @@ mod tests {
     fn verify_cache_dirs_skip_repo_git_and_home() -> Result<()> {
         let repo = TempRepo::new()?;
         let policy = policy(&repo)?;
-        let valid_cache = repo.0.join("toolchain-cache");
+        let outside = TempRepo::new()?;
+        let valid_cache = outside.0.join("toolchain-cache");
+        let checkout_cache = repo.0.join("toolchain-cache");
+        fs::create_dir(&checkout_cache)?;
         let file_cache = repo.0.join("cache-file");
         fs::create_dir(&valid_cache)?;
         fs::write(&file_cache, "not a dir")?;
@@ -634,6 +657,7 @@ mod tests {
             policy.git_common_dir.join("objects"),
             repo.0.join("missing-cache"),
             file_cache,
+            checkout_cache,
             valid_cache.clone(),
             valid_cache.clone(),
         ];
@@ -662,11 +686,10 @@ mod tests {
     #[test]
     fn windows_fast_exit_does_not_mask_live_process_errors() -> Result<()> {
         let _repo = TempRepo::new()?;
-        assert!(is_windows_process_gone(Some(87), false));
-        assert!(is_windows_process_gone(Some(5), true));
-        assert!(!is_windows_process_gone(Some(5), false));
-        assert!(!is_windows_process_gone(Some(6), false));
-        assert!(is_windows_process_gone(None, true));
+        assert!(is_windows_missing_pid(Some(87)));
+        for code in [Some(5), Some(6), None] {
+            assert!(!is_windows_missing_pid(code));
+        }
         Ok(())
     }
 
@@ -717,6 +740,14 @@ mod tests {
             };
             let wrapped = driver.wrap_command(&command, &policy)?;
             let profile_path = PathBuf::from(&wrapped.args[1]);
+            assert_eq!(
+                profile_path.parent(),
+                Some(policy.repo_root.join(".cage").join("tmp").as_path())
+            );
+            assert!(wrapped.extra_env.contains(&(
+                "TMPDIR".into(),
+                policy.tmp_dir.as_ref().unwrap().display().to_string()
+            )));
             let next = driver.wrap_command(&command, &policy)?;
             let pending = PathBuf::from(&next.args[1]);
             assert_ne!(profile_path, pending);

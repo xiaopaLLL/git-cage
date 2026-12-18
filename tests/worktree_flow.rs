@@ -5,7 +5,7 @@ use git_cage::{
     git::{current_branch, diff::*, discover, init_cage_dir, run_git, worktree::*, RepoContext},
     sandbox::hydrate::hydrate_worktree,
 };
-use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     fs,
     io::{Read, Write},
@@ -434,6 +434,8 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
     record_task_error(&ctx, "demo", "post-run\nfailure")?;
     let rows: serde_json::Value = serde_json::from_str(&repo.cage(&["list", "--json"])?)?;
     assert_eq!(rows[0]["last_error"], "post-run failure");
+    assert_eq!(rows[0]["state"], "ERROR");
+    assert_eq!(rows[0]["last_exit_code"], 0);
     let table = repo.cage(&["list"])?;
     assert!(table.contains("error: post-run failure"), "{table}");
     let mut err_task = load_metadata(&ctx, "demo")?.unwrap();
@@ -971,8 +973,7 @@ impl DsrScanner {
 
 struct Dashboard {
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    writer: mpsc::Sender<Option<Vec<u8>>>,
     child: Box<dyn Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     rx: mpsc::Receiver<()>,
@@ -988,16 +989,24 @@ impl Dashboard {
             ..Default::default()
         })?;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let mut input = pair.master.take_writer()?;
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_cage"));
         cmd.args(&args);
         cmd.cwd(&repo.0);
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
-        let killer = child.clone_killer();
+        // A blocked ConPTY write must not prevent the reader from draining output.
+        let (writer, writes) = mpsc::channel::<Option<Vec<u8>>>();
+        thread::spawn(move || {
+            while let Ok(Some(bytes)) = writes.recv() {
+                if input.write_all(&bytes).and_then(|_| input.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         let parser = Arc::new(Mutex::new(vt100::Parser::new(30, 120, 100)));
         let output = Arc::clone(&parser);
-        let dsr_writer = Arc::clone(&writer);
+        let dsr_writer = writer.clone();
         let (tx, rx) = mpsc::channel();
         let (done_tx, reader_done) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -1017,11 +1026,8 @@ impl Dashboard {
                                     parser.screen().cursor_position()
                                 });
                                 if let Some((row, col)) = pos {
-                                    if let Ok(mut w) = dsr_writer.lock() {
-                                        let reply = format!("\x1b[{};{}R", row + 1, col + 1);
-                                        let _ = w.write_all(reply.as_bytes());
-                                        let _ = w.flush();
-                                    }
+                                    let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+                                    let _ = dsr_writer.send(Some(reply.into_bytes()));
                                 }
                                 start = end;
                             }
@@ -1040,8 +1046,7 @@ impl Dashboard {
         });
         Ok(Self {
             master: Some(pair.master),
-            writer: Some(writer),
-            killer,
+            writer,
             child,
             parser,
             rx,
@@ -1050,17 +1055,10 @@ impl Dashboard {
         })
     }
 
-    fn write_input(&mut self, bytes: &[u8]) -> Result<()> {
-        let writer = self
-            .writer
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Dashboard PTY writer closed"))?;
-        let mut writer = writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Dashboard PTY writer lock poisoned"))?;
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        Ok(())
+    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        self.writer
+            .send(Some(bytes.to_vec()))
+            .context("Dashboard PTY writer closed")
     }
 
     fn wait_for(&self, markers: &[&str]) -> Result<()> {
@@ -1095,15 +1093,11 @@ impl Dashboard {
 
 impl Drop for Dashboard {
     fn drop(&mut self) {
-        match self.killer.kill() {
-            Ok(()) => {}
-            // portable-pty 0.9.0 inverts TerminateProcess's non-zero success check on Windows.
-            #[cfg(windows)]
-            Err(err) if err.raw_os_error() == Some(0) => {}
-            Err(_) => {}
+        let _ = self.writer.send(None);
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.wait_timeout(Duration::from_secs(2));
         }
-        let _ = self.child.try_wait();
-        self.writer.take();
         self.master.take();
         if let Some(handle) = self.reader.take() {
             if self

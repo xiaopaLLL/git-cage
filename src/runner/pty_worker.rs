@@ -357,11 +357,8 @@ impl PtyWorker {
             {
                 // Detach a lingering reader handle (e.g. ConPTY handle kept alive)
                 // instead of hanging forever after the child already exited.
-                let _ = self.reader.take();
-                return self
-                    .try_exit_code()
-                    .context("Missing PTY exit status")
-                    .map(Some);
+                self.reader.take();
+                break;
             }
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -609,6 +606,22 @@ mod tests {
         assert_eq!(worker.wait_timeout(Duration::from_millis(40))?, None);
         release.send(())?;
         assert_eq!(worker.wait()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn lingering_reader_cannot_hold_exit_status_indefinitely() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let mut worker = PtyWorker::spawn(shell(&repo, "exit 0", "exit /b 0"), || {}, |_| {})?;
+        assert_eq!(worker.wait()?, 0);
+        let (release, hold) = mpsc::channel();
+        worker.reader = Some(thread::spawn(move || {
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        }));
+        worker.exited_at = Some(Instant::now() - READER_DRAIN_TIMEOUT);
+        assert_eq!(worker.wait_timeout(Duration::ZERO)?, Some(0));
+        release.send(())?;
         Ok(())
     }
 

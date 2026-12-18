@@ -197,14 +197,12 @@ pub fn run_worker_command(args: &[OsString]) -> Result<()> {
     result
 }
 
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(msg) = payload.downcast_ref::<&str>() {
-        (*msg).to_owned()
-    } else if let Some(msg) = payload.downcast_ref::<String>() {
-        msg.clone()
-    } else {
-        "unknown panic".to_owned()
-    }
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }
 
 fn run_worker_inner(
@@ -237,9 +235,11 @@ fn run_worker_inner(
         Ok(result) => result,
         Err(payload) => Err(anyhow::anyhow!(
             "Worker panicked: {}",
-            panic_message(payload)
+            panic_message(payload.as_ref())
         )),
     };
+    // Keep potentially slow temporary file cleanup under the task lease only.
+    let _ = worktree::cleanup_task_tmp_dir(&ctx, &id);
     // No stop request can slip between this final check and lease release.
     let transition = worktree::lock_lifecycle(&ctx)?;
     if cancelled() {
@@ -251,7 +251,6 @@ fn run_worker_inner(
             let _ = worktree::record_task_error(&ctx, &id, &format!("{err:#}"));
         }
     }
-    let _ = worktree::cleanup_task_tmp_dir(&ctx, &id);
     drop(lease);
     drop(transition);
     worktree::sweep_orphan_tmp_files(&ctx);
@@ -285,10 +284,21 @@ fn run_job(
         record.id == *id && record.path == job.policy.worktree_path,
         "Mismatched worker metadata"
     );
-    if cancelled() {
+    let acknowledge_start = |verify_cmd| -> Result<()> {
+        worktree::mark_task_started(
+            ctx,
+            id,
+            job.agent_label,
+            verify_cmd,
+            job.verify_timeout_secs,
+        )?;
         write_handshake("OK\n");
         *handshake_ok = true;
-        return Ok(());
+        Ok(())
+    };
+    if cancelled() {
+        // A stop during handoff belongs to this attempt, even on resume.
+        return acknowledge_start(job.verify_cmd);
     }
     let sink: Option<Box<dyn Write + Send>> = if job.persist_logs {
         Some(Box::new(worktree::open_log_writer(
@@ -323,15 +333,7 @@ fn run_job(
     let (mut worker, mut guard) =
         spawn_sandboxed_worker(cfg, driver.as_ref(), &job.policy, sink, || {}, |_| {})
             .with_context(|| format!("Starting task {id}"))?;
-    worktree::mark_task_started(
-        ctx,
-        id,
-        job.agent_label,
-        job.verify_cmd.clone(),
-        job.verify_timeout_secs,
-    )?;
-    write_handshake("OK\n");
-    *handshake_ok = true;
+    acknowledge_start(job.verify_cmd.clone())?;
     let code = loop {
         if cancelled() {
             let _ = guard.terminate();
@@ -359,36 +361,50 @@ fn run_job(
             .verify_timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_VERIFY_TIMEOUT);
-        let verify_disabled = job.policy.disabled || !job.verify_sandbox;
-        let mut extra_rw_paths = job.verify_extra_rw_paths;
-        if !verify_disabled {
-            extra_rw_paths.extend(default_verify_cache_dirs(&job.policy));
-        }
         let verify_policy = SandboxPolicy {
-            worktree_path: job.policy.worktree_path.clone(),
-            repo_root: job.policy.repo_root.clone(),
-            git_common_dir: job.policy.git_common_dir.clone(),
-            worktree_id: job.policy.worktree_id.clone(),
-            task_id: job.policy.task_id.clone(),
-            tmp_dir: job.policy.tmp_dir.clone(),
-            extra_rw_paths,
-            disabled: verify_disabled,
+            extra_rw_paths: job.verify_extra_rw_paths,
+            disabled: job.policy.disabled || !job.verify_sandbox,
+            ..job.policy
         };
-        if !verify_policy.disabled {
-            prepare_sandbox_paths(&verify_policy, &[])?;
-        }
-        let verify_driver = create_driver(verify_policy.disabled);
-        let outcome = run_until_cancelled_sandboxed(
-            &job.policy.worktree_path,
+        verify_task(
+            ctx,
+            id,
+            verify_policy,
             &command,
             &verify_env,
             timeout,
             cancelled,
-            Some((verify_driver.as_ref(), &verify_policy)),
-        );
-        if !cancelled() {
-            worktree::record_task_verify(ctx, id, outcome)?;
-        }
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_task(
+    ctx: &git::RepoContext,
+    id: &str,
+    mut policy: SandboxPolicy,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    if !policy.disabled {
+        policy
+            .extra_rw_paths
+            .extend(default_verify_cache_dirs(&policy));
+        prepare_sandbox_paths(&policy, &[]).context("Preparing verification sandbox")?;
+    }
+    let driver = create_driver(policy.disabled);
+    let outcome = run_until_cancelled_sandboxed(
+        &policy.worktree_path,
+        command,
+        env,
+        timeout,
+        cancelled,
+        Some((driver.as_ref(), &policy)),
+    );
+    if !cancelled() {
+        worktree::record_task_verify(ctx, id, outcome)?;
     }
     Ok(())
 }

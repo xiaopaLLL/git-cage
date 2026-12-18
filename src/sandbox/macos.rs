@@ -1,8 +1,8 @@
 //! macOS Seatbelt (`sandbox-exec`) sandbox driver.
 
 use super::{
-    compute_rw_paths, covers_repo, seatbelt_profile_filename, terminate_process_group,
-    SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
+    compute_rw_paths, covers_repo, effective_task_id, seatbelt_profile_filename,
+    terminate_process_group, SandboxDriver, SandboxGuard, SandboxPolicy, SandboxTier,
 };
 use crate::adapter::CommandSpec;
 use anyhow::{ensure, Context, Result};
@@ -57,23 +57,18 @@ impl MacOsSandboxDriver {
 
     fn create_profile(&self, policy: &SandboxPolicy) -> Result<String> {
         let profile = render_seatbelt_profile(policy);
-        let profile_dir = match policy.tmp_dir.as_deref().and_then(Path::parent) {
-            Some(dir) => dir.to_owned(),
-            None => {
-                let cage_dir = policy.repo_root.join(".cage");
-                ensure!(
-                    !cage_dir.is_symlink(),
-                    "Refusing symlink directory {}",
-                    cage_dir.display()
-                );
-                cage_dir.join("tmp")
-            }
-        };
+        let cage_dir = policy.repo_root.join(".cage");
+        ensure!(
+            !cage_dir.is_symlink(),
+            "Refusing symlink directory {}",
+            cage_dir.display()
+        );
+        let profile_dir = cage_dir.join("tmp");
         crate::git::worktree::ensure_private_dir(&profile_dir)?;
         loop {
             let seq = PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = profile_dir.join(seatbelt_profile_filename(
-                &policy.worktree_id,
+                effective_task_id(policy),
                 std::process::id(),
                 seq,
             ));
@@ -147,10 +142,12 @@ impl SandboxDriver for MacOsSandboxDriver {
             return Ok(cmd.clone());
         }
         ensure!(
-            policy
-                .worktree_id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
+            [policy.worktree_id.as_str(), effective_task_id(policy)]
+                .into_iter()
+                .all(|id| !id.is_empty()
+                    && id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))),
             "Invalid worktree id for Seatbelt profile"
         );
         let mut args = vec![

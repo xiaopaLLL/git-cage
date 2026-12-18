@@ -95,12 +95,22 @@ fn parse_cage_branch_id(branch: &str) -> Option<&str> {
     }
 }
 
+fn validate_task_branch(id: &str, record: &WorktreeRecord) -> Result<()> {
+    ensure!(
+        record.id == id && parse_cage_branch_id(&record.branch) == Some(id),
+        "Mismatched metadata for task '{id}': unexpected branch '{}'",
+        record.branch
+    );
+    Ok(())
+}
+
 pub(crate) fn resolve_task_branch(
     ctx: &RepoContext,
     id: &str,
     record: Option<&WorktreeRecord>,
 ) -> Result<String> {
     if let Some(record) = record {
+        validate_task_branch(id, record)?;
         return Ok(record.branch.clone());
     }
     let branches = cage_branches(ctx)?;
@@ -123,7 +133,7 @@ pub(crate) fn task_path(ctx: &RepoContext, id: &str) -> Result<PathBuf> {
 
 pub(crate) fn load_resume_record(ctx: &RepoContext, id: &str) -> Result<WorktreeRecord> {
     let record = load_metadata(ctx, id)?.with_context(|| format!("Unknown task '{id}'"))?;
-    ensure!(record.id == id, "Mismatched metadata for task '{id}'");
+    validate_task_branch(id, &record)?;
     let path = &record.path;
     ensure!(
         path.is_dir(),
@@ -311,7 +321,7 @@ fn remove_task_files<'a>(ctx: &RepoContext, ids: impl IntoIterator<Item = &'a st
         let mut paths = vec![metadata_path(ctx, id)?];
         paths.extend(log);
         for path in paths {
-            match fs::remove_file(&path) {
+            match retry_windows_io(|| fs::remove_file(&path)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 result => result.with_context(|| format!("Removing {}", path.display()))?,
             }

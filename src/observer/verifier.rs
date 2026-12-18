@@ -17,6 +17,7 @@ use std::{
 };
 
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const PERMISSION_MARKERS: &[&str] = &[
     "Permission denied",
@@ -43,6 +44,24 @@ fn read_tail(mut reader: impl Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(tail.make_contiguous())
         .trim()
         .to_owned())
+}
+
+fn drain_output(
+    reader: thread::JoinHandle<io::Result<String>>,
+    timeout: Duration,
+) -> Result<String> {
+    // A descendant outside the process group can still own a pipe writer.
+    let start = Instant::now();
+    while !reader.is_finished() {
+        if start.elapsed() >= timeout {
+            bail!("Timed out draining verification output after process exit");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    reader
+        .join()
+        .map_err(|_| anyhow!("Verification reader panicked"))?
+        .context("Reading verification output")
 }
 
 fn poll_child(
@@ -201,12 +220,9 @@ fn execute(
         let _ = child.kill();
     }
     let waited = child.wait();
-    let output = reader
-        .join()
-        .map_err(|_| anyhow!("Verification reader panicked"))?
-        .context("Reading verification output")?;
     stopped.context("Stopping verification process tree")?;
     waited.context("Reaping verification")?;
+    let output = drain_output(reader, OUTPUT_DRAIN_TIMEOUT)?;
     let outcome = match result {
         Ok(status) => completed(status, output),
         Err(error) => {
@@ -280,6 +296,17 @@ pub(crate) fn run_until_cancelled_sandboxed(
 mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
+
+    #[test]
+    fn inherited_pipe_does_not_block_verification_forever() -> Result<()> {
+        let _repo = TempRepo::new()?;
+        let (reader, writer) = io::pipe()?;
+        let handle = thread::spawn(move || read_tail(reader));
+        let error = drain_output(handle, Duration::from_millis(20)).unwrap_err();
+        drop(writer);
+        assert!(error.to_string().contains("draining verification output"));
+        Ok(())
+    }
 
     #[test]
     fn silent_success_and_invalid_directory() -> Result<()> {

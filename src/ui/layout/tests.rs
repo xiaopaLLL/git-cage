@@ -474,6 +474,7 @@ fn dashboard_renders_err_badge_and_error_banner() -> Result<()> {
     let repo = TempRepo::new()?;
     let mut manager = dashboard_tasks(&repo)?;
     let task = manager.get_mut("idle").unwrap();
+    task.status = TaskStatus::Exited(0);
     task.last_error = Some("worker panicked: boom".into());
     let mut state = AppState::new(SandboxTier::Disabled);
     state.selected = 1;

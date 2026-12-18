@@ -160,32 +160,29 @@ fn resolve_prompt_from(
     prompt: Option<&str>,
     prompt_file: Option<&Path>,
     ui: bool,
-    mut read_stdin: impl FnMut() -> Result<String>,
+    read_stdin: impl FnOnce() -> Result<String>,
 ) -> Result<Option<String>> {
-    if prompt == Some("-") || prompt_file == Some(Path::new("-")) {
+    let (text, source) = if prompt == Some("-") || prompt_file == Some(Path::new("-")) {
         if ui {
             bail!(
                 "Cannot read prompt from stdin ('-') when --ui is enabled; pass --prompt-file <path> or -p <text> instead"
             );
         }
-        let text = read_stdin()?;
-        if text.trim().is_empty() {
-            bail!("Prompt from stdin cannot be empty or whitespace-only");
-        }
-        return Ok(Some(text));
-    }
-    if let Some(path) = prompt_file {
+        (read_stdin()?, "Prompt from stdin".to_owned())
+    } else if let Some(path) = prompt_file {
         let text = fs::read_to_string(path)
             .with_context(|| format!("Reading prompt file {}", path.display()))?;
-        if text.trim().is_empty() {
-            bail!(
-                "Prompt file {} cannot be empty or whitespace-only",
-                path.display()
-            );
-        }
-        return Ok(Some(text));
+        (text, format!("Prompt file {}", path.display()))
+    } else {
+        return Ok(prompt.map(str::to_owned));
+    };
+    if text.trim().is_empty() {
+        bail!("{source} cannot be empty or whitespace-only");
     }
-    Ok(prompt.map(str::to_owned))
+    if text.contains('\0') {
+        bail!("{source} cannot contain NUL bytes");
+    }
+    Ok(Some(text))
 }
 
 struct AdapterPolicy<'a> {
@@ -216,7 +213,6 @@ fn prepare_adapter_command(
     policy: &mut AdapterPolicy<'_>,
     agent: Option<&str>,
     resume_agent: Option<&str>,
-    cwd: &Path,
 ) -> Result<ResolvedAgent> {
     let adapter = adapter::resolve_adapter(agent, policy.passthrough, policy.config)?;
     if adapter.id() != "generic" {
@@ -228,12 +224,11 @@ fn prepare_adapter_command(
         policy.effective_unsafe,
         &mut policy.warned,
     )?;
-    let mut command = if resume_agent == Some(adapter.id()) {
+    let command = if resume_agent == Some(adapter.id()) {
         adapter.resume_command(policy.prompt, auto_approve, policy.passthrough)?
     } else {
         adapter.build_command(policy.prompt, auto_approve, policy.passthrough)?
     };
-    adapter::resolve::resolve_executable(&mut command, cwd)?;
     Ok(ResolvedAgent {
         agent_id: adapter.id().to_owned(),
         command,
@@ -254,12 +249,10 @@ fn resolve_agents(
     let mut resolved = Vec::with_capacity(count);
     for index in 0..count {
         let agent = options.agent.get(index).map(String::as_str);
-        resolved.push(prepare_adapter_command(
-            &mut policy,
-            agent,
-            None,
-            &ctx.repo_root,
-        )?);
+        let agent = prepare_adapter_command(&mut policy, agent, None)?;
+        // Preflight before creating any tasks. Resolve relative shims in the actual checkout.
+        adapter::resolve::find_executable(&agent.command.program, &ctx.repo_root)?;
+        resolved.push(agent);
     }
 
     Ok(resolved)
@@ -304,16 +297,12 @@ fn dispatch(
                 &verify,
             )?;
             created.push(id);
-            let mut command = agent.command;
-            if !Path::new(&command.program).is_absolute() {
-                adapter::resolve::resolve_executable(&mut command, &record.path)?;
-            }
             PreparedLaunch::new(
                 ctx,
                 config,
                 record,
                 lease,
-                command,
+                agent.command,
                 LaunchFlags {
                     disabled,
                     unsafe_verify: options.unsafe_verify,
@@ -357,9 +346,10 @@ impl PreparedLaunch {
         config: &CageConfig,
         record: WorktreeRecord,
         lease: TaskLease,
-        command: CommandSpec,
+        mut command: CommandSpec,
         flags: LaunchFlags,
     ) -> Result<Self> {
+        adapter::resolve::resolve_executable(&mut command, &record.path)?;
         let policy = sandbox_policy(ctx, &record, config, &command, flags.disabled)?;
         let verify_sandbox = !flags.disabled
             && !flags.unsafe_verify
@@ -449,7 +439,7 @@ fn dispatch_resume(
     let has_run = record.has_run || record.last_exit_code.is_some() || record.killed;
     let resume_agent = has_run.then_some(record.agent.as_deref()).flatten();
     let mut policy = AdapterPolicy::new(config, request, prompt);
-    let resolved = prepare_adapter_command(&mut policy, agent_arg, resume_agent, &record.path)?;
+    let resolved = prepare_adapter_command(&mut policy, agent_arg, resume_agent)?;
 
     let verify = VerifyOptions::resolve(
         config,
@@ -575,6 +565,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("empty or whitespace-only"), "{err}");
+        assert!(
+            resolve_prompt_from(Some("-"), None, false, || Ok("before\0after".into())).is_err()
+        );
         let missing = repo.0.join("missing.txt");
         assert!(resolve_prompt_from(None, Some(&missing), false, || Ok(String::new())).is_err());
         Ok(())

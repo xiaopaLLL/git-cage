@@ -174,7 +174,7 @@ pub fn save_metadata(
 }
 
 fn read_metadata(path: &Path) -> Result<Option<WorktreeRecord>> {
-    let data = match fs::read(path) {
+    let data = match retry_windows_io(|| fs::read(path)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         result => result.with_context(|| format!("Reading {}", path.display()))?,
     };
@@ -202,11 +202,7 @@ fn update_record(
 
 pub fn sanitize_error_message(message: &str) -> String {
     const MAX_ERROR_CHARS: usize = 512;
-    let cleaned = message
-        .replace(['\r', '\n'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned = message.split_whitespace().collect::<Vec<_>>().join(" ");
     let end = cleaned
         .char_indices()
         .nth(MAX_ERROR_CHARS)

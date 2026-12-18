@@ -52,12 +52,9 @@ fn try_acquire_task_lease(ctx: &RepoContext, id: &str) -> Result<Option<TaskLeas
     let path = lock_path(ctx, id)?;
     fs::create_dir_all(path.parent().context("Missing task locks directory")?)
         .context("Creating task locks directory")?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let file = retry_windows_io(|| options.open(&path))
         .with_context(|| format!("Opening task lock {}", path.display()))?;
     if try_lock_task(&file, id)? {
         Ok(Some(TaskLease { _file: file }))

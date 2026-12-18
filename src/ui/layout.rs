@@ -52,7 +52,9 @@ fn header(state: &AppState, count: usize) -> Line<'static> {
 fn task_item(task: &ManagedTask) -> ListItem<'_> {
     let status = if task.is_running() && task.is_verifying() {
         "VER".yellow()
-    } else if !task.is_running() && task.last_error.is_some() && task.status == TaskStatus::Idle {
+    } else if task.last_error.is_some()
+        && matches!(task.status, TaskStatus::Idle | TaskStatus::Exited(_))
+    {
         "ERR".red()
     } else {
         match task.status {

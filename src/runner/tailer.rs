@@ -93,6 +93,22 @@ impl LogTracker {
         Ok(false)
     }
 
+    fn digest_changed(&self, file: &mut File) -> Result<bool> {
+        file.rewind().context("Rewinding task log")?;
+        let mut remaining = file.take(self.offset);
+        let mut digest = DefaultHasher::new();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let n = remaining
+                .read(&mut buf)
+                .context("Checking task log digest")?;
+            if n == 0 {
+                return Ok(remaining.limit() != 0 || digest.finish() != self.digest.finish());
+            }
+            digest.write(&buf[..n]);
+        }
+    }
+
     pub fn poll(&mut self, path: &Path) -> Result<LogUpdate> {
         let mut file = match File::open(path) {
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -109,23 +125,19 @@ impl LogTracker {
             .with_context(|| format!("Reading metadata for {}", path.display()))?;
         let size = metadata.len();
         let modified = metadata.modified().ok();
-        // Repeated lines can hide an in-place rollover from both edge samples.
-        let recheck =
-            size == self.offset && size > 2 * FINGERPRINT_LEN as u64 && modified != self.modified;
-        if recheck || self.mismatch(&mut file, size)? {
+        // A rollover can regrow past the old offset between polls. When both
+        // samples are identical, verify the old content before treating growth as an append.
+        let ambiguous = self.offset > 2 * FINGERPRINT_LEN as u64
+            && ((size == self.offset && modified != self.modified)
+                || (size > self.offset && self.prefix == self.tail));
+        if self.mismatch(&mut file, size)? || (ambiguous && self.digest_changed(&mut file)?) {
             file.rewind().context("Rewinding task log")?;
             let mut content = Vec::new();
             file.read_to_end(&mut content)
                 .context("Replaying task log")?;
-            let mut next = Self::from_content(&content);
-            next.modified = modified;
-            let same = next.offset == self.offset && next.digest.finish() == self.digest.finish();
-            *self = next;
-            return Ok(if same {
-                LogUpdate::Unchanged
-            } else {
-                LogUpdate::Reset(content)
-            });
+            *self = Self::from_content(&content);
+            self.modified = modified;
+            return Ok(LogUpdate::Reset(content));
         }
         self.modified = modified;
         if size == self.offset {
