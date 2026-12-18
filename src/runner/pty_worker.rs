@@ -18,13 +18,10 @@ pub struct PtySpawnConfig {
     pub rows: u16,
     pub cols: u16,
     pub scrollback: usize,
-    pub initial_output: Vec<u8>,
 }
 
 struct WriteQueue {
     dsr: VecDeque<Vec<u8>>,
-    user: VecDeque<Vec<u8>>,
-    dsr_answered: bool,
     closed: bool,
 }
 
@@ -39,8 +36,6 @@ impl InputChannel {
             state: Arc::new((
                 Mutex::new(WriteQueue {
                     dsr: VecDeque::new(),
-                    user: VecDeque::new(),
-                    dsr_answered: false,
                     closed: false,
                 }),
                 Condvar::new(),
@@ -53,18 +48,8 @@ impl InputChannel {
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !queue.closed {
             queue.dsr.push_back(bytes);
-            queue.dsr_answered = true;
             cvar.notify_all();
         }
-    }
-
-    fn send_user(&self, bytes: Vec<u8>) -> Result<()> {
-        let (lock, cvar) = &*self.state;
-        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(!queue.closed, "PTY input writer stopped");
-        queue.user.push_back(bytes);
-        cvar.notify_all();
-        Ok(())
     }
 
     fn close(&self) {
@@ -75,8 +60,7 @@ impl InputChannel {
     }
 }
 
-fn run_writer(mut writer: impl Write, input: InputChannel, dsr_grace: Duration) {
-    let dsr_deadline = Instant::now() + dsr_grace;
+fn run_writer(mut writer: impl Write, input: InputChannel) {
     let (lock, cvar) = &*input.state;
     loop {
         let bytes = {
@@ -87,21 +71,6 @@ fn run_writer(mut writer: impl Write, input: InputChannel, dsr_grace: Duration) 
                 }
                 if queue.closed {
                     break None;
-                }
-                if !queue.user.is_empty() {
-                    // On Windows, portable-pty 0.9 enables PSEUDOCONSOLE_INHERIT_CURSOR;
-                    // let the initial ESC[6n reply reach ConPTY before early user input.
-                    if !queue.dsr_answered {
-                        let remaining = dsr_deadline.saturating_duration_since(Instant::now());
-                        if !remaining.is_zero() {
-                            let (next, _) = cvar
-                                .wait_timeout(queue, remaining)
-                                .unwrap_or_else(|e| e.into_inner());
-                            queue = next;
-                            continue;
-                        }
-                    }
-                    break queue.user.pop_front();
                 }
                 queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
@@ -181,8 +150,7 @@ pub struct PtyWorker {
     killer: Box<dyn ChildKiller + Send + Sync>,
     exit_code: Arc<Mutex<Option<i32>>>,
     finished: mpsc::Receiver<Result<i32>>,
-    reader: Option<JoinHandle<Result<Option<u8>>>>,
-    last_output_byte: Option<u8>,
+    reader: Option<JoinHandle<Result<()>>>,
 }
 
 fn size(rows: u16, cols: u16) -> Result<PtySize> {
@@ -200,13 +168,12 @@ fn read_output(
     on_dsr: impl Fn(Vec<u8>),
     on_dirty: impl Fn(),
     mut sink: Option<Box<dyn Write + Send>>,
-) -> Result<Option<u8>> {
-    let mut last_byte = None;
+) -> Result<()> {
     let mut scanner = DsrScanner::default();
     let mut buf = [0u8; 4096];
     loop {
         let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(last_byte),
+            Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e).context("Reading PTY output"),
@@ -216,7 +183,6 @@ fn read_output(
             sink.write_all(&buf[..n]).context("Streaming PTY output")?;
             sink.flush().context("Flushing PTY output")?;
         }
-        last_byte = Some(buf[n - 1]);
         on_dirty();
     }
 }
@@ -244,18 +210,13 @@ impl PtyWorker {
             .try_clone_reader()
             .context("Opening PTY reader")?;
         let writer = pair.master.take_writer().context("Opening PTY writer")?;
-        // A paste can exceed the kernel input buffer, and Windows ConPTY needs
-        // an active writer to answer ESC[6n cursor-position queries on startup.
+        // Windows ConPTY needs an active writer to answer ESC[6n cursor-position
+        // queries on startup; no user input is ever forwarded.
         let input = InputChannel::new();
         let writer_input = input.clone();
-        let dsr_grace = if cfg!(windows) {
-            Duration::from_millis(200)
-        } else {
-            Duration::ZERO
-        };
         thread::Builder::new()
             .name("pty-write".into())
-            .spawn(move || run_writer(writer, writer_input, dsr_grace))
+            .spawn(move || run_writer(writer, writer_input))
             .context("Starting PTY writer")?;
         let mut cmd = CommandBuilder::new(&cfg.command.program);
         cmd.args(cfg.command.args);
@@ -271,11 +232,11 @@ impl PtyWorker {
         drop(pair.slave);
         let pid = child.process_id();
         let mut killer = child.clone_killer();
-        let mut parser = vt100::Parser::new(cfg.rows, cfg.cols, cfg.scrollback);
-        if !cfg.initial_output.is_empty() {
-            parser.process(&cfg.initial_output);
-        }
-        let parser = Arc::new(Mutex::new(parser));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            cfg.rows,
+            cfg.cols,
+            cfg.scrollback,
+        )));
         let output = Arc::clone(&parser);
         let exit_code = Arc::new(Mutex::new(None));
         let status = Arc::clone(&exit_code);
@@ -308,7 +269,6 @@ impl PtyWorker {
             exit_code,
             finished,
             reader: None,
-            last_output_byte: None,
         };
         worker.reader = Some(
             thread::Builder::new()
@@ -335,13 +295,6 @@ impl PtyWorker {
         if let Some(input) = self.input.take() {
             input.close();
         }
-    }
-
-    pub fn write_input(&self, bytes: impl Into<Vec<u8>>) -> Result<()> {
-        self.input
-            .as_ref()
-            .context("PTY closed")?
-            .send_user(bytes.into())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -410,13 +363,9 @@ impl PtyWorker {
         }
     }
 
-    pub fn last_output_byte(&self) -> Option<u8> {
-        self.last_output_byte
-    }
-
     fn join_reader(&mut self) -> Result<()> {
         if let Some(reader) = self.reader.take() {
-            self.last_output_byte = reader
+            reader
                 .join()
                 .map_err(|_| anyhow!("PTY reader panicked"))??;
         }
@@ -473,7 +422,6 @@ mod tests {
             rows: 24,
             cols: 80,
             scrollback: crate::config::DEFAULT_SCROLLBACK,
-            initial_output: Vec::new(),
         }
     }
 
@@ -568,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_prioritizes_dsr_reply_before_early_user_input() -> Result<()> {
+    fn writer_sends_dsr_replies() -> Result<()> {
         let _repo = TempRepo::new()?;
         let input = InputChannel::new();
         let writer_input = input.clone();
@@ -584,13 +532,10 @@ mod tests {
             }
         }
         let handle = thread::spawn(move || {
-            run_writer(ChannelWriter(tx), writer_input, Duration::from_millis(200));
+            run_writer(ChannelWriter(tx), writer_input);
         });
-        input.send_user(b"hello\r".to_vec())?;
-        thread::sleep(Duration::from_millis(10));
         input.send_dsr(b"\x1b[1;1R".to_vec());
         assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, b"\x1b[1;1R");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, b"hello\r");
         input.close();
         handle.join().unwrap();
         Ok(())
@@ -609,51 +554,6 @@ mod tests {
         let cell = parser.screen().cell(0, 0).unwrap();
         assert_eq!(cell.contents(), "R");
         assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn large_paste_does_not_wait_for_child_to_read() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let (ready, rx) = mpsc::channel();
-        let mut worker = PtyWorker::spawn(
-            shell(
-                &repo,
-                "stty raw -echo; echo ready; sleep 2; exec head -c 524288 >/dev/null",
-                "",
-            ),
-            move || {
-                let _ = ready.send(());
-            },
-            |_| {},
-        )?;
-        rx.recv_timeout(Duration::from_secs(3))?;
-        let start = Instant::now();
-        worker.write_input(vec![b'x'; 512 * 1024])?;
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(worker.wait_timeout(Duration::from_secs(5))?, Some(0));
-        Ok(())
-    }
-
-    #[test]
-    fn interactive_input() -> Result<()> {
-        let repo = TempRepo::new()?;
-        let cfg = shell(
-            &repo,
-            r#"read line; echo "$PREFIX:$line:$SUFFIX""#,
-            "set /p line=& echo !PREFIX!:!line!:!SUFFIX!",
-        );
-        let mut worker = PtyWorker::spawn(cfg, || {}, |_| {})?;
-        worker.write_input(b"hello\r")?;
-        assert_eq!(worker.wait()?, 0);
-        assert!(worker
-            .parser()
-            .lock()
-            .unwrap()
-            .screen()
-            .contents()
-            .contains("received:hello:done"));
         Ok(())
     }
 
@@ -698,12 +598,13 @@ mod tests {
     #[test]
     fn resize_screen() -> Result<()> {
         let repo = TempRepo::new()?;
-        let mut worker =
-            PtyWorker::spawn(shell(&repo, "read line", "set /p line="), || {}, |_| {})?;
+        let worker = PtyWorker::spawn(
+            shell(&repo, "sleep 0.2", "ping -n 1 127.0.0.1 >nul"),
+            || {},
+            |_| {},
+        )?;
         worker.resize(30, 100)?;
         assert_eq!(worker.parser().lock().unwrap().screen().size(), (30, 100));
-        worker.write_input(b"end\r")?;
-        assert_eq!(worker.wait()?, 0);
         Ok(())
     }
 }

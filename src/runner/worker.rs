@@ -1,0 +1,330 @@
+//! Detached background worker subprocess (`cage __worker --job <path>`).
+
+use crate::{
+    adapter::CommandSpec,
+    event::TaskId,
+    git::{self, worktree},
+    observer::verifier::{run_until_cancelled, DEFAULT_VERIFY_TIMEOUT},
+    runner::{pty_worker::PtySpawnConfig, spawn_sandboxed_worker},
+    sandbox::{create_driver, SandboxPolicy},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+const WORKER_ROWS: u16 = 40;
+const WORKER_COLS: u16 = 120;
+const WORKER_POLL: Duration = Duration::from_millis(30);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WorkerJob {
+    pub id: TaskId,
+    pub agent_label: String,
+    pub command: CommandSpec,
+    pub extra_env: Vec<(String, String)>,
+    pub verify_cmd: Option<String>,
+    pub verify_timeout_secs: Option<u64>,
+    pub policy: SandboxPolicy,
+    pub persist_logs: bool,
+    pub max_log_bytes: u64,
+    pub scrollback: usize,
+    pub append_log: bool,
+}
+
+pub(crate) fn write_job(ctx: &git::RepoContext, job: &WorkerJob) -> Result<PathBuf> {
+    let path = worktree::worker_job_path(ctx, &job.id)?;
+    fs::create_dir_all(path.parent().context("Missing locks directory")?)
+        .context("Creating locks directory")?;
+    let data = serde_json::to_vec_pretty(job).context("Encoding worker job")?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("Writing worker job {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .context("Restricting worker job permissions")?;
+    }
+    let result = (|| {
+        file.write_all(&data)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&path);
+        return Err(err).with_context(|| format!("Writing worker job {}", path.display()));
+    }
+    Ok(path)
+}
+
+pub(crate) fn launch_worker(
+    ctx: &git::RepoContext,
+    job_path: &Path,
+    lease: worktree::TaskLease,
+) -> Result<()> {
+    let exe = std::env::current_exe().context("Locating cage binary")?;
+    let mut command = Command::new(exe);
+    command
+        .arg("__worker")
+        .arg("--job")
+        .arg(job_path)
+        .current_dir(&ctx.repo_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let transition = worktree::lock_lifecycle(ctx)?;
+    drop(lease);
+    let mut child = command.spawn().context("Spawning detached cage worker")?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Detached worker has no startup handshake pipe");
+        }
+    };
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    let read = (|| -> Result<()> {
+        stdout.read_line(&mut line)?;
+        drop(transition);
+        if line.trim_end() == "LEASED" {
+            line.clear();
+            stdout.read_line(&mut line)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = read {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("Reading worker startup handshake");
+    }
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line == "OK" {
+        // A dashboard can launch many follow-ups before it exits. Reap each
+        // worker without tying its lifetime to the terminal.
+        #[cfg(unix)]
+        let _ = std::thread::Builder::new()
+            .name("worker-reaper".into())
+            .spawn(move || child.wait());
+        return Ok(());
+    }
+    if let Some(message) = line.strip_prefix("ERR:") {
+        let _ = child.wait();
+        bail!("{message}");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("Worker startup handshake failed: {}", line.trim());
+}
+
+fn write_handshake(line: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn single_line(message: &str) -> String {
+    message.replace(['\r', '\n'], " ")
+}
+
+#[cfg(unix)]
+fn worker_signals() -> Result<Arc<AtomicBool>> {
+    use signal_hook::consts::{SIGHUP, SIGINT};
+    let flag = Arc::new(AtomicBool::new(false));
+    for signal in [SIGHUP, SIGINT] {
+        let _ = signal_hook::flag::register(signal, Arc::clone(&flag))
+            .context("Registering worker signal handler")?;
+    }
+    let terminate = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&terminate))
+        .context("Registering worker termination handler")?;
+    Ok(terminate)
+}
+
+#[cfg(not(unix))]
+fn worker_signals() -> Result<Arc<AtomicBool>> {
+    Ok(Arc::new(AtomicBool::new(false)))
+}
+
+pub fn run_worker_command(args: &[OsString]) -> Result<()> {
+    let terminate = worker_signals()?;
+    let mut handshake_ok = false;
+    let result = run_worker_inner(args, &mut handshake_ok, &terminate);
+    if let Err(error) = &result {
+        if !handshake_ok {
+            write_handshake(&format!("ERR:{}\n", single_line(&format!("{error:#}"))));
+        }
+    }
+    result
+}
+
+fn run_worker_inner(
+    args: &[OsString],
+    handshake_ok: &mut bool,
+    terminate: &AtomicBool,
+) -> Result<()> {
+    let [flag, path] = args else {
+        bail!("Expected __worker --job <path>");
+    };
+    ensure!(
+        flag == std::ffi::OsStr::new("--job"),
+        "Expected __worker --job <path>"
+    );
+    let job_path = PathBuf::from(path);
+    let data = fs::read(&job_path)
+        .with_context(|| format!("Reading worker job {}", job_path.display()))?;
+    fs::remove_file(&job_path)
+        .with_context(|| format!("Removing worker job {}", job_path.display()))?;
+    let job: WorkerJob = serde_json::from_slice(&data).context("Parsing worker job")?;
+    let ctx = git::discover(&job.policy.repo_root).context("Discovering repository for worker")?;
+    let lease = worktree::acquire_worker_lease(&ctx, &job.id)?;
+    write_handshake("LEASED\n");
+    let id = job.id.clone();
+    let cancelled =
+        || terminate.load(Ordering::Acquire) || worktree::stop_sentinel_exists(&ctx, &id);
+    let result = run_job(&ctx, job, handshake_ok, &cancelled);
+    // No stop request can slip between this final check and lease release.
+    let _transition = worktree::lock_lifecycle(&ctx)?;
+    if cancelled() {
+        let killed = worktree::record_task_killed(&ctx, &id);
+        worktree::remove_stop_sentinel(&ctx, &id)?;
+        killed?;
+    }
+    drop(lease);
+    result
+}
+
+fn run_job(
+    ctx: &git::RepoContext,
+    job: WorkerJob,
+    handshake_ok: &mut bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let id = &job.id;
+    let record =
+        worktree::load_metadata(ctx, id)?.with_context(|| format!("Unknown task '{id}'"))?;
+    ensure!(
+        record.id == *id && record.path == job.policy.worktree_path,
+        "Mismatched worker metadata"
+    );
+    if cancelled() {
+        write_handshake("OK\n");
+        *handshake_ok = true;
+        return Ok(());
+    }
+    let sink: Option<Box<dyn Write + Send>> = if job.persist_logs {
+        Some(Box::new(worktree::open_log_writer(
+            ctx,
+            id,
+            job.max_log_bytes,
+            job.append_log,
+        )?))
+    } else {
+        None
+    };
+    let verify_env = if job.verify_cmd.is_some() {
+        job.command
+            .extra_env
+            .iter()
+            .chain(&job.extra_env)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let driver = create_driver(job.policy.disabled);
+    let cfg = PtySpawnConfig {
+        command: job.command,
+        cwd: job.policy.worktree_path.clone(),
+        env: job.extra_env,
+        rows: WORKER_ROWS,
+        cols: WORKER_COLS,
+        scrollback: job.scrollback,
+    };
+    let (mut worker, mut guard) =
+        spawn_sandboxed_worker(cfg, driver.as_ref(), &job.policy, sink, || {}, |_| {})
+            .with_context(|| format!("Starting task {id}"))?;
+    worktree::mark_task_started(
+        ctx,
+        id,
+        job.agent_label,
+        job.verify_cmd.clone(),
+        job.verify_timeout_secs,
+    )?;
+    write_handshake("OK\n");
+    *handshake_ok = true;
+    let code = loop {
+        if cancelled() {
+            let _ = guard.terminate();
+            let _ = worker.kill();
+            let _ = worker.wait_timeout(Duration::from_secs(1));
+            return Ok(());
+        }
+        if let Some(code) = worker.wait_timeout(WORKER_POLL)? {
+            break code;
+        }
+    };
+    guard.terminate()?;
+    if cancelled() {
+        return Ok(());
+    }
+    let verify = job.verify_cmd.filter(|_| code == 0);
+    worktree::record_task_running_exit(ctx, id, code, verify.is_some())?;
+    if let Some(command) = verify {
+        let timeout = job
+            .verify_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_VERIFY_TIMEOUT);
+        let outcome = run_until_cancelled(
+            &job.policy.worktree_path,
+            &command,
+            &verify_env,
+            timeout,
+            cancelled,
+        );
+        if !cancelled() {
+            worktree::record_task_verify(ctx, id, outcome)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_errors_are_single_line() {
+        assert_eq!(single_line("bad\nnews\rhere"), "bad news here");
+    }
+}
