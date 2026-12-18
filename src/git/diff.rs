@@ -164,10 +164,6 @@ pub fn changed_files_since(worktree_dir: &Path, base_ref: Option<&str>) -> Resul
     Ok(paths.into_iter().collect())
 }
 
-pub fn changed_files(worktree_dir: &Path) -> Result<Vec<PathBuf>> {
-    changed_files_since(worktree_dir, None)
-}
-
 pub fn diff_summary(worktree_dir: &Path) -> Result<DiffSummary> {
     diff_summary_since(worktree_dir, None)
 }
@@ -320,7 +316,7 @@ mod tests {
         #[cfg(not(unix))]
         let dest = "new name";
         run_git(&repo.0, &["mv", "old", dest])?;
-        assert_eq!(changed_files(&repo.0)?, [PathBuf::from(dest)]);
+        assert_eq!(changed_files_since(&repo.0, None)?, [PathBuf::from(dest)]);
         Ok(())
     }
 }

@@ -36,10 +36,14 @@ fn read_tail(mut reader: impl Read) -> io::Result<String> {
         .to_owned())
 }
 
-fn poll_child(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Result<ExitStatus> {
+fn poll_child(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ExitStatus> {
     let started = Instant::now();
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel() {
             bail!("Verification cancelled");
         }
         if started.elapsed() >= timeout {
@@ -105,13 +109,13 @@ fn execute(
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
-    cancel: &AtomicBool,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<VerifyOutcome> {
-    if cancel.load(Ordering::Acquire) {
+    if cancel() {
         bail!("Verification cancelled");
     }
     let (mut child, reader) = spawn_shell(path, command, env)?;
-    let attached = crate::sandbox::attach_process_tree(child.id(), path);
+    let attached = crate::sandbox::attach_process_tree(child.id());
     #[cfg(target_os = "windows")]
     let attached = attached.or_else(|error| -> Result<Box<dyn crate::sandbox::SandboxGuard>> {
         if child
@@ -188,6 +192,18 @@ pub fn run_verify_with_options(
     extra_env: &[(String, String)],
     timeout: Duration,
     cancel: &AtomicBool,
+) -> VerifyOutcome {
+    run_until_cancelled(worktree_path, command, extra_env, timeout, &|| {
+        cancel.load(Ordering::Acquire)
+    })
+}
+
+pub(crate) fn run_until_cancelled(
+    worktree_path: &Path,
+    command: &str,
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
 ) -> VerifyOutcome {
     execute(worktree_path, command, extra_env, timeout, cancel).unwrap_or_else(|err| {
         VerifyOutcome::Failed {

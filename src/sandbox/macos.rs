@@ -7,7 +7,7 @@ use super::{
 use crate::adapter::CommandSpec;
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
@@ -47,7 +47,7 @@ pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> String {
 
 #[derive(Default)]
 pub struct MacOsSandboxDriver {
-    profiles: Mutex<HashMap<String, VecDeque<PathBuf>>>,
+    profiles: Mutex<HashMap<String, HashSet<PathBuf>>>,
 }
 
 impl MacOsSandboxDriver {
@@ -88,10 +88,27 @@ impl MacOsSandboxDriver {
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(policy.worktree_id.clone())
                 .or_default()
-                .push_back(path);
+                .insert(path);
             return Ok(name);
         }
     }
+
+    fn take_profile(&self, policy: &SandboxPolicy, path: &Path) -> Option<PathBuf> {
+        let mut pending = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+        let profiles = pending.get_mut(&policy.worktree_id)?;
+        let found = profiles.take(path);
+        if profiles.is_empty() {
+            pending.remove(&policy.worktree_id);
+        }
+        found
+    }
+}
+
+fn wrapped_profile_path(wrapped: &CommandSpec) -> Option<PathBuf> {
+    if wrapped.program != SANDBOX_EXEC || wrapped.args.len() < 2 || wrapped.args[0] != "-f" {
+        return None;
+    }
+    Some(PathBuf::from(&wrapped.args[1]))
 }
 
 impl Drop for MacOsSandboxDriver {
@@ -153,16 +170,58 @@ impl SandboxDriver for MacOsSandboxDriver {
             None
         } else {
             let mut pending = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
-            let queue = pending.get_mut(&policy.worktree_id);
-            queue.and_then(VecDeque::pop_front)
+            ensure!(
+                pending
+                    .get(&policy.worktree_id)
+                    .is_none_or(|profiles| profiles.len() <= 1),
+                "Multiple pending Seatbelt profiles. Use attach_guard_for with the wrapped command"
+            );
+            pending
+                .remove(&policy.worktree_id)
+                .and_then(|profiles| profiles.into_iter().next())
         };
         Ok(Box::new(MacOsSandboxGuard { pid, profile }))
+    }
+
+    fn attach_guard_for(
+        &self,
+        pid: Option<u32>,
+        policy: &SandboxPolicy,
+        wrapped_cmd: &CommandSpec,
+    ) -> Result<Box<dyn SandboxGuard>> {
+        let profile = if policy.disabled {
+            None
+        } else {
+            match wrapped_profile_path(wrapped_cmd) {
+                Some(path) => Some(
+                    self.take_profile(policy, &path)
+                        .context("Missing matching Seatbelt profile")?,
+                ),
+                None => None,
+            }
+        };
+        Ok(Box::new(MacOsSandboxGuard { pid, profile }))
+    }
+
+    fn discard_wrapped(&self, wrapped_cmd: &CommandSpec, policy: &SandboxPolicy) {
+        if let Some(path) = wrapped_profile_path(wrapped_cmd) {
+            if let Some(path) = self.take_profile(policy, &path) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
 struct MacOsSandboxGuard {
     pid: Option<u32>,
     profile: Option<PathBuf>,
+}
+
+pub(crate) fn process_tree_guard(pid: u32) -> Box<dyn SandboxGuard> {
+    Box::new(MacOsSandboxGuard {
+        pid: Some(pid),
+        profile: None,
+    })
 }
 
 fn collect_descendants(root_pid: u32) -> Vec<u32> {

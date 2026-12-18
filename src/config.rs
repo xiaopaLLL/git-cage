@@ -76,6 +76,7 @@ impl Default for CageConfig {
 pub struct SandboxConfig {
     pub extra_rw_paths: Vec<PathBuf>,
     pub disable: bool,
+    pub allow_unsafe_auto_approve: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -146,12 +147,16 @@ symlink = []
 # Grant additional write access only to directories the task needs.
 # extra_rw_paths = ["shared-cache"]
 # disable = false
+# Allow agent auto-approval flags without OS filesystem sandboxing.
+# Required (or pass --unsafe-auto-approve) for non-interactive agents when
+# OS filesystem sandboxing is unavailable (e.g. Windows) or disabled.
+# allow_unsafe_auto_approve = false
 
 # Define a custom agent under [adapters.<name>] and run it with --agent local.
 # [adapters.local]
 # program = "my-agent"
 # args = ["run"]
-# Set resume_args to enable cage resume and the dashboard r key.
+# Set resume_args to let cage run -r and the dashboard follow-up prompt continue a session.
 # resume_args = ["resume"]
 # By default the prompt is positional. Set prompt_flag to pass it after a flag,
 # or put {prompt} in args to control its placement (takes priority).
@@ -182,14 +187,17 @@ mod tests {
         let defaults = CageConfig::load(&repo.0)?;
         assert!(defaults.persist_logs);
         assert_eq!(defaults.max_log_bytes, 4_194_304);
+        assert!(!defaults.sandbox.allow_unsafe_auto_approve);
         fs::write(&path, "scrollback = 50")?;
         let legacy = CageConfig::load(&repo.0)?;
         assert!(legacy.persist_logs);
         assert_eq!(legacy.max_log_bytes, DEFAULT_MAX_LOG_BYTES);
-        fs::write(path, "persist_logs = false\nmax_log_bytes = 0")?;
+        fs::write(&path, "persist_logs = false\nmax_log_bytes = 0")?;
         let config = CageConfig::load(&repo.0)?;
         assert!(!config.persist_logs);
         assert_eq!(config.max_log_bytes, 0);
+        fs::write(&path, "[sandbox]\nallow_unsafe_auto_approve = true")?;
+        assert!(CageConfig::load(&repo.0)?.sandbox.allow_unsafe_auto_approve);
         Ok(())
     }
 
@@ -239,6 +247,7 @@ rw_config_dirs = ["settings"]
         assert_eq!(CageConfig::load(&repo.0)?.base_port, 4000);
         assert_eq!(CageConfig::load(&repo.0)?.scrollback, 4000);
         let path = CageConfig::write_default_template(&repo.0)?;
+        assert!(fs::read_to_string(&path)?.contains("allow_unsafe_auto_approve"));
         assert_eq!(CageConfig::load(&repo.0)?.scrollback, 4000);
         let config = CageConfig::load(&repo.0)?;
         assert!(config.hydrate.copy.is_empty());

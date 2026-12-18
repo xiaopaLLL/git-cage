@@ -70,6 +70,17 @@ pub trait SandboxDriver: Send + Sync {
         pid: Option<u32>,
         policy: &SandboxPolicy,
     ) -> Result<Box<dyn SandboxGuard>>;
+
+    fn attach_guard_for(
+        &self,
+        pid: Option<u32>,
+        policy: &SandboxPolicy,
+        _wrapped_cmd: &CommandSpec,
+    ) -> Result<Box<dyn SandboxGuard>> {
+        self.attach_guard(pid, policy)
+    }
+
+    fn discard_wrapped(&self, _wrapped_cmd: &CommandSpec, _policy: &SandboxPolicy) {}
 }
 
 fn cage_namespaces(git: &Path) -> [PathBuf; 2] {
@@ -270,18 +281,23 @@ pub fn create_driver(disabled: bool) -> Box<dyn SandboxDriver> {
 
 // Verification needs only the platform process guard, with no command wrapping
 // or filesystem grants. The native driver owns descendant discovery and reaping.
-pub(crate) fn attach_process_tree(pid: u32, path: &Path) -> Result<Box<dyn SandboxGuard>> {
-    create_driver(false).attach_guard(
-        Some(pid),
-        &SandboxPolicy {
-            worktree_path: path.to_owned(),
-            repo_root: path.to_owned(),
-            git_common_dir: PathBuf::new(),
-            worktree_id: String::new(),
-            extra_rw_paths: Vec::new(),
-            disabled: true,
-        },
-    )
+pub(crate) fn attach_process_tree(pid: u32) -> Result<Box<dyn SandboxGuard>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux::process_tree_guard(pid))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(macos::process_tree_guard(pid))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::process_tree_guard(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(Box::new(DisabledGuard))
+    }
 }
 
 pub fn detect_host_tier() -> SandboxTier {
@@ -482,7 +498,18 @@ mod tests {
             let next = driver.wrap_command(&command, &policy)?;
             let pending = PathBuf::from(&next.args[1]);
             assert_ne!(profile_path, pending);
+            assert!(driver.attach_guard(None, &policy).is_err());
+            let guard = driver.attach_guard_for(None, &policy, &next)?;
+            driver.discard_wrapped(&wrapped, &policy);
+            assert!(!profile_path.exists());
+            assert_eq!(std::fs::read_to_string(&pending)?, profile);
+            drop(guard);
+            assert!(!pending.exists());
+            let wrapped = driver.wrap_command(&command, &policy)?;
+            let profile_path = PathBuf::from(&wrapped.args[1]);
             let guard = driver.attach_guard(None, &policy)?;
+            let next = driver.wrap_command(&command, &policy)?;
+            let pending = PathBuf::from(&next.args[1]);
             assert_eq!(std::fs::read_to_string(&profile_path)?, profile);
             drop(guard);
             assert!(!profile_path.exists());

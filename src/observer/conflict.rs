@@ -9,14 +9,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictTarget {
     pub excluded_paths: Vec<PathBuf>,
     pub id: TaskId,
@@ -55,6 +55,8 @@ pub fn scan_worktrees(worktrees: &[ConflictTarget]) -> ConflictSnapshot {
 
 pub struct ConflictRadar {
     stop: Arc<AtomicBool>,
+    targets: Arc<std::sync::Mutex<Arc<[ConflictTarget]>>>,
+    generation: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -66,12 +68,27 @@ impl ConflictRadar {
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let targets = Arc::new(std::sync::Mutex::new(Arc::<[ConflictTarget]>::from(
+            worktrees,
+        )));
+        let scan_targets = Arc::clone(&targets);
+        let generation = Arc::new(AtomicU64::new(0));
+        let scan_generation = Arc::clone(&generation);
         let handle = thread::Builder::new()
             .name("conflict-radar".into())
             .spawn(move || {
                 let mut last = None;
                 while !stopped.load(Ordering::Acquire) {
-                    let snapshot = scan_worktrees(&worktrees);
+                    let observed = scan_generation.load(Ordering::Acquire);
+                    let current = scan_targets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let snapshot = scan_worktrees(&current);
+                    if scan_generation.load(Ordering::Acquire) != observed {
+                        last = None;
+                        continue;
+                    }
                     if last.as_ref() != Some(&snapshot) {
                         if tx
                             .send(AppEvent::ConflictSnapshot(snapshot.clone()))
@@ -82,7 +99,10 @@ impl ConflictRadar {
                         last = Some(snapshot);
                     }
                     let start = Instant::now();
-                    while !stopped.load(Ordering::Acquire) && start.elapsed() < interval {
+                    while !stopped.load(Ordering::Acquire)
+                        && start.elapsed() < interval
+                        && scan_generation.load(Ordering::Acquire) == observed
+                    {
                         thread::park_timeout(
                             interval
                                 .saturating_sub(start.elapsed())
@@ -94,8 +114,19 @@ impl ConflictRadar {
             .context("Starting conflict radar")?;
         Ok(Self {
             stop,
+            targets,
+            generation,
             handle: Some(handle),
         })
+    }
+
+    pub fn update_targets(&self, worktrees: Vec<ConflictTarget>) {
+        let next = Arc::from(worktrees);
+        *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -162,6 +193,37 @@ mod tests {
         ));
         radar.stop();
         radar.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn update_targets_rescans_with_the_new_worktree_set() -> Result<()> {
+        let repo = TempRepo::new()?;
+        std::fs::write(repo.0.join("shared"), "edit")?;
+        let (tx, rx) = mpsc::channel();
+        let radar = ConflictRadar::start(
+            vec![target("old", repo.0.clone())],
+            Duration::from_secs(30),
+            tx,
+        )?;
+        let first = match rx.recv_timeout(Duration::from_secs(5))? {
+            AppEvent::ConflictSnapshot(snapshot) => snapshot,
+            _ => panic!("unexpected event"),
+        };
+        assert_eq!(first.changed_counts.get("old"), Some(&1));
+        radar.update_targets(vec![target("new", repo.0.clone())]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))? {
+                AppEvent::ConflictSnapshot(snapshot)
+                    if snapshot.changed_counts.get("new") == Some(&1) =>
+                {
+                    assert!(!snapshot.changed_counts.contains_key("old"));
+                    break;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }

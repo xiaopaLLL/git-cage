@@ -20,6 +20,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 // JSON strings cannot represent arbitrary Unix path bytes.
@@ -69,6 +70,11 @@ fn decode_policy(json: &[u8]) -> Result<SandboxPolicy> {
 }
 
 pub fn probe_landlock_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(probe_landlock_uncached)
+}
+
+fn probe_landlock_uncached() -> bool {
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(ABI::V1))
@@ -138,10 +144,7 @@ impl SandboxDriver for LinuxSandboxDriver {
     }
 
     fn attach_guard(&self, pid: Option<u32>, _: &SandboxPolicy) -> Result<Box<dyn SandboxGuard>> {
-        Ok(Box::new(UnixProcessTreeGuard {
-            pid,
-            terminated: false,
-        }))
+        Ok(Box::new(UnixProcessTreeGuard { pid }))
     }
 }
 
@@ -219,7 +222,10 @@ pub fn run_trampoline(args: &[OsString]) -> Result<()> {
 
 struct UnixProcessTreeGuard {
     pid: Option<u32>,
-    terminated: bool,
+}
+
+pub(crate) fn process_tree_guard(pid: u32) -> Box<dyn SandboxGuard> {
+    Box::new(UnixProcessTreeGuard { pid: Some(pid) })
 }
 
 fn descendants(root: u32) -> Vec<u32> {
@@ -253,11 +259,7 @@ fn descendants(root: u32) -> Vec<u32> {
 
 impl SandboxGuard for UnixProcessTreeGuard {
     fn terminate(&mut self) -> Result<()> {
-        if self.terminated {
-            return Ok(());
-        }
-        self.terminated = true;
-        if let Some(pid) = self.pid.filter(|&pid| pid > 1) {
+        if let Some(pid) = self.pid.take().filter(|&pid| pid > 1) {
             super::terminate_process_group(pid, descendants(pid))?;
         }
         Ok(())

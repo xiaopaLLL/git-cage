@@ -14,8 +14,31 @@ pub struct HydrationReport {
     pub port: u16,
 }
 
-pub fn allocate_port(base_port: u16, offset: u16) -> Result<u16> {
-    allocate_port_excluding(base_port.saturating_add(offset), &BTreeSet::new())
+#[cfg(target_os = "linux")]
+fn port_without_bind(tables: &Path, base: u16, end: u16, excluded: &BTreeSet<u16>) -> Result<u16> {
+    // A sandbox can prohibit socket creation entirely. Keep the port hint
+    // useful for offline tasks without assigning another local service's port.
+    let mut used = BTreeSet::new();
+    for table in ["tcp", "tcp6"] {
+        let path = tables.join(table);
+        let rows = match fs::read_to_string(&path) {
+            Err(err) if table == "tcp6" && err.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                result.with_context(|| format!("Checking occupied ports in {}", path.display()))?
+            }
+        };
+        for row in rows.lines().skip(1) {
+            let local = row
+                .split_whitespace()
+                .nth(1)
+                .context("Missing local TCP address")?;
+            let (_, port) = local.rsplit_once(':').context("Missing local TCP port")?;
+            used.insert(u16::from_str_radix(port, 16).context("Invalid local TCP port")?);
+        }
+    }
+    (base..=end)
+        .find(|port| !excluded.contains(port) && !used.contains(port))
+        .context("No unused task port in range")
 }
 
 pub fn allocate_port_excluding(base_port: u16, excluded: &BTreeSet<u16>) -> Result<u16> {
@@ -32,6 +55,10 @@ pub fn allocate_port_excluding(base_port: u16, excluded: &BTreeSet<u16>) -> Resu
                 if !excluded.contains(&port) {
                     return Ok(port);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            Err(error) if error.raw_os_error() == Some(1) && candidate >= 1024 => {
+                return port_without_bind(Path::new("/proc/net"), candidate, end, excluded);
             }
             Err(error) => last_error = Some(error),
         }
@@ -175,9 +202,26 @@ mod tests {
     #[test]
     fn skips_busy_port() -> Result<()> {
         let _repo = TempRepo::new()?;
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(listener) => listener,
+            #[cfg(target_os = "linux")]
+            Err(error) if error.raw_os_error() == Some(1) => {
+                // Simulate occupied loopback and wildcard sockets in both tables.
+                let tables = &_repo.0;
+                fs::write(tables.join("tcp"), "sl local_address\n0: 0100007F:0FA0\n")?;
+                fs::write(
+                    tables.join("tcp6"),
+                    "sl local_address\n0: 00000000000000000000000000000000:0FA1\n",
+                )?;
+                let excluded = BTreeSet::from([4002]);
+                assert_eq!(port_without_bind(tables, 4000, 4005, &excluded)?, 4003);
+                assert!(port_without_bind(tables, 4000, 4002, &excluded).is_err());
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let port = listener.local_addr()?.port();
-        assert!(allocate_port(port, 0)? > port);
+        assert!(allocate_port_excluding(port, &BTreeSet::new())? > port);
         Ok(())
     }
 

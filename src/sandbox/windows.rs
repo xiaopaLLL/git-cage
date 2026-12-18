@@ -37,6 +37,37 @@ impl WindowsSandboxDriver {
     }
 }
 
+fn create_job_guard(pid: Option<u32>) -> Result<Box<dyn SandboxGuard>> {
+    // SAFETY: null pointers request default security and an anonymous job.
+    let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if job.is_null() {
+        return Err(io::Error::last_os_error()).context("Creating sandbox job");
+    }
+    let guard = WindowsJobGuard { job };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the guard owns the job and the pointer matches the information class and size.
+    checked(unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            ptr::from_ref(&limits).cast(),
+            mem::size_of_val(&limits) as u32,
+        )
+    })
+    .context("Setting kill-on-close for sandbox job")?;
+    if let Some(pid) = pid {
+        if !guard.assign(pid)? {
+            return Ok(Box::new(DisabledGuard));
+        }
+    }
+    Ok(Box::new(guard))
+}
+
+pub(crate) fn process_tree_guard(pid: u32) -> Result<Box<dyn SandboxGuard>> {
+    create_job_guard(Some(pid))
+}
+
 impl SandboxDriver for WindowsSandboxDriver {
     fn tier(&self) -> SandboxTier {
         SandboxTier::ProcessTreeOnly
@@ -47,30 +78,7 @@ impl SandboxDriver for WindowsSandboxDriver {
     }
 
     fn attach_guard(&self, pid: Option<u32>, _: &SandboxPolicy) -> Result<Box<dyn SandboxGuard>> {
-        // SAFETY: null pointers request default security and an anonymous job.
-        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if job.is_null() {
-            return Err(io::Error::last_os_error()).context("Creating sandbox job");
-        }
-        let guard = WindowsJobGuard { job };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the guard owns the job and the pointer matches the information class and size.
-        checked(unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                ptr::from_ref(&limits).cast(),
-                mem::size_of_val(&limits) as u32,
-            )
-        })
-        .context("Setting kill-on-close for sandbox job")?;
-        if let Some(pid) = pid {
-            if !guard.assign(pid)? {
-                return Ok(Box::new(DisabledGuard));
-            }
-        }
-        Ok(Box::new(guard))
+        create_job_guard(pid)
     }
 }
 

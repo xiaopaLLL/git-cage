@@ -31,6 +31,7 @@ pub enum AppEvent {
         outcome: VerifyOutcome,
     },
     ConflictSnapshot(ConflictSnapshot),
+    TasksSynced,
     Input(crossterm::event::Event),
     Tick,
 }
