@@ -1,4 +1,5 @@
 mod common;
+#[cfg(unix)]
 #[path = "common/polling.rs"]
 mod polling;
 #[path = "common/shell.rs"]
@@ -13,6 +14,7 @@ use git_cage::{
         worktree::{self, WorktreeRecord},
     },
 };
+#[cfg(unix)]
 use polling::wait_until;
 use shell::shell_cmd;
 use std::{
@@ -923,6 +925,7 @@ fn stop_at_pty_or_verifier_exit_wins_over_success() -> Result<()> {
     let ctx = git::discover(&repo.0)?;
     for id in ["exit-stop", "before-verify", "finish-stop"] {
         let sentinel = worktree::stop_path(&ctx, id)?;
+        #[cfg(unix)]
         let sentinel_str = sentinel.to_str().context("Invalid stop path")?;
         let mut args = vec!["run", "--no-sandbox", "--name", id, "--wait"];
         #[cfg(unix)]
@@ -932,7 +935,7 @@ fn stop_at_pty_or_verifier_exit_wins_over_success() -> Result<()> {
             _ => ("exit 0", Some(": > ../../locks/finish-stop.stop")),
         };
         #[cfg(windows)]
-        let win_create = format!("type nul > \"{sentinel_str}\"");
+        let win_create = format!("type nul > ..\\..\\locks\\{id}.stop");
         #[cfg(windows)]
         let (cmd, check) = match id {
             "exit-stop" => (win_create.as_str(), None),

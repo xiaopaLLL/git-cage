@@ -111,7 +111,11 @@ pub(crate) fn launch_worker(
     }
     let transition = worktree::lock_lifecycle(ctx)?;
     drop(lease);
-    let mut child = command.spawn().context("Spawning detached cage worker")?;
+    let mut child = {
+        #[cfg(windows)]
+        let _stdio_guard = windows_stdio::suppress_stdio_inheritance();
+        command.spawn().context("Spawning detached cage worker")?
+    };
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
@@ -184,8 +188,106 @@ fn worker_signals() -> Result<Arc<AtomicBool>> {
     Ok(Arc::new(AtomicBool::new(false)))
 }
 
+#[cfg(windows)]
+mod windows_stdio {
+    use std::sync::{Mutex, MutexGuard};
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
+    };
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const STD_HANDLES: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+
+    // windows-sys gates GetStdHandle on Win32_System_Console.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> HANDLE;
+    }
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub(super) struct InheritGuard {
+        _lock: MutexGuard<'static, ()>,
+        restored: Vec<HANDLE>,
+    }
+
+    /// Temporarily clears `HANDLE_FLAG_INHERIT` on the current process's stdio handles so a
+    /// detached worker spawned via `Command` does not keep the caller's stdout/stderr pipes open.
+    pub(super) fn suppress_stdio_inheritance() -> InheritGuard {
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let restored = clear_stdio_inherit_flags();
+        InheritGuard {
+            _lock: lock,
+            restored,
+        }
+    }
+
+    /// Prevents child processes spawned by `__worker` from inheriting its handshake pipe.
+    pub(super) fn disable_stdio_inheritance_permanently() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = clear_stdio_inherit_flags();
+    }
+
+    fn clear_stdio_inherit_flags() -> Vec<HANDLE> {
+        let mut cleared = Vec::with_capacity(STD_HANDLES.len());
+        for id in STD_HANDLES {
+            // SAFETY: GetStdHandle and Get/SetHandleInformation operate on valid process handles;
+            // null and INVALID_HANDLE_VALUE are filtered out before inspecting or modifying flags.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if GetHandleInformation(handle, &mut flags) != 0
+                    && (flags & HANDLE_FLAG_INHERIT) != 0
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                {
+                    cleared.push(handle);
+                }
+            }
+        }
+        cleared
+    }
+
+    #[cfg(test)]
+    pub(super) fn stdio_inherit_flags() -> Vec<(HANDLE, bool)> {
+        let mut out = Vec::with_capacity(STD_HANDLES.len());
+        for id in STD_HANDLES {
+            // SAFETY: GetStdHandle and GetHandleInformation are read-only queries on process stdio.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if GetHandleInformation(handle, &mut flags) != 0 {
+                    out.push((handle, (flags & HANDLE_FLAG_INHERIT) != 0));
+                }
+            }
+        }
+        out
+    }
+
+    impl Drop for InheritGuard {
+        fn drop(&mut self) {
+            for &handle in &self.restored {
+                // SAFETY: each saved handle was valid and inheritable when captured.
+                unsafe {
+                    let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn run_worker_command(args: &[OsString]) -> Result<()> {
+    #[cfg(windows)]
+    windows_stdio::disable_stdio_inheritance_permanently();
     let terminate = worker_signals()?;
     let mut handshake_ok = false;
     let result = run_worker_inner(args, &mut handshake_ok, &terminate);
@@ -416,5 +518,18 @@ mod tests {
     #[test]
     fn handshake_errors_are_single_line() {
         assert_eq!(single_line("bad\nnews\rhere"), "bad news here");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stdio_guard_clears_and_restores_inherit_flags() {
+        let before = windows_stdio::stdio_inherit_flags();
+        {
+            let _guard = windows_stdio::suppress_stdio_inheritance();
+            for (_, inheritable) in windows_stdio::stdio_inherit_flags() {
+                assert!(!inheritable, "stdio handle remained inheritable");
+            }
+        }
+        assert_eq!(windows_stdio::stdio_inherit_flags(), before);
     }
 }

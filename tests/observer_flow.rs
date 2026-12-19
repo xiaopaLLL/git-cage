@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct TempRepo(PathBuf);
@@ -341,7 +341,7 @@ fn cli_timeout_overrides_verify_table() -> Result<()> {
 mod process_cleanup {
     use super::*;
     use anyhow::ensure;
-    use std::{process::Stdio, thread};
+    use std::{process::Stdio, thread, time::Instant};
 
     fn wait_for_pid(file: &Path) -> Result<u32> {
         let start = Instant::now();

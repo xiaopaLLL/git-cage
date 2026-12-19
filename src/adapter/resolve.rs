@@ -523,7 +523,13 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{
 
         let local_node = dir.touch("node.exe")?;
         let shim = dir.0.join("codex.cmd");
-        let script = dir.0.join("node_modules/@openai/codex/bin/codex.js");
+        let script = dir
+            .0
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
         let single_line_if = "\
 @ECHO off\r\n\
 IF EXIST \"%dp0%\\node.exe\" ( SET \"_prog=%dp0%\\node.exe\" ) ELSE ( SET \"_prog=node\" )\r\n\

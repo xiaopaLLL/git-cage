@@ -338,7 +338,12 @@ fn inspect_headless_run_and_clean_saved_output() -> Result<()> {
         })
     );
     let logs = repo.cage(&["logs", "Demo"])?;
-    assert!(logs.contains("git version") && stdout.starts_with(&logs));
+    let mut parser = vt100::Parser::new(24, 120, 0);
+    parser.process(logs.as_bytes());
+    assert!(
+        parser.screen().contents().contains("git version") && stdout.starts_with(&logs),
+        "logs={logs:?}, stdout={stdout:?}"
+    );
     assert_eq!(logs.as_bytes(), fs::read(log_path(&ctx, "demo")?)?);
     assert!(stdout.contains("checked") && !logs.contains("checked"));
     assert_eq!(repo.cage(&["logs", "demo", "--tail", "100"])?, logs);
@@ -833,16 +838,24 @@ fn resume_reuses_checkout_appends_logs_and_replaces_results() -> Result<()> {
     assert!(log.contains("first run") && log.contains("cage/again/work"));
     assert!(!log.contains("--- cage resume ---"));
 
-    fs::write(
-        repo.0.join(".cage.toml"),
+    let local_cfg = if cfg!(windows) {
+        r#"[sandbox]
+allow_unsafe_auto_approve = true
+[adapters.local]
+program = "cmd"
+args = ["/d", "/c", "echo build-run"]
+resume_args = ["/d", "/c", "echo resume-run"]
+"#
+    } else {
         r#"[sandbox]
 allow_unsafe_auto_approve = true
 [adapters.local]
 program = "sh"
 args = ["-c", "echo build-run"]
 resume_args = ["-c", "echo resume-run"]
-"#,
-    )?;
+"#
+    };
+    fs::write(repo.0.join(".cage.toml"), local_cfg)?;
     for (args, expected) in [
         (&["-a", "local", "-p", "more"][..], "build-run"),
         (&["-p", "more"][..], "resume-run"),
