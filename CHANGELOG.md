@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Install from `main` with `CAGE_CHANNEL=main`. Both installers check versions before replacement, guard against downgrades and report which executable is active on PATH.
+- Build and smoke-test Linux GNU and static musl archives in Ubuntu 22.04. The GNU package checks its glibc requirements before publication.
 - Run `cage verify <id>` or `cage verify --all` to recheck existing tasks with saved commands, timeouts, task leases and verification sandbox settings.
 - CLI and dashboard show `STALE` when successful verification no longer matches the task checkout. Recheck legacy passes after upgrading.
 

@@ -14,12 +14,16 @@ permissions:
   contents: read
 
 jobs:
+  linux:
+    uses: ./.github/workflows/linux-package.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      upload: true
+
   build:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-latest
@@ -36,6 +40,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test native binary
+        if: runner.os == 'Windows' || (runner.arch == 'ARM64' && matrix.target == 'aarch64-apple-darwin') || (runner.arch == 'X64' && matrix.target == 'x86_64-apple-darwin')
+        run: ./target/${{ matrix.target }}/release/cage --version
       - name: Package Unix binary
         if: runner.os != 'Windows'
         shell: bash
@@ -62,7 +69,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [linux, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

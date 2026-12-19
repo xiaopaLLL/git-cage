@@ -69,7 +69,9 @@
 
 ## 安装
 
-### 一键安装（推荐）
+### 安装最新正式版
+
+即使安装脚本来自 `main`，默认下载的也是 [GitHub 最新正式版](https://github.com/xiaopaLLL/git-cage/releases/latest)。仓库源码可能更新。要使用尚未发布的功能，请按下方开发版说明安装。
 
 **Linux / macOS：**
 
@@ -83,7 +85,29 @@ curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh 
 irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex
 ```
 
-两个脚本均会自动校验 Release 压缩包的 SHA-256 校验和，安装 `cage`（Windows 上自动配置用户 `PATH`）并引导执行 `cage doctor`。可通过 `CAGE_VERSION` 与 `CAGE_INSTALL_DIR` 自定义版本与安装目录。
+脚本会校验正式版压缩包的 SHA-256，并在替换前启动候选程序。可用 `CAGE_VERSION=vX.Y.Z` 指定已发布且有对应安装包和校验文件的版本。默认目录为 `~/.local/bin` 或 `%LOCALAPPDATA%\git-cage\bin`，可通过 `CAGE_INSTALL_DIR` 覆盖。Windows 默认将目录追加到用户和进程 PATH，设置 `CAGE_NO_MODIFY_PATH=1` 可跳过此操作。
+
+安装后会显示安装位置和实际生效的命令路径。如果目标文件或 PATH 中生效的程序版本更高，脚本默认中止。确认需要降级时再设置 `CAGE_ALLOW_DOWNGRADE=1`。可用 Bash 的 `type -a cage` 或 PowerShell 的 `Get-Command cage -All` 排查重复安装。安装后请运行 `cage --version` 和 `cage doctor`。
+
+### 安装 main 开发版（Rust 1.89+）
+
+设置 `CAGE_CHANNEL=main` 后，脚本会用 Cargo 从主分支编译，尚未创建 Release 时也可安装。此模式下请取消设置 `CAGE_VERSION`。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh | CAGE_CHANNEL=main sh
+```
+
+```powershell
+$env:CAGE_CHANNEL = "main"
+try { irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex }
+finally { Remove-Item Env:CAGE_CHANNEL }
+```
+
+如果当前生效的命令已经由 Cargo 管理，建议直接更新，避免重复安装。
+
+```sh
+cargo install --git https://github.com/xiaopaLLL/git-cage --branch main --locked --force
+```
 
 ### 通过 `cargo-binstall` 安装
 
@@ -96,17 +120,12 @@ cargo binstall git-cage
 前往 [GitHub Releases](https://github.com/xiaopaLLL/git-cage/releases) 下载对应平台的压缩包与 SHA-256 校验文件：
 
 - **Linux（`x86_64-unknown-linux-gnu`）**：`cage-x86_64-unknown-linux-gnu.tar.gz`
+- **Linux 静态版（`x86_64-unknown-linux-musl`）**：`cage-x86_64-unknown-linux-musl.tar.gz`，以对应 Release 的附件为准
 - **macOS Apple Silicon（`aarch64-apple-darwin`）**：`cage-aarch64-apple-darwin.tar.gz`
 - **macOS Intel（`x86_64-apple-darwin`）**：`cage-x86_64-apple-darwin.tar.gz`
 - **Windows（`x86_64-pc-windows-msvc`）**：`cage-x86_64-pc-windows-msvc.zip`
 
-解压后将 `cage`（Windows 为 `cage.exe`）放入 `PATH` 目录即可使用。
-
-### 通过 Cargo 安装（需 Rust 1.89+）
-
-```sh
-cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.1 --locked
-```
+解压后将 `cage`（Windows 为 `cage.exe`）放入 `PATH` 目录即可使用。新的 Linux 构建使用 Ubuntu 22.04，GNU 版要求的 glibc 版本不高于 2.35。可用 `CAGE_LIBC=musl` 选择静态版。旧 Release 可能没有静态版或对 glibc 要求较高，遇到兼容性问题可改用开发版在本机编译。
 
 ### 从源码构建
 

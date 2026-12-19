@@ -1,0 +1,73 @@
+name: Linux packages
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      upload:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # The container fixes the glibc baseline independently of the hosted runner.
+    container: ubuntu:22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git musl-tools
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET" --bin cage
+      - name: Package and run the extracted binary
+        run: |
+          set -euo pipefail
+          archive="cage-$TARGET.tar.gz"
+          mkdir dist extracted
+          tar -czf "dist/$archive" README.md README_ZH.md LICENSE -C "target/$TARGET/release" cage
+          (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+          tar -xzf "dist/$archive" -C extracted cage
+          if [[ "$TARGET" == *-gnu ]]; then
+            highest=$(readelf --version-info extracted/cage | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "Highest glibc requirement: $highest"
+            test "$(printf '%s\n' "$highest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35
+          else
+            readelf -d extracted/cage > dynamic.txt
+            if grep -q NEEDED dynamic.txt; then
+              echo 'Expected a static musl executable' >&2
+              exit 1
+            fi
+          fi
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          test "$(extracted/cage --version)" = "cage $version"
+          extracted/cage --help > /dev/null
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload
+        with:
+          name: cage-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error

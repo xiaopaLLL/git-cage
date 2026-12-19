@@ -69,7 +69,9 @@ Running multiple coding agents on the same repository usually forces a bad trade
 
 ## Installation
 
-### One-line install (recommended)
+### Latest published release
+
+The installers on `main` download the latest [GitHub Release](https://github.com/xiaopaLLL/git-cage/releases/latest) by default. The source version can be newer. Use the development instructions below to get unreleased changes.
 
 **Linux / macOS:**
 
@@ -83,7 +85,29 @@ curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh 
 irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex
 ```
 
-Both scripts verify the release archive's SHA-256 checksum, install `cage` (and add it to your User `PATH` on Windows), and guide you to run `cage doctor`. Override the target version or directory with `CAGE_VERSION` / `CAGE_INSTALL_DIR`.
+The scripts check the release archive's SHA-256 and run the candidate before replacing the executable. Set `CAGE_VERSION=vX.Y.Z` to pin a published release that has a matching archive and checksum. The default destinations are `~/.local/bin` and `%LOCALAPPDATA%\git-cage\bin`. Override the directory with `CAGE_INSTALL_DIR`. Windows appends it to the user and process PATH unless `CAGE_NO_MODIFY_PATH=1`.
+
+The installer reports the installed and active paths. If either the destination or the executable on PATH has a newer version, installation stops unless you explicitly set `CAGE_ALLOW_DOWNGRADE=1`. Check `type -a cage` in Bash or `Get-Command cage -All` in PowerShell for other copies. Run `cage --version` and `cage doctor` after installation.
+
+### Development build from main (Rust 1.89+)
+
+Set `CAGE_CHANNEL=main` to build the current branch with Cargo. Leave `CAGE_VERSION` unset. This works before a release is published.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.sh | CAGE_CHANNEL=main sh
+```
+
+```powershell
+$env:CAGE_CHANNEL = "main"
+try { irm https://raw.githubusercontent.com/xiaopaLLL/git-cage/main/install.ps1 | iex }
+finally { Remove-Item Env:CAGE_CHANNEL }
+```
+
+If Cargo already manages your active installation, update it directly to keep a single copy.
+
+```sh
+cargo install --git https://github.com/xiaopaLLL/git-cage --branch main --locked --force
+```
 
 ### `cargo-binstall`
 
@@ -96,17 +120,12 @@ cargo binstall git-cage
 Download the archive and SHA-256 checksum for your platform from the [GitHub Releases](https://github.com/xiaopaLLL/git-cage/releases) page:
 
 - **Linux (`x86_64-unknown-linux-gnu`)**: `cage-x86_64-unknown-linux-gnu.tar.gz`
+- **Static Linux (`x86_64-unknown-linux-musl`)**: `cage-x86_64-unknown-linux-musl.tar.gz` when available
 - **macOS Apple Silicon (`aarch64-apple-darwin`)**: `cage-aarch64-apple-darwin.tar.gz`
 - **macOS Intel (`x86_64-apple-darwin`)**: `cage-x86_64-apple-darwin.tar.gz`
 - **Windows (`x86_64-pc-windows-msvc`)**: `cage-x86_64-pc-windows-msvc.zip`
 
-Extract `cage` (`cage.exe` on Windows) to a directory on your `PATH`.
-
-### Install with Cargo (Rust 1.89+)
-
-```sh
-cargo install --git https://github.com/xiaopaLLL/git-cage --tag v0.3.1 --locked
-```
+Extract `cage` (`cage.exe` on Windows) to a directory on your `PATH`. New Linux packages use Ubuntu 22.04 with a glibc 2.35 ceiling for the GNU build. Select `CAGE_LIBC=musl` for the static archive. Older releases may lack this asset or require a newer glibc. Use the development build if the release is incompatible.
 
 ### Build from source
 

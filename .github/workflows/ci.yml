@@ -9,6 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  packages:
+    uses: ./.github/workflows/linux-package.yml
+    with:
+      ref: ${{ github.sha }}
+
   check:
     timeout-minutes: 15
     strategy:
