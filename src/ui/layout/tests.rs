@@ -93,13 +93,21 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
     ));
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     terminal.draw(|frame| render(frame, &mut state, tasks))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     for text in ["OK saved -", "[FAIL]", "replayed"] {
         assert!(screen.contains(text), "missing {text}");
     }
@@ -139,13 +147,21 @@ fn dashboard_renders_tasks_and_parsed_output() -> Result<()> {
     );
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     for text in [
         "git-cage",
         "Sandbox: OS Filesystem",
@@ -183,13 +199,21 @@ fn dashboard_renders_tasks_and_parsed_output() -> Result<()> {
         task_id: "idle".into(),
     };
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     assert!(
         screen.contains("4001")
             && screen.contains("Confirm Stop")
@@ -249,7 +273,9 @@ fn diff_and_scroll_hints_render_in_the_right_mode() -> Result<()> {
         "diff --git",
         "-before",
         "+after",
-        "d/Esc back to terminal",
+        "D toggle new",
+        "n/N next/prev file",
+        "d/Esc back",
     ] {
         assert!(diff.contains(text), "missing {text} in {diff}");
     }
@@ -266,6 +292,194 @@ fn diff_and_scroll_hints_render_in_the_right_mode() -> Result<()> {
     }
     assert!(screen(&mut state)?.contains("Scrollback +10 · G bottom"));
     assert!(screen(&mut state)?.contains("r resume  x stop"));
+    Ok(())
+}
+
+#[test]
+fn diff_new_pane_renders_title_unicode_and_notices() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let manager = dashboard_tasks(&repo)?;
+    let mut state = AppState::new(SandboxTier::Disabled);
+    state.right_pane = RightPaneMode::Diff;
+    state.diff_include_untracked = true;
+    state.diff_view = Some((
+        "live".into(),
+        crate::git::diff::TaskDiffView {
+            summary: crate::git::diff::DiffSummary {
+                files_changed: 4,
+                insertions: 3,
+                deletions: 1,
+            },
+            stat_text: " 中文.txt | 2 +-\n blob.bin | 0\n".into(),
+            diff_text: concat!(
+                "diff --git a/中文.txt b/中文.txt\n",
+                "--- /dev/null\n",
+                "+++ b/中文.txt\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+你好，世界\n",
+                "-再见\n",
+                "diff --git a/.env b/.env\n",
+                "[Skipped sensitive file: contents not read]\n",
+                "diff --git a/blob.bin b/blob.bin\n",
+                "Binary files /dev/null and b/blob.bin differ (12 bytes)\n",
+                "[File truncated at 64 KiB]\n",
+                "[Diff truncated at 256 KiB]\n",
+            )
+            .into(),
+            untracked: Vec::new(),
+        },
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
+    for text in [
+        "Diff+New · live",
+        "中文.txt",
+        "你好，世界",
+        "-再见",
+        "[Skipped sensitive file: contents not read]",
+        "Binary files /dev/null and b/blob.bin differ (12 bytes)",
+        "[File truncated at 64 KiB]",
+        "[Diff truncated at 256 KiB]",
+        "D toggle new",
+        "d/Esc back",
+    ] {
+        assert!(screen.contains(text), "missing {text} in {screen}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compare_pane_renders_summaries_paths_and_no_conflict_wording() -> Result<()> {
+    use crate::git::compare::{CompareReport, CompareTaskSide, SharedFileComparison};
+
+    let repo = TempRepo::new()?;
+    let manager = dashboard_tasks(&repo)?;
+    let side = |id: &str, files, insertions, deletions, untracked| CompareTaskSide {
+        id: id.into(),
+        base_commit: None,
+        head_commit: None,
+        worktree_exists: true,
+        files_changed: files,
+        insertions,
+        deletions,
+        untracked_files: untracked,
+    };
+    let mut state = AppState::new(SandboxTier::Disabled);
+    state.right_pane = RightPaneMode::Compare;
+    state.compare_view = Some((
+        "live".into(),
+        "idle".into(),
+        side("live", 2, 5, 1, 3),
+        side("idle", 1, 4, 0, 2),
+        CompareReport {
+            same_base: true,
+            identical: false,
+            only_a: vec!["alpha.txt".into()],
+            only_b: vec!["beta.txt".into()],
+            both_modified: vec![SharedFileComparison {
+                path: "shared.txt".into(),
+                same_content: false,
+                note: Some("sensitive file skipped".into()),
+            }],
+            diff_text: "diff --git a/shared.txt b/shared.txt\n-old\n+new\n".into(),
+            truncated: false,
+        },
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
+    for text in [
+        "Compare · live vs idle",
+        "live: files changed: 2  +5 -1  untracked: 3",
+        "idle: files changed: 1  +4 -0  untracked: 2",
+        "Only in live: alpha.txt",
+        "Only in idle: beta.txt",
+        "Modified in both: shared.txt [diff]  sensitive file skipped",
+        "n/N next/prev file",
+        "C/Esc back",
+    ] {
+        assert!(screen.contains(text), "missing {text} in {screen}");
+    }
+    let right = panes(Rect::new(0, 0, 120, 40))[2];
+    let cells = terminal.backend().buffer().content();
+    let mut body = String::new();
+    for y in right.top() as usize..right.bottom() as usize {
+        for x in right.left() as usize..right.right() as usize {
+            body.push_str(cells[y * 120 + x].symbol());
+        }
+    }
+    assert!(
+        !body.to_lowercase().contains("conflict"),
+        "compare pane mentioned conflict: {body}"
+    );
+    Ok(())
+}
+
+#[test]
+fn select_compare_target_modal_renders_targets_and_hint() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let manager = dashboard_tasks(&repo)?;
+    let mut state = AppState::new(SandboxTier::Disabled);
+    state.modal = ModalState::SelectCompareTarget {
+        task_a: "live".into(),
+        targets: vec!["idle".into(), "third".into()],
+        selected: 1,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
+    for text in [
+        "Compare with live",
+        "Compare live with:",
+        "idle",
+        "› third",
+        "j/k select · Enter compare · Esc cancel",
+    ] {
+        assert!(screen.contains(text), "missing {text} in {screen}");
+    }
     Ok(())
 }
 
@@ -452,13 +666,21 @@ fn follow_up_prompt_and_confirm_stop_modals_render() -> Result<()> {
     };
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     for text in [
         "Follow-up Prompt",
         "Resume task idle with a follow-up prompt:",
@@ -472,13 +694,21 @@ fn follow_up_prompt_and_confirm_stop_modals_render() -> Result<()> {
         task_id: "live".into(),
     };
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     for text in ["Confirm Stop", "Stop task live?", "x / y / Enter  Stop"] {
         assert!(screen.contains(text), "missing {text} in {screen}");
     }
@@ -496,13 +726,21 @@ fn dashboard_renders_err_badge_and_error_banner() -> Result<()> {
     state.selected = 1;
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     assert!(screen.contains("ERR idle -"), "{screen}");
     assert!(screen.contains("Error: worker panicked: boom"), "{screen}");
     Ok(())
@@ -523,13 +761,21 @@ fn dashboard_renders_active_and_finished_durations() -> Result<()> {
     let mut state = AppState::new(SandboxTier::Disabled);
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    let mut skip = false;
+    for cell in buffer.content() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let symbol = cell.symbol();
+        screen.push_str(symbol);
+        if symbol.chars().any(|ch| ch as u32 >= 0x2E80) {
+            // Double-width CJK characters occupy a trailing blank cell in TestBackend.
+            skip = true;
+        }
+    }
     assert!(screen.contains("RUN live 1m"), "{screen}");
     assert!(screen.contains("OK idle 8s"), "{screen}");
     Ok(())

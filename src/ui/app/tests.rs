@@ -62,7 +62,10 @@ fn selection_scroll_and_diff_navigation() -> Result<()> {
     for close in [d, press(KeyCode::Esc)] {
         assert_eq!(
             state.handle_key(d, tasks),
-            UiEffect::LoadDiff("live".into())
+            UiEffect::LoadDiff {
+                task_id: "live".into(),
+                include_untracked: false,
+            }
         );
         assert_eq!(state.right_pane, RightPaneMode::Diff);
         for (key, offset) in [
@@ -86,6 +89,145 @@ fn selection_scroll_and_diff_navigation() -> Result<()> {
         assert_eq!(state.right_pane, RightPaneMode::Terminal);
         assert!(!state.diff_loading);
     }
+    Ok(())
+}
+
+#[test]
+fn verify_key_requires_idle_task() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let manager = dashboard_tasks(&repo)?;
+    let tasks = manager.tasks();
+    let mut state = AppState::new(SandboxTier::Disabled);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('V')), tasks),
+        UiEffect::None
+    );
+    assert!(state
+        .status_message
+        .as_deref()
+        .unwrap()
+        .contains("still running"));
+    state.selected = 1;
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('V')), tasks),
+        UiEffect::VerifyTask("idle".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn diff_untracked_toggle_and_section_jumps() -> Result<()> {
+    let repo = TempRepo::new()?;
+    let manager = dashboard_tasks(&repo)?;
+    let tasks = manager.tasks();
+    let mut state = AppState::new(SandboxTier::Disabled);
+    let load = |include_untracked| UiEffect::LoadDiff {
+        task_id: "live".into(),
+        include_untracked,
+    };
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('D')), tasks),
+        load(true)
+    );
+    assert_eq!(state.right_pane, RightPaneMode::Diff);
+    assert!(state.diff_include_untracked);
+    for include_untracked in [false, true] {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('D')), tasks),
+            load(include_untracked)
+        );
+        assert_eq!(state.diff_include_untracked, include_untracked);
+    }
+    state.diff_view = Some((
+        "live".into(),
+        crate::git::diff::TaskDiffView {
+            diff_text: "diff --git a/a b/a\n+x\ndiff --git a/b b/b\n+y\ndiff --git a/c b/c\n+z\n"
+                .into(),
+            ..Default::default()
+        },
+    ));
+    state.diff_scroll = 0;
+    for (code, scroll) in [
+        (KeyCode::Char('n'), 2),
+        (KeyCode::Char('n'), 4),
+        (KeyCode::Char('N'), 2),
+        (KeyCode::Char('['), 0),
+        (KeyCode::Char(']'), 2),
+    ] {
+        assert_eq!(state.handle_key(press(code), tasks), UiEffect::None);
+        assert_eq!(state.diff_scroll, scroll);
+    }
+    Ok(())
+}
+
+#[test]
+fn compare_requires_two_tasks_and_selects_target() -> Result<()> {
+    use crate::git::worktree::{branch_name, WorktreeMetadata};
+    let repo = TempRepo::new()?;
+    let mut manager = dashboard_tasks(&repo)?;
+    manager.register_existing_worktree(WorktreeMetadata {
+        id: "third".into(),
+        branch: branch_name("third"),
+        base_commit: None,
+        agent: None,
+        path: repo.0.clone(),
+        port: 4002,
+        hydrated_copies: Vec::new(),
+    });
+    let tasks = manager.tasks();
+    let mut state = AppState::new(SandboxTier::Disabled);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('C')), &tasks[..1]),
+        UiEffect::None
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Need at least two tasks to compare.")
+    );
+    assert_eq!(state.modal, ModalState::None);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('C')), tasks),
+        UiEffect::None
+    );
+    assert_eq!(
+        state.modal,
+        ModalState::SelectCompareTarget {
+            task_a: "live".into(),
+            targets: vec!["idle".into(), "third".into()],
+            selected: 0,
+        }
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('j')), tasks),
+        UiEffect::None
+    );
+    assert_eq!(
+        state.modal,
+        ModalState::SelectCompareTarget {
+            task_a: "live".into(),
+            targets: vec!["idle".into(), "third".into()],
+            selected: 1,
+        }
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), tasks),
+        UiEffect::LoadCompare {
+            task_a: "live".into(),
+            task_b: "third".into(),
+        }
+    );
+    assert_eq!(state.modal, ModalState::None);
+    assert_eq!(state.right_pane, RightPaneMode::Compare);
+    assert_eq!(state.handle_key(press(KeyCode::Esc), tasks), UiEffect::None);
+    assert_eq!(state.right_pane, RightPaneMode::Terminal);
+    state.handle_key(press(KeyCode::Char('C')), tasks);
+    state.handle_key(press(KeyCode::Enter), tasks);
+    assert_eq!(state.right_pane, RightPaneMode::Compare);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('C')), tasks),
+        UiEffect::None
+    );
+    assert_eq!(state.right_pane, RightPaneMode::Terminal);
     Ok(())
 }
 

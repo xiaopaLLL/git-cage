@@ -7,7 +7,11 @@ pub(crate) mod tailer;
 use crate::{
     config::CageConfig,
     event::{AppEvent, TaskId},
-    git::{diff::TaskDiffView, RepoContext},
+    git::{
+        compare::{CompareReport, CompareTaskSide},
+        diff::TaskDiffView,
+        RepoContext,
+    },
     observer::conflict::ConflictRadar,
     runner::TaskManager,
 };
@@ -35,7 +39,15 @@ use tailer::LogTailer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
-    LoadDiff(TaskId),
+    LoadDiff {
+        task_id: TaskId,
+        include_untracked: bool,
+    },
+    LoadCompare {
+        task_a: TaskId,
+        task_b: TaskId,
+    },
+    VerifyTask(TaskId),
     OpenTask(TaskId),
     CleanTask {
         task_id: TaskId,
@@ -54,8 +66,20 @@ pub enum DashboardAction {
 }
 
 pub enum ActionOutcome {
-    TaskCleaned { task_id: TaskId, message: String },
-    DiffLoaded { task_id: TaskId, diff: TaskDiffView },
+    TaskCleaned {
+        task_id: TaskId,
+        message: String,
+    },
+    DiffLoaded {
+        task_id: TaskId,
+        include_untracked: bool,
+        diff: TaskDiffView,
+    },
+    CompareLoaded {
+        task_a: TaskId,
+        task_b: TaskId,
+        data: Box<(CompareTaskSide, CompareTaskSide, CompareReport)>,
+    },
     Message(String),
     Exit(String),
 }
@@ -279,7 +303,25 @@ fn reconcile_selection(state: &mut AppState, manager: &mut TaskManager, selected
         state.modal = ModalState::None;
         state.diff_view = None;
         state.diff_loading = false;
+        state.diff_include_untracked = false;
+        state.compare_view = None;
+        state.compare_loading = false;
+        state.compare_scroll = 0;
         state.right_pane = RightPaneMode::Terminal;
+    }
+    let compare_missing = state
+        .compare_view
+        .as_ref()
+        .is_some_and(|(task_a, task_b, ..)| {
+            manager.get(task_a).is_none() || manager.get(task_b).is_none()
+        });
+    if compare_missing {
+        state.compare_view = None;
+        state.compare_loading = false;
+        state.compare_scroll = 0;
+        if state.right_pane == RightPaneMode::Compare {
+            state.right_pane = RightPaneMode::Terminal;
+        }
     }
     state.conflicting_files.retain_mut(|(_, owners)| {
         owners.retain(|id| manager.get(id).is_some());
@@ -453,7 +495,17 @@ fn process_events(
                 }
                 continue;
             }
-            UiEffect::LoadDiff(id) => DashboardAction::LoadDiff(id),
+            UiEffect::LoadDiff {
+                task_id,
+                include_untracked,
+            } => DashboardAction::LoadDiff {
+                task_id,
+                include_untracked,
+            },
+            UiEffect::LoadCompare { task_a, task_b } => {
+                DashboardAction::LoadCompare { task_a, task_b }
+            }
+            UiEffect::VerifyTask(task_id) => DashboardAction::VerifyTask(task_id),
             UiEffect::OpenTask(id) => DashboardAction::OpenTask(id),
             UiEffect::CleanTask { task_id, force } => DashboardAction::CleanTask { task_id, force },
             UiEffect::ResumeTask { task_id, prompt } => {

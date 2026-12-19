@@ -171,6 +171,18 @@ fn diff_line(text: &str) -> Line<'_> {
         text.yellow().bold().into()
     } else if text.starts_with("@@") {
         text.cyan().into()
+    } else if text.starts_with("[Skipped sensitive file") {
+        text.yellow().bold().into()
+    } else if text.starts_with("Binary files ") {
+        text.magenta().bold().into()
+    } else if text.starts_with("[Diff truncated")
+        || text.starts_with("[File preview truncated")
+        || text.starts_with("[File truncated")
+        || text.starts_with("[Preview truncated")
+    {
+        text.yellow().bold().into()
+    } else if text.starts_with("symlink target changed") {
+        text.magenta().bold().into()
     } else if text.starts_with('+') {
         text.green().into()
     } else if text.starts_with('-') {
@@ -189,9 +201,12 @@ fn diff(frame: &mut Frame, area: Rect, state: &mut AppState, tasks: &[ManagedTas
     let Some(task) = state.selected_task(tasks) else {
         return;
     };
-    let block = Block::bordered()
-        .title(format!(" Diff · {} ", task.id))
-        .border_style(Color::Cyan);
+    let title = if state.diff_include_untracked {
+        format!(" Diff+New · {} ", task.id)
+    } else {
+        format!(" Diff · {} ", task.id)
+    };
+    let block = Block::bordered().title(title).border_style(Color::Cyan);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some((_, view)) = state.diff_view.as_ref().filter(|(id, _)| *id == task.id) else {
@@ -231,6 +246,129 @@ fn diff(frame: &mut Frame, area: Rect, state: &mut AppState, tasks: &[ManagedTas
         );
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn compare(frame: &mut Frame, area: Rect, state: &mut AppState, _tasks: &[ManagedTask]) {
+    let title = match state.compare_view.as_ref() {
+        Some((task_a, task_b, ..)) => format!(" Compare · {task_a} vs {task_b} "),
+        None => " Compare ".into(),
+    };
+    let block = Block::bordered().title(title).border_style(Color::Cyan);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if state.compare_loading {
+        frame.render_widget(Paragraph::new("Loading comparison..."), inner);
+        return;
+    }
+    let Some((task_a, task_b, side_a, side_b, report)) = state.compare_view.as_ref() else {
+        frame.render_widget(Paragraph::new("Compare unavailable"), inner);
+        return;
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            format!("{task_a}: ").cyan().bold(),
+            format!("files changed: {}  ", side_a.files_changed).bold(),
+            format!("+{} ", side_a.insertions).green(),
+            format!("-{}  ", side_a.deletions).red(),
+            format!("untracked: {}", side_a.untracked_files).yellow(),
+        ]),
+        Line::from(vec![
+            format!("{task_b}: ").magenta().bold(),
+            format!("files changed: {}  ", side_b.files_changed).bold(),
+            format!("+{} ", side_b.insertions).green(),
+            format!("-{}  ", side_b.deletions).red(),
+            format!("untracked: {}", side_b.untracked_files).yellow(),
+        ]),
+        Line::from(vec![
+            "Same base: ".into(),
+            if report.same_base {
+                "yes".green()
+            } else {
+                "no".yellow()
+            },
+            "  Identical: ".into(),
+            if report.identical {
+                "yes".green()
+            } else {
+                "no".yellow()
+            },
+        ]),
+        Line::default(),
+    ];
+    if report.only_a.is_empty() {
+        lines.push(Line::from(vec![
+            format!("Only in {task_a}: ").cyan().bold(),
+            "(none)".gray(),
+        ]));
+    } else {
+        for (index, path) in report.only_a.iter().enumerate() {
+            let mut spans = Vec::new();
+            if index == 0 {
+                spans.push(format!("Only in {task_a}: ").cyan().bold());
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(path.as_str().yellow());
+            lines.push(Line::from(spans));
+        }
+    }
+    if report.only_b.is_empty() {
+        lines.push(Line::from(vec![
+            format!("Only in {task_b}: ").magenta().bold(),
+            "(none)".gray(),
+        ]));
+    } else {
+        for (index, path) in report.only_b.iter().enumerate() {
+            let mut spans = Vec::new();
+            if index == 0 {
+                spans.push(format!("Only in {task_b}: ").magenta().bold());
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(path.as_str().yellow());
+            lines.push(Line::from(spans));
+        }
+    }
+    if report.both_modified.is_empty() {
+        lines.push(Line::from(vec![
+            "Modified in both: ".cyan().bold(),
+            "(none)".gray(),
+        ]));
+    } else {
+        for (index, shared) in report.both_modified.iter().enumerate() {
+            let mut spans = Vec::new();
+            if index == 0 {
+                spans.push("Modified in both: ".cyan().bold());
+            } else {
+                spans.push(Span::raw("                  "));
+            }
+            spans.push(shared.path.as_str().into());
+            spans.push(Span::raw(" "));
+            if shared.same_content {
+                spans.push("[same]".green());
+            } else {
+                spans.push("[diff]".red());
+            }
+            if let Some(note) = &shared.note {
+                spans.push(format!("  {note}").yellow());
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    if report.diff_text.is_empty() {
+        lines.push(Line::from("No textual diff.".gray()));
+    } else {
+        lines.extend(report.diff_text.lines().map(diff_line));
+    }
+    clamp_scroll(
+        &mut state.compare_scroll,
+        lines.len(),
+        usize::from(inner.height),
+    );
+    frame.render_widget(
+        Paragraph::new(lines).scroll((state.compare_scroll, 0)),
+        inner,
+    );
 }
 
 // Wrap once so the scroll limit and displayed rows use the same cell widths.
@@ -338,11 +476,16 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     match state.right_pane {
         RightPaneMode::Terminal => terminal(frame, right, state, tasks),
         RightPaneMode::Diff => diff(frame, right, state, tasks),
+        RightPaneMode::Compare => compare(frame, right, state, tasks),
     }
 
     let mut footer = Line::default();
     if state.right_pane == RightPaneMode::Diff {
-        footer.push_span(" j/k/PgUp/PgDn scroll · d/Esc back to terminal  ");
+        footer
+            .push_span(" j/k/PgUp/PgDn scroll · n/N next/prev file · D toggle new · d/Esc back  ");
+    }
+    if state.right_pane == RightPaneMode::Compare {
+        footer.push_span(" j/k/PgUp/PgDn scroll · n/N next/prev file · C/Esc back  ");
     }
     if let Some(message) = &state.status_message {
         footer.push_span(message.as_str().yellow());
@@ -358,7 +501,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     }
     if state.right_pane == RightPaneMode::Terminal {
         footer.push_span(
-            " j/k select  r resume  x stop  v verify  d diff  c clean  PgUp/PgDn scroll  o open  m accept  q quit",
+            " j/k  r resume  x stop  v verify  d diff  c clean  PgUp/PgDn scroll  o open  m accept  V re-verify  D +new  C compare  q quit",
         );
     }
     frame.render_widget(footer, bottom);
@@ -368,6 +511,45 @@ pub fn render(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
 fn render_modal(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
     if state.modal == ModalState::VerifyLog {
         verify_log(frame, state, tasks);
+    } else if let ModalState::SelectCompareTarget {
+        task_a,
+        targets,
+        selected,
+    } = &state.modal
+    {
+        let height = u16::try_from(targets.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(5)
+            .min(frame.area().height.max(1));
+        let popup = frame
+            .area()
+            .centered(Constraint::Length(50), Constraint::Length(height));
+        frame.render_widget(Clear, popup);
+        let block = Block::bordered()
+            .title(format!(" Compare with {task_a} "))
+            .title_bottom(" j/k select · Enter compare · Esc cancel ")
+            .border_style(Color::Cyan);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::raw("Compare "),
+                Span::styled(task_a.clone(), Style::new().fg(Color::Cyan).bold()),
+                Span::raw(" with:"),
+            ]),
+            Line::default(),
+        ];
+        for (index, target) in targets.iter().enumerate() {
+            let marker = if index == *selected { "› " } else { "  " };
+            let text = format!("{marker}{target}");
+            if index == *selected {
+                lines.push(Line::from(Span::styled(
+                    text,
+                    Style::new().bg(Color::DarkGray).bold(),
+                )));
+            } else {
+                lines.push(Line::from(text));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     } else if let ModalState::ConfirmAccept {
         task_id,
         prune_others,
