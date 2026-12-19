@@ -368,7 +368,7 @@ mod process_cleanup {
 set -eu
 case "$CAGE_PHASE:$1:${2-}" in
     double:rev-parse:--show-toplevel) kill -TERM "$PPID" ;;
-    double:rev-parse:--git-common-dir) kill -HUP "$PPID" ;;
+    double:worktree:list) kill -HUP "$PPID" ;;
     create:worktree:add) kill -TERM "$PPID" ;;
     *:rev-parse:--show-toplevel)
         if [ ! -f "$LAUNCHER" ]; then
@@ -533,7 +533,19 @@ exec "$REAL_GIT" "$@"
     #[test]
     fn second_signal_during_discovery_takes_default_action() -> Result<()> {
         let repo = TempRepo::new()?;
+        // Use a linked checkout so discovery makes both rev-parse and worktree list calls.
+        let linked = repo.0.join("linked");
+        run_git(
+            &repo.0,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().context("Invalid linked path")?,
+            ],
+        )?;
         let output = signal_at(&repo, "double")?
+            .current_dir(&linked)
             .args(["run", "--wait", "--", "true"])
             .output()?;
         assert_eq!(output.status.signal(), Some(signal_hook::consts::SIGHUP));
