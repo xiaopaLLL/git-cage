@@ -1,3 +1,4 @@
+mod compare;
 mod inspect;
 mod output;
 mod run;
@@ -146,6 +147,19 @@ pub(crate) enum Commands {
         /// Skip change counts and verification refresh. PASS? indicates an unchecked result.
         #[arg(long)]
         fast: bool,
+    },
+    /// Compare two tasks' status, verification results and final code changes.
+    Compare {
+        /// First task ID from cage list.
+        id_a: String,
+        /// Second task ID from cage list.
+        id_b: String,
+        /// Print comparison report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Omit the unified diff and show only summary and file sets.
+        #[arg(long)]
+        stat: bool,
     },
     /// Show detailed metadata and status for a single task.
     Show {
@@ -312,6 +326,12 @@ pub fn run_cli() -> Result<()> {
             }
         }
         Commands::List { json, fast } => inspect::list(json, fast)?,
+        Commands::Compare {
+            id_a,
+            id_b,
+            json,
+            stat,
+        } => compare::compare(&id_a, &id_b, json, stat)?,
         Commands::Show { id, json } => show::show(&id, json)?,
         Commands::Diff {
             id,
