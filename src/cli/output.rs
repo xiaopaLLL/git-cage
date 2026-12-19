@@ -33,31 +33,16 @@ pub(crate) fn format_verify_state(outcome: Option<&VerifyOutcome>, active: bool)
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn verify_state_short(outcome: Option<&VerifyOutcome>, active: bool) -> &'static str {
-    match outcome {
-        Some(VerifyOutcome::Passed { .. }) => "PASS",
-        Some(VerifyOutcome::Failed { .. }) => "FAIL",
-        Some(VerifyOutcome::Stale) => "STALE",
-        Some(VerifyOutcome::Running) if !active => "INTERRUPTED",
-        Some(VerifyOutcome::Running) => "RUNNING",
-        Some(VerifyOutcome::Pending) => "PENDING",
-        None => "-",
-    }
-}
-
 pub(crate) fn is_verify_stale(outcome: Option<&VerifyOutcome>) -> bool {
     matches!(outcome, Some(VerifyOutcome::Stale))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskEvaluation {
     pub success: bool,
     pub reason: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn succeeded() -> TaskEvaluation {
     TaskEvaluation {
         success: true,
@@ -65,7 +50,6 @@ fn succeeded() -> TaskEvaluation {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn failed(reason: impl Into<String>) -> TaskEvaluation {
     TaskEvaluation {
         success: false,
@@ -73,7 +57,6 @@ fn failed(reason: impl Into<String>) -> TaskEvaluation {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn evaluate_task_outcome(record: &WorktreeRecord, active: bool) -> TaskEvaluation {
     if active {
         return failed("Task is still running or verifying");
@@ -118,7 +101,6 @@ pub(crate) fn evaluate_task_outcome(record: &WorktreeRecord, active: bool) -> Ta
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TaskResultJson {
     pub(crate) schema_version: u32,
@@ -139,7 +121,6 @@ pub(crate) struct TaskResultJson {
     pub(crate) failure_reason: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct WaitSummaryJson {
     pub(crate) schema_version: u32,
@@ -152,7 +133,6 @@ pub(crate) struct WaitSummaryJson {
     pub(crate) tasks: Vec<TaskResultJson>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn aggregate_success(results: &[TaskResultJson], require_all: bool) -> bool {
     if results.is_empty() {
         false
@@ -163,7 +143,6 @@ pub(crate) fn aggregate_success(results: &[TaskResultJson], require_all: bool) -
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_task_result(
     record: &WorktreeRecord,
     active: bool,
@@ -191,7 +170,6 @@ pub(crate) fn build_task_result(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_wait_summary(
     tasks: Vec<TaskResultJson>,
     require_all: bool,
@@ -289,26 +267,13 @@ mod tests {
         let passed_outcome = passed();
         let failed_outcome = failed_verify(2);
         assert_eq!(format_verify_state(Some(&passed_outcome), false), "PASS");
-        assert_eq!(verify_state_short(Some(&passed_outcome), false), "PASS");
-
         assert_eq!(
             format_verify_state(Some(&VerifyOutcome::Stale), false),
             "STALE"
         );
-        assert_eq!(
-            verify_state_short(Some(&VerifyOutcome::Stale), false),
-            "STALE"
-        );
-
         assert_eq!(format_verify_state(Some(&failed_outcome), false), "FAIL(2)");
-        assert_eq!(verify_state_short(Some(&failed_outcome), false), "FAIL");
-
         assert_eq!(
             format_verify_state(Some(&VerifyOutcome::Running), false),
-            "INTERRUPTED"
-        );
-        assert_eq!(
-            verify_state_short(Some(&VerifyOutcome::Running), false),
             "INTERRUPTED"
         );
         assert_eq!(
@@ -316,21 +281,10 @@ mod tests {
             "RUNNING"
         );
         assert_eq!(
-            verify_state_short(Some(&VerifyOutcome::Running), true),
-            "RUNNING"
-        );
-
-        assert_eq!(
             format_verify_state(Some(&VerifyOutcome::Pending), false),
             "PENDING"
         );
-        assert_eq!(
-            verify_state_short(Some(&VerifyOutcome::Pending), false),
-            "PENDING"
-        );
-
         assert_eq!(format_verify_state(None, false), "-");
-        assert_eq!(verify_state_short(None, false), "-");
     }
 
     #[test]

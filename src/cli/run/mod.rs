@@ -46,6 +46,7 @@ pub(super) struct RunOptions {
     pub(super) verify: Option<String>,
     pub(super) verify_timeout: Option<u64>,
     pub(super) wait: bool,
+    pub(super) require_all: bool,
     pub(super) plain: bool,
     pub(super) raw: bool,
     pub(super) ui: bool,
@@ -105,6 +106,8 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
             &mut launched,
             shutdown.as_ref(),
             options.plain && !options.raw,
+            options.json,
+            options.require_all,
         );
     }
     if options.ui {
@@ -384,7 +387,7 @@ fn dispatch(
     let result = (|| -> Result<()> {
         for plan in prepared {
             check_shutdown(shutdown)?;
-            launched.push(plan.launch(ctx, options.wait && single)?);
+            launched.push(plan.launch(ctx, options.wait && single && !options.json)?);
             check_shutdown(shutdown)?;
         }
         Ok(())
@@ -550,7 +553,7 @@ fn dispatch_resume_with_shutdown(
         worktree::remove_stop_sentinel(ctx, &id).context("Interrupted by signal")?;
         return Err(error);
     }
-    let task = plan.launch(ctx, request.wait)?;
+    let task = plan.launch(ctx, request.wait && !request.json)?;
     stop_if_interrupted(ctx, &[id], shutdown)?;
     Ok(task)
 }

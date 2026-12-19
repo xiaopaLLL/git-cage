@@ -1,7 +1,11 @@
 use super::{stop_if_interrupted, LaunchedTask};
 use crate::{
+    cli::output,
     event::VerifyOutcome,
-    git::{worktree, RepoContext},
+    git::{
+        worktree::{self, WorktreeRecord},
+        RepoContext,
+    },
     runner::{
         plain::PlainTextFilter,
         tailer::{LogTracker, LogUpdate},
@@ -49,23 +53,50 @@ fn drain_tracker(
     Ok(())
 }
 
+fn worktree_change_count(record: &WorktreeRecord) -> Option<usize> {
+    if !record.path.try_exists().ok()? {
+        return None;
+    }
+    let (_, paths) = worktree::inspect_worktree(record).ok()?;
+    Some(
+        paths
+            .iter()
+            .filter(|path| {
+                !worktree::is_hydrated_path(
+                    path.as_path(),
+                    record
+                        .hydrated_copies
+                        .iter()
+                        .chain(&record.hydrated_symlinks),
+                )
+            })
+            .count(),
+    )
+}
+
 pub(super) fn wait_for_tasks(
     ctx: &RepoContext,
     launched: &mut [LaunchedTask],
     shutdown: Option<&SignalShutdown>,
     plain: bool,
+    json: bool,
+    require_all: bool,
 ) -> Result<()> {
     let ids: Vec<String> = launched.iter().map(|task| task.id.clone()).collect();
 
     let mut stdout = io::stdout();
     let mut last_byte = None;
-    let mut filter = plain.then(PlainTextFilter::new);
-    let mut stream = match launched {
-        [task] => match task.log_tracker.take() {
-            Some(tracker) => Some((worktree::log_path(ctx, &task.id)?, tracker)),
-            None => None,
-        },
-        _ => None,
+    let mut filter = (plain && !json).then(PlainTextFilter::new);
+    let mut stream = if json {
+        None
+    } else {
+        match launched {
+            [task] => match task.log_tracker.take() {
+                Some(tracker) => Some((worktree::log_path(ctx, &task.id)?, tracker)),
+                None => None,
+            },
+            _ => None,
+        }
     };
     loop {
         stop_if_interrupted(ctx, &ids, shutdown)?;
@@ -87,6 +118,10 @@ pub(super) fn wait_for_tasks(
     }
     stop_if_interrupted(ctx, &ids, shutdown)?;
 
+    if json {
+        return report_json(ctx, &ids, require_all);
+    }
+
     if let Some(filter) = &mut filter {
         let rest = filter.finish();
         if !rest.is_empty() {
@@ -106,13 +141,50 @@ pub(super) fn wait_for_tasks(
 
         return report_single(ctx, &task.id);
     }
-    report_summary(ctx, launched)
+    report_summary(ctx, launched, require_all)
+}
+
+fn report_json(ctx: &RepoContext, ids: &[String], require_all: bool) -> Result<()> {
+    let now_ms = worktree::now_unix_ms();
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        let mut record = worktree::load_metadata(ctx, id)?
+            .with_context(|| format!("Missing metadata for task '{id}'"))?;
+        record.refresh_verification();
+        let changes = worktree_change_count(&record);
+        results.push(output::build_task_result(&record, false, changes, now_ms));
+    }
+    let summary = output::build_wait_summary(results, require_all, false);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).context("Encoding wait summary")?
+    );
+    if !summary.success {
+        if require_all {
+            bail!("One or more tasks failed");
+        }
+        bail!("All task contenders failed");
+    }
+    Ok(())
 }
 
 fn report_single(ctx: &RepoContext, id: &str) -> Result<()> {
     let mut record = worktree::load_metadata(ctx, id)?
         .with_context(|| format!("Missing metadata for task '{id}'"))?;
     record.refresh_verification();
+    let evaluation = output::evaluate_task_outcome(&record, false);
+    if !evaluation.success {
+        return report_task_failure(id, &record);
+    }
+    if let (true, Some(VerifyOutcome::Passed { summary })) =
+        (record.verify_cmd.is_some(), &record.last_verify)
+    {
+        println!("{summary}");
+    }
+    Ok(())
+}
+
+fn report_task_failure(id: &str, record: &WorktreeRecord) -> Result<()> {
     if record.killed {
         bail!("Task {id} was stopped (killed)");
     }
@@ -124,65 +196,55 @@ fn report_single(ctx: &RepoContext, id: &str) -> Result<()> {
         Some(code) => bail!("Task {id} exited with code {code}"),
         None => bail!("Task {id} did not report an exit code"),
     }
-    if record.verify_cmd.is_some() {
-        match record.last_verify {
-            Some(VerifyOutcome::Passed { summary }) => println!("{summary}"),
-            Some(VerifyOutcome::Failed { exit_code, output }) => {
-                eprintln!("{output}");
-                bail!("Verify failed with exit code {exit_code}");
-            }
-            Some(VerifyOutcome::Stale) => {
-                bail!("Verification is STALE. Check worktree changes and run cage verify {id}")
-            }
-            _ => bail!("Verification did not finish"),
+    match &record.last_verify {
+        Some(VerifyOutcome::Failed { exit_code, output }) => {
+            eprintln!("{output}");
+            bail!("Verify failed with exit code {exit_code}");
         }
+        Some(VerifyOutcome::Stale) => {
+            bail!("Verification is STALE. Check worktree changes and run cage verify {id}")
+        }
+        Some(VerifyOutcome::Running) => bail!("Verification was interrupted"),
+        Some(VerifyOutcome::Pending) | None => bail!("Verification did not finish"),
+        Some(VerifyOutcome::Passed { .. }) => bail!("Task {id} failed"),
     }
-
-    Ok(())
 }
 
-fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
+fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask], require_all: bool) -> Result<()> {
     println!(
         "{:<24} {:<16} {:<30} {:<12} VERIFY",
-        "ID", "AGENT", "BRANCH", "STATUS"
+        "ID", "AGENT", "BRANCH", "STATE"
     );
-    let mut succeeded = false;
+    let mut succeeded = 0usize;
     for task in launched {
         let mut record = worktree::load_metadata(ctx, &task.id)?
             .with_context(|| format!("Missing metadata for task '{}'", task.id))?;
         record.refresh_verification();
-        let status = if record.killed {
-            "Killed".to_owned()
-        } else if record.last_error.is_some() {
-            "Error".to_owned()
-        } else if let Some(code) = record.last_exit_code {
-            format!("Exited({code})")
-        } else {
-            "Idle".to_owned()
-        };
-        let verdict = match &record.last_verify {
-            Some(VerifyOutcome::Passed { .. }) => "PASS",
-            Some(VerifyOutcome::Failed { .. }) => "FAIL",
-            Some(VerifyOutcome::Stale) => "STALE",
-            _ => "-",
-        };
+        let evaluation = output::evaluate_task_outcome(&record, false);
+        let status = output::format_task_state(&record, false);
+        let verdict = output::format_verify_state(record.last_verify.as_ref(), false);
         println!(
             "{:<24} {:<16} {:<30} {:<12} {verdict}",
             task.id, task.agent, task.branch, status
         );
-        if !record.killed {
-            if let Some(err) = &record.last_error {
-                println!("  error: {err}");
-            }
+        match (&record.last_error, &evaluation.reason) {
+            (Some(err), _) if !record.killed => println!("  error: {err}"),
+            (_, Some(reason)) => println!("  failure: {reason}"),
+            _ => {}
         }
-        let passed = !record.killed
-            && record.last_error.is_none()
-            && record.last_exit_code == Some(0)
-            && (record.verify_cmd.is_none()
-                || matches!(record.last_verify, Some(VerifyOutcome::Passed { .. })));
-        succeeded |= passed;
+        if evaluation.success {
+            succeeded += 1;
+        }
     }
-    if !succeeded {
+    let success = if require_all {
+        !launched.is_empty() && succeeded == launched.len()
+    } else {
+        succeeded > 0
+    };
+    if !success {
+        if require_all {
+            bail!("One or more tasks failed");
+        }
         bail!("All task contenders failed");
     }
     Ok(())
@@ -194,7 +256,7 @@ mod tests {
     use crate::git::{
         discover,
         tests::TempRepo,
-        worktree::{self, WorktreeMetadata, WorktreeRecord},
+        worktree::{self, WorktreeMetadata},
     };
 
     fn seed_task(ctx: &RepoContext, id: &str) -> Result<LaunchedTask> {
@@ -247,7 +309,7 @@ mod tests {
             single.contains("Task errtask failed: Worker panicked: boom"),
             "{single}"
         );
-        let summary = report_summary(&ctx, &[task, seed_task(&ctx, "other")?])
+        let summary = report_summary(&ctx, &[task, seed_task(&ctx, "other")?], false)
             .unwrap_err()
             .to_string();
         assert!(summary.contains("All task contenders failed"), "{summary}");
@@ -258,6 +320,21 @@ mod tests {
             single_with_exit.contains("Task errtask failed: Worker panicked: boom"),
             "{single_with_exit}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn report_summary_honors_require_all() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        let tasks = vec![seed_task(&ctx, "winner")?, seed_task(&ctx, "loser")?];
+        worktree::record_task_running_exit(&ctx, "winner", 0, false)?;
+        worktree::record_task_running_exit(&ctx, "loser", 7, false)?;
+
+        report_summary(&ctx, &tasks[..1], true)?;
+        report_summary(&ctx, &tasks, false)?;
+        let error = report_summary(&ctx, &tasks, true).unwrap_err().to_string();
+        assert!(error.contains("One or more tasks failed"), "{error}");
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ mod output;
 mod run;
 mod show;
 mod verify;
+mod wait;
 
 use crate::{
     config::CageConfig,
@@ -75,6 +76,9 @@ pub(crate) enum Commands {
         /// Wait for completion, streaming output for a single task or a summary table.
         #[arg(long, conflicts_with = "ui")]
         wait: bool,
+        /// Require every target task to succeed when used with --wait.
+        #[arg(long, requires = "wait")]
+        require_all: bool,
         /// Strip ANSI/ConPTY control sequences from streamed --wait output.
         #[arg(long, requires = "wait", conflicts_with = "raw")]
         plain: bool,
@@ -84,8 +88,8 @@ pub(crate) enum Commands {
         /// Open the unified dashboard focused on the first launched task.
         #[arg(long, conflicts_with = "wait")]
         ui: bool,
-        /// Print launched task metadata as JSON (conflicts with --wait and --ui).
-        #[arg(long, conflicts_with_all = ["wait", "ui"])]
+        /// Print launched task metadata as JSON, or final results with --wait.
+        #[arg(long, conflicts_with_all = ["ui", "plain", "raw"])]
         json: bool,
         /// Disable sandboxing. Agents require explicit unsafe auto-approval.
         #[arg(long)]
@@ -117,6 +121,24 @@ pub(crate) enum Commands {
         /// Disable OS filesystem write sandboxing for this verification only.
         #[arg(long)]
         unsafe_verify: bool,
+    },
+    /// Wait for existing background tasks to finish without stopping them on Ctrl+C.
+    Wait {
+        /// Task IDs to wait for.
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        ids: Vec<String>,
+        /// Snapshot and wait for every task present when the command starts.
+        #[arg(long)]
+        all: bool,
+        /// Stop waiting after this many seconds and exit non-zero.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// Print final task results as JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Require every target task to succeed (default: at least one succeeds).
+        #[arg(long)]
+        require_all: bool,
     },
     /// Stop an active background task.
     Stop {
@@ -275,6 +297,7 @@ pub fn run_cli() -> Result<()> {
             verify,
             verify_timeout,
             wait,
+            require_all,
             plain,
             raw,
             ui,
@@ -293,6 +316,7 @@ pub fn run_cli() -> Result<()> {
             verify,
             verify_timeout,
             wait,
+            require_all,
             plain,
             raw,
             ui,
@@ -309,6 +333,13 @@ pub fn run_cli() -> Result<()> {
             verify_timeout,
             unsafe_verify,
         } => verify::verify(id, all, cmd, verify_timeout, unsafe_verify)?,
+        Commands::Wait {
+            ids,
+            all,
+            timeout,
+            json,
+            require_all,
+        } => wait::wait(ids, all, timeout, json, require_all)?,
         Commands::Stop { id, all } => {
             let ctx = git::discover(Path::new("."))?;
             if all {
