@@ -157,7 +157,7 @@ pub(super) fn list(json: bool, fast: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn diff(id: &str, stat: bool) -> Result<()> {
+pub(super) fn diff(id: &str, stat: bool, include_untracked: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
     let id = worktree::sanitize_id(id);
     let record = worktree::load_metadata(&ctx, &id)?;
@@ -169,7 +169,21 @@ pub(super) fn diff(id: &str, stat: bool) -> Result<()> {
         path.display()
     );
     let base = record.as_ref().and_then(|task| task.base_commit.as_deref());
-    let view = git::diff::task_diff_view(path, base, stat)?;
+    let excluded: Vec<_> = record
+        .iter()
+        .filter(|_| include_untracked)
+        .flat_map(|task| task.hydrated_copies.iter().chain(&task.hydrated_symlinks))
+        .cloned()
+        .collect();
+    let view = git::diff::task_diff_with_options(
+        path,
+        base,
+        git::diff::DiffOptions {
+            stat_only: stat,
+            include_untracked,
+            excluded_paths: &excluded,
+        },
+    )?;
     if view.stat_text.is_empty() && view.untracked.is_empty() && view.diff_text.is_empty() {
         println!("No changes");
     }

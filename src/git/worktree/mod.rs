@@ -6,7 +6,7 @@ mod locks;
 mod logs;
 mod store;
 
-pub(crate) use accept::accept_with_policy;
+pub(crate) use accept::{accept_with_policy, is_hydrated_path, sensitive_file};
 pub use accept::{accept_worktree, AcceptReport};
 use locks::cleanup_control_files;
 pub(crate) use locks::{

@@ -190,7 +190,16 @@ pub(crate) fn accept_with_policy(
     })
 }
 
-pub(super) fn sensitive_file(path: &Path) -> bool {
+pub(crate) fn is_hydrated_path<'a>(
+    path: &Path,
+    excluded: impl IntoIterator<Item = &'a PathBuf>,
+) -> bool {
+    excluded
+        .into_iter()
+        .any(|prefix| path.starts_with(prefix.strip_prefix(".").unwrap_or(prefix)))
+}
+
+pub(crate) fn sensitive_file(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
@@ -260,12 +269,7 @@ fn snapshot(
     base_commit: Option<&str>,
 ) -> Result<bool> {
     let base = base_commit.unwrap_or("HEAD");
-    let excluded: Vec<_> = copies
-        .iter()
-        .chain(symlinks)
-        .map(|copy| copy.strip_prefix(".").unwrap_or(copy))
-        .collect();
-    let hydrated = |file: &Path| excluded.iter().any(|prefix| file.starts_with(prefix));
+    let hydrated = |file: &Path| is_hydrated_path(file, copies.iter().chain(symlinks));
     let mut changes = status_porcelain(path)?;
     changes.retain(|entry| !hydrated(&entry.path));
     check_sensitive_paths(path, base, changes.iter().map(|entry| entry.path.as_path()))?;

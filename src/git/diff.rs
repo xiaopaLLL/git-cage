@@ -1,9 +1,14 @@
-use super::{git_output, run_git};
+use super::{
+    git_output, run_git,
+    worktree::{is_hydrated_path, sensitive_file},
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeSet,
+    fmt::Write,
+    fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -25,11 +30,30 @@ pub struct TaskDiffView {
     pub summary: DiffSummary,
     pub stat_text: String,
     pub diff_text: String,
+    /// Paths still needing a separate "??" row, not counted in summary.
     pub untracked: Vec<PathBuf>,
+}
+
+const SINGLE_FILE_LIMIT: usize = 64 * 1024;
+const TOTAL_DIFF_LIMIT: usize = 256 * 1024;
+const TRUNCATED: &str = "\n[Diff truncated at 256 KiB]\n";
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffOptions<'a> {
+    pub stat_only: bool,
+    /// Fold untracked previews into the stat and patch. Line counts cover the
+    /// first 64 KiB of each text file, even if the combined output is shorter.
+    pub include_untracked: bool,
+    /// Worktree-relative hydrated paths, applied only with include_untracked.
+    pub excluded_paths: &'a [PathBuf],
 }
 
 pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskDiffView> {
     task_diff_view(worktree_dir, base_commit, false)
+}
+
+pub fn task_diff_stat(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskDiffView> {
+    task_diff_view(worktree_dir, base_commit, true)
 }
 
 pub(crate) fn task_diff_view(
@@ -37,54 +61,345 @@ pub(crate) fn task_diff_view(
     base_commit: Option<&str>,
     stat_only: bool,
 ) -> Result<TaskDiffView> {
-    let base = base_commit.unwrap_or("HEAD");
-    let stat_text = run_git(
+    task_diff_with_options(
         worktree_dir,
-        &[
-            "diff",
-            "--stat",
-            "--no-color",
-            "--end-of-options",
-            base,
-            "--",
-        ],
-    )?;
-    let summary = parse_stat(&stat_text)?;
-    let diff_text = if stat_only {
-        String::new()
-    } else {
-        bounded_diff(worktree_dir, base)?
+        base_commit,
+        DiffOptions {
+            stat_only,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn task_diff_with_options(
+    worktree_dir: &Path,
+    base_commit: Option<&str>,
+    options: DiffOptions<'_>,
+) -> Result<TaskDiffView> {
+    let base = base_commit.unwrap_or("HEAD");
+    let mut args = vec!["--no-color"];
+    let mut exclusions = Vec::new();
+    if options.include_untracked {
+        let root = fs::symlink_metadata(worktree_dir).context("Checking task worktree")?;
+        ensure!(root.is_dir() && !is_link(&root), "Unsafe task worktree");
+        args.push("--no-textconv");
+        // Hydrated paths may already be staged. Apply the same literal exclusions
+        // to Git's stat and patch, including directory prefixes.
+        for path in options.excluded_paths {
+            let path = path.strip_prefix(".").unwrap_or(path);
+            let name = path.to_str().context("Invalid hydrated path")?;
+            #[cfg(windows)]
+            let name = name.replace('\\', "/");
+            exclusions.push(format!(":(top,exclude,literal){name}"));
+        }
+    }
+    args.extend(["--end-of-options", base, "--"]);
+    args.extend(exclusions.iter().map(String::as_str));
+    let mut stat_args = vec!["diff", "--stat"];
+    if options.include_untracked {
+        stat_args.push("--no-ext-diff");
+    }
+    stat_args.extend_from_slice(&args);
+    let stat_text = run_git(worktree_dir, &stat_args)?;
+    let mut view = TaskDiffView {
+        summary: parse_stat(&stat_text)?,
+        stat_text,
+        ..Default::default()
     };
+    if !options.stat_only {
+        view.diff_text = bounded_diff(worktree_dir, &args)?;
+    }
     let untracked = status_porcelain(worktree_dir)?
         .into_iter()
         .filter(|entry| entry.code == "??")
-        .map(|entry| entry.path)
-        .collect();
-    Ok(TaskDiffView {
-        summary,
-        stat_text,
-        diff_text,
-        untracked,
+        .map(|entry| entry.path);
+    if options.include_untracked {
+        let paths = untracked.filter(|path| !is_hydrated_path(path, options.excluded_paths));
+        include_files(worktree_dir, paths, options.stat_only, &mut view)?;
+    } else {
+        view.untracked = untracked.collect();
+    }
+    limit_output(&mut view, options.include_untracked);
+    Ok(view)
+}
+
+fn limit_output(view: &mut TaskDiffView, include_stat: bool) {
+    let stat_bytes = if include_stat && !view.stat_text.is_empty() {
+        view.stat_text.len() + 1 // println! adds one newline.
+    } else {
+        0
+    };
+    if stat_bytes + view.diff_text.len() <= TOTAL_DIFF_LIMIT {
+        return;
+    }
+    if stat_bytes + TRUNCATED.len() > TOTAL_DIFF_LIMIT {
+        truncate(&mut view.stat_text, TOTAL_DIFF_LIMIT - 1);
+        view.diff_text.clear();
+    } else {
+        truncate(&mut view.diff_text, TOTAL_DIFF_LIMIT - stat_bytes);
+    }
+}
+
+fn truncate(text: &mut String, limit: usize) {
+    let mut end = limit - TRUNCATED.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(TRUNCATED);
+}
+
+fn include_files(
+    root: &Path,
+    paths: impl Iterator<Item = PathBuf>,
+    stat_only: bool,
+    view: &mut TaskDiffView,
+) -> Result<()> {
+    let mut paths = paths.peekable();
+    if paths.peek().is_none() {
+        return Ok(());
+    }
+    // Replace Git's tracked-only footer with one combined total.
+    view.stat_text
+        .truncate(view.stat_text.rfind('\n').map_or(0, |i| i + 1));
+    for path in paths {
+        let file =
+            preview(root, &path).with_context(|| format!("Inspecting {}", path.display()))?;
+        view.summary.files_changed += 1;
+        if let Preview::Text { lines, .. } = &file {
+            view.summary.insertions += lines;
+        }
+        if view.stat_text.len() <= TOTAL_DIFF_LIMIT {
+            let name = quoted_path("", &path);
+            writeln!(view.stat_text, " {name} | {}", file.stat())?;
+        }
+        if !stat_only && view.diff_text.len() <= TOTAL_DIFF_LIMIT {
+            file.write_patch(&path, &mut view.diff_text)?;
+        }
+    }
+    let DiffSummary {
+        files_changed,
+        insertions,
+        deletions,
+    } = view.summary;
+    let plural = |count| if count == 1 { "" } else { "s" };
+    write!(
+        view.stat_text,
+        " {files_changed} file{} changed, {insertions} insertion{}(+), {deletions} deletion{}(-)",
+        plural(files_changed),
+        plural(insertions),
+        plural(deletions)
+    )?;
+    Ok(())
+}
+
+enum Preview {
+    Sensitive,
+    Symlink,
+    Other,
+    Binary(u64),
+    Text {
+        lines: usize,
+        text: String,
+        truncated: bool,
+        mode: &'static str,
+    },
+}
+
+impl Preview {
+    fn stat(&self) -> String {
+        match self {
+            Self::Sensitive => "sensitive (contents not read)".into(),
+            Self::Symlink => "symlink (not followed)".into(),
+            Self::Other => "non-regular file (skipped)".into(),
+            Self::Binary(size) => format!("binary ({size} bytes)"),
+            Self::Text {
+                lines, truncated, ..
+            } => {
+                let notice = if *truncated {
+                    " (truncated at 64 KiB)"
+                } else {
+                    ""
+                };
+                format!("+{lines}{notice}")
+            }
+        }
+    }
+
+    fn write_patch(&self, path: &Path, out: &mut String) -> Result<()> {
+        let a = quoted_path("a/", path);
+        let b = quoted_path("b/", path);
+        writeln!(out, "diff --git {a} {b}")?;
+        match self {
+            Self::Sensitive => writeln!(out, "[Skipped sensitive file: contents not read]")?,
+            Self::Symlink => writeln!(
+                out,
+                "new file mode 120000\n[Skipped symlink: target not read]"
+            )?,
+            Self::Other => writeln!(out, "[Skipped non-regular file]")?,
+            Self::Binary(size) => {
+                writeln!(out, "Binary files /dev/null and {b} differ ({size} bytes)")?
+            }
+            Self::Text {
+                lines,
+                text,
+                mode,
+                truncated,
+            } => {
+                writeln!(out, "new file mode {mode}")?;
+                if !text.is_empty() {
+                    writeln!(out, "--- /dev/null\n+++ {b}\n@@ -0,0 +1,{lines} @@")?;
+                    for line in text.split_inclusive('\n') {
+                        out.push('+');
+                        out.push_str(line);
+                    }
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                        if !truncated {
+                            out.push_str("\\ No newline at end of file\n");
+                        }
+                    }
+                }
+                if *truncated {
+                    out.push_str("[File truncated at 64 KiB]\n");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn quoted_path(prefix: &str, path: &Path) -> String {
+    #[cfg(windows)]
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let path = Path::new(&normalized);
+    if let Some(name) = path.to_str() {
+        if !name.contains(['"', '\\']) && !name.chars().any(char::is_control) {
+            return format!("{prefix}{name}");
+        }
+    }
+    // Git uses C-style quoting and octal escapes for arbitrary filename bytes.
+    let mut quoted = format!("\"{prefix}");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b'\t' => quoted.push_str("\\t"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes directory junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn preview(root: &Path, path: &Path) -> Result<Preview> {
+    ensure!(
+        path.file_name().is_some() && path.components().all(|c| matches!(c, Component::Normal(_))),
+        "Invalid untracked path"
+    );
+    #[cfg(windows)]
+    ensure!(
+        !path.as_os_str().as_encoded_bytes().contains(&b':'),
+        "Invalid drive or stream in untracked path"
+    );
+    let mut file = root.to_path_buf();
+    for component in path.parent().context("Missing parent")?.components() {
+        file.push(component);
+        let meta = fs::symlink_metadata(&file).context("Checking untracked parent")?;
+        ensure!(meta.is_dir() && !is_link(&meta), "Unsafe untracked parent");
+    }
+    file.push(path.file_name().context("Missing file name")?);
+    let meta = fs::symlink_metadata(&file).context("Checking untracked file")?;
+    if sensitive_file(path) {
+        return Ok(Preview::Sensitive);
+    }
+    if is_link(&meta) {
+        return Ok(Preview::Symlink);
+    }
+    if !meta.is_file() {
+        return Ok(Preview::Other);
+    }
+    read_preview(&file, &meta)
+}
+
+fn read_preview(file: &Path, meta: &fs::Metadata) -> Result<Preview> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let reader = options.open(file).context("Opening untracked file")?;
+    let opened = reader.metadata().context("Checking opened file")?;
+    ensure!(
+        opened.is_file() && !is_link(&opened),
+        "Untracked file changed type"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            (opened.dev(), opened.ino()) == (meta.dev(), meta.ino()),
+            "Untracked file replaced during inspection"
+        );
+    }
+    let mut data = Vec::new();
+    reader
+        .take(SINGLE_FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .context("Reading untracked file")?;
+    let truncated = data.len() > SINGLE_FILE_LIMIT;
+    if data.contains(&0) {
+        return Ok(Preview::Binary(meta.len()));
+    }
+    data.truncate(SINGLE_FILE_LIMIT);
+    if let Err(error) = std::str::from_utf8(&data) {
+        if !truncated || error.error_len().is_some() {
+            return Ok(Preview::Binary(meta.len()));
+        }
+        // A valid multibyte character may straddle the sample boundary.
+        data.truncate(error.valid_up_to());
+    }
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let text = String::from_utf8(data).context("Decoding untracked text")?;
+    Ok(Preview::Text {
+        lines: text.split_inclusive('\n').count(),
+        text,
+        truncated,
+        mode: if executable { "100755" } else { "100644" },
     })
 }
 
-fn bounded_diff(dir: &Path, base: &str) -> Result<String> {
+fn bounded_diff(dir: &Path, args: &[&str]) -> Result<String> {
     #[cfg(test)]
     super::tests::GIT_CALLS.set(super::tests::GIT_CALLS.get() + 1);
-    const LIMIT: usize = 256 * 1024;
-    const NOTICE: &str = "\n[Diff truncated at 256 KiB]\n";
     let mut child = Command::new("git")
         .current_dir(dir)
         .env("LC_ALL", "C")
-        .args([
-            "--no-optional-locks",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--end-of-options",
-            base,
-            "--",
-        ])
+        .args(["--no-optional-locks", "diff", "--no-ext-diff"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -96,25 +411,16 @@ fn bounded_diff(dir: &Path, base: &str) -> Result<String> {
         .stdout
         .take()
         .context("Missing git diff output")?
-        .take(LIMIT as u64 + 1)
+        .take(TOTAL_DIFF_LIMIT as u64 + 1)
         .read_to_end(&mut data);
     let status = child.wait().context("Waiting for git diff")?;
     read.context("Reading git diff")?;
     ensure!(
-        status.success() || data.len() > LIMIT,
+        status.success() || data.len() > TOTAL_DIFF_LIMIT,
         "git diff in {} failed ({status})",
         dir.display()
     );
-    let mut text = String::from_utf8_lossy(&data).into_owned();
-    if text.len() > LIMIT {
-        let mut end = LIMIT - NOTICE.len();
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text.push_str(NOTICE);
-    }
-    Ok(text)
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 pub fn status_porcelain(worktree_dir: &Path) -> Result<Vec<StatusEntry>> {
@@ -265,21 +571,45 @@ mod tests {
     use crate::git::tests::{TempRepo, GIT_CALLS};
     use std::fs;
 
+    // Seed isolated checkouts with a ready-made index, including staged changes
+    // when HEAD is moved back one commit. No staging commands are needed.
+    fn checkout(repo: &TempRepo, commits: &[&str], staged: bool) -> Result<PathBuf> {
+        use std::io::Write;
+        let mut child = Command::new("git")
+            .current_dir(&repo.0)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().context("Missing fast-import stdin")?;
+        for changes in commits {
+            writeln!(input, "commit refs/heads/fixture\ncommitter Test <test@example.invalid> 1234567890 +0000\ndata 4\ntest\n{changes}\n")?;
+        }
+        drop(input);
+        ensure!(child.wait()?.success(), "Seeding diff test history failed");
+        run_git(
+            &repo.0,
+            &["worktree", "add", "--detach", "checkout", "fixture"],
+        )?;
+        let dir = repo.0.join("checkout");
+        if staged {
+            run_git(&dir, &["update-ref", "HEAD", "HEAD^"])?;
+        }
+        Ok(dir)
+    }
+
     #[test]
     fn task_diff_combines_commits_index_worktree_and_untracked() -> Result<()> {
         let repo = TempRepo::new()?;
-        let dir = &repo.0;
-        run_git(dir, &["config", "user.name", "Test"])?;
-        run_git(dir, &["config", "user.email", "test@example.invalid"])?;
-        fs::write(dir.join("tracked"), "old\n")?;
-        run_git(dir, &["add", "."])?;
-        run_git(dir, &["commit", "--no-gpg-sign", "-m", "base"])?;
-        let base = run_git(dir, &["rev-parse", "HEAD"])?;
-        fs::write(dir.join("committed"), "committed change\n")?;
-        run_git(dir, &["add", "."])?;
-        run_git(dir, &["commit", "--no-gpg-sign", "-m", "change"])?;
-        fs::write(dir.join("staged"), "index change\n")?;
-        run_git(dir, &["add", "."])?;
+        let dir = &checkout(
+            &repo,
+            &[
+                "M 100644 inline tracked\ndata 4\nold\n",
+                "M 100644 inline committed\ndata 17\ncommitted change\n",
+                "M 100644 inline staged\ndata 13\nindex change\n",
+            ],
+            true,
+        )?;
+        let base = run_git(dir, &["rev-parse", "HEAD^"])?;
         fs::write(dir.join("tracked"), "new\n")?;
         fs::write(dir.join("new file"), "untracked\n")?;
 
@@ -287,7 +617,7 @@ mod tests {
         let view = task_diff(dir, Some(&base))?;
         assert_eq!(GIT_CALLS.get(), 3);
         GIT_CALLS.set(0);
-        let stat = task_diff_view(dir, Some(&base), true)?;
+        let stat = task_diff_stat(dir, Some(&base))?;
         assert_eq!(GIT_CALLS.get(), 2);
         assert_eq!(stat.summary, view.summary);
         assert_eq!(stat.stat_text, view.stat_text);
@@ -314,6 +644,44 @@ mod tests {
             assert!(view.diff_text.lines().any(|l| l == line));
         }
         assert_eq!(view.untracked, [PathBuf::from("new file")]);
+        let options = DiffOptions {
+            include_untracked: true,
+            ..Default::default()
+        };
+        let full = task_diff_with_options(dir, Some(&base), options.clone())?;
+        let stat = task_diff_with_options(
+            dir,
+            Some(&base),
+            DiffOptions {
+                stat_only: true,
+                ..options
+            },
+        )?;
+        assert_eq!(
+            full.summary,
+            DiffSummary {
+                files_changed: 4,
+                insertions: 4,
+                deletions: 1
+            }
+        );
+        assert_eq!(stat.summary, full.summary);
+        assert_eq!(stat.stat_text, full.stat_text);
+        assert!(full.diff_text.starts_with(&view.diff_text));
+        assert!(full.diff_text.ends_with("+untracked\n"));
+        assert!(stat.diff_text.is_empty() && stat.untracked.is_empty());
+        let filtered = task_diff_with_options(
+            dir,
+            Some(&base),
+            DiffOptions {
+                include_untracked: true,
+                excluded_paths: &["staged".into(), "new file".into()],
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(filtered.summary.files_changed, 2);
+        assert!(!filtered.diff_text.contains("index change"));
+        assert!(!filtered.diff_text.contains("+untracked"));
         // Without a revision, git diff compares against the index.
         assert_eq!(diff_summary(dir)?.files_changed, 1);
         let head = task_diff(dir, None)?;
@@ -325,6 +693,96 @@ mod tests {
         assert_eq!(large.summary, task_diff_view(dir, None, true)?.summary);
         assert!(large.diff_text.len() <= 256 * 1024);
         assert!(large.diff_text.contains("truncated"));
+        Ok(())
+    }
+
+    #[test]
+    fn untracked_text_handles_empty_unicode_modes_and_missing_newlines() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let dir = &checkout(&repo, &["deleteall"], false)?;
+        fs::write(dir.join("empty"), "")?;
+        fs::write(dir.join("-你好 file"), "第一行\n第二行")?;
+        let view = task_diff_with_options(
+            dir,
+            None,
+            DiffOptions {
+                include_untracked: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(view.summary.files_changed, 2);
+        assert_eq!(view.summary.insertions, 2);
+        assert_eq!(
+            view.diff_text,
+            concat!(
+                "diff --git a/-你好 file b/-你好 file\nnew file mode 100644\n",
+                "--- /dev/null\n+++ b/-你好 file\n@@ -0,0 +1,2 @@\n",
+                "+第一行\n+第二行\n\\ No newline at end of file\n",
+                "diff --git a/empty b/empty\nnew file mode 100644\n"
+            )
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = Path::new("a\"b\tc");
+            fs::write(dir.join(path), "script\n")?;
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755))?;
+            let mut patch = String::new();
+            preview(dir, path)?.write_patch(path, &mut patch)?;
+            assert!(patch.starts_with(
+                "diff --git \"a/a\\\"b\\tc\" \"b/a\\\"b\\tc\"\nnew file mode 100755\n"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_rejects_unsafe_components_and_never_reads_links() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let root = repo.0.join("root");
+        fs::create_dir(&root)?;
+        let outside = repo.0.join("outside");
+        fs::write(&outside, "not for display")?;
+        assert!(preview(&root, &outside).is_err());
+        assert!(preview(&root, &Path::new("..").join("outside")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link"))?;
+            std::os::unix::fs::symlink(&repo.0, root.join("dir"))?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            if let Err(error) = symlink_file(&outside, root.join("link")) {
+                if error.raw_os_error() == Some(1314) {
+                    eprintln!("Skipping link assertions: Windows symlink privilege unavailable");
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+            symlink_dir(&repo.0, root.join("dir"))?;
+        }
+        assert!(matches!(
+            preview(&root, Path::new("link"))?,
+            Preview::Symlink
+        ));
+        assert!(preview(&root, &Path::new("dir").join("outside")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_distinguishes_incomplete_utf8_from_binary() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let path = Path::new("sample");
+        fs::write(repo.0.join(path), [0xff, 0xfe])?;
+        assert!(matches!(preview(&repo.0, path)?, Preview::Binary(2)));
+        fs::write(repo.0.join(path), [0xe7, 0x95])?;
+        assert!(matches!(preview(&repo.0, path)?, Preview::Binary(2)));
+        fs::write(repo.0.join(path), "界".repeat(22000))?;
+        assert!(
+            matches!(preview(&repo.0, path)?, Preview::Text { truncated: true, text, .. }
+            if text.len() == SINGLE_FILE_LIMIT - 1 && text.ends_with('界'))
+        );
         Ok(())
     }
 
@@ -378,24 +836,17 @@ mod tests {
     fn committed_paths_keep_literal_bytes_and_legacy_scans_ignore_commits() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let repo = TempRepo::new()?;
-        run_git(&repo.0, &["config", "user.name", "Test"])?;
-        run_git(&repo.0, &["config", "user.email", "test@example.invalid"])?;
-        run_git(
-            &repo.0,
-            &["commit", "--no-gpg-sign", "--allow-empty", "-m", "base"],
+        let dir = &checkout(
+            &repo,
+            &["deleteall", "M 100644 inline \"z\\n\\377\"\ndata 4\ndata"],
+            false,
         )?;
-        let base = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+        let base = run_git(dir, &["rev-parse", "HEAD^"])?;
         let name = PathBuf::from(std::ffi::OsStr::from_bytes(b"z\n\xff"));
-        fs::write(repo.0.join(&name), "data")?;
-        run_git(&repo.0, &["add", "."])?;
-        run_git(
-            &repo.0,
-            &["commit", "--no-gpg-sign", "-m", "add literal path"],
-        )?;
-        fs::write(repo.0.join("a"), "new")?;
-        assert_eq!(changed_files_since(&repo.0, None)?, [PathBuf::from("a")]);
+        fs::write(dir.join("a"), "new")?;
+        assert_eq!(changed_files_since(dir, None)?, [PathBuf::from("a")]);
         assert_eq!(
-            changed_files_since(&repo.0, Some(&base))?,
+            changed_files_since(dir, Some(&base))?,
             [PathBuf::from("a"), name]
         );
         Ok(())
@@ -404,31 +855,23 @@ mod tests {
     #[test]
     fn rename_uses_literal_destination() -> Result<()> {
         let repo = TempRepo::new()?;
-        fs::write(repo.0.join("old"), "content")?;
-        run_git(&repo.0, &["add", "old"])?;
-        run_git(
-            &repo.0,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "commit",
-                "--no-gpg-sign",
-                "-m",
-                "initial",
-            ],
-        )?;
         #[cfg(unix)]
         let dest = "new -> \"name\"";
         #[cfg(not(unix))]
         let dest = "new name";
-        run_git(&repo.0, &["mv", "old", dest])?;
-        assert_eq!(changed_files_since(&repo.0, None)?, [PathBuf::from(dest)]);
-        let base = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+        let dir = &checkout(
+            &repo,
+            &[
+                "M 100644 inline old\ndata 7\ncontent",
+                &format!("R old {dest:?}"),
+            ],
+            true,
+        )?;
+        assert_eq!(changed_files_since(dir, None)?, [PathBuf::from(dest)]);
+        let base = run_git(dir, &["rev-parse", "HEAD"])?;
         GIT_CALLS.set(0);
         assert_eq!(
-            changed_files_since(&repo.0, Some(&base))?,
+            changed_files_since(dir, Some(&base))?,
             [PathBuf::from(dest)]
         );
         assert_eq!(GIT_CALLS.get(), 1);

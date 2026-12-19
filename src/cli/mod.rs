@@ -152,6 +152,9 @@ pub(crate) enum Commands {
         /// Omit the patch and show only statistics and untracked paths.
         #[arg(long)]
         stat: bool,
+        /// Include untracked files in statistics and preview up to 64 KiB per text file.
+        #[arg(long)]
+        include_untracked: bool,
     },
     /// Write saved task terminal output to stdout.
     Logs {
@@ -299,7 +302,11 @@ pub fn run_cli() -> Result<()> {
             }
         }
         Commands::List { json, fast } => inspect::list(json, fast)?,
-        Commands::Diff { id, stat } => inspect::diff(&id, stat)?,
+        Commands::Diff {
+            id,
+            stat,
+            include_untracked,
+        } => inspect::diff(&id, stat, include_untracked)?,
         Commands::Logs {
             id,
             tail,
