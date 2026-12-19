@@ -81,6 +81,8 @@ fn conflict_radar_detects_overlapping_edits_and_updates_ui_state() -> Result<()>
             worktree_exists: true,
             record: WorktreeRecord {
                 last_exit_code: None,
+                race: false,
+                verify_fingerprint: None,
                 last_verify: None,
                 hydrated_symlinks: vec!["linked".into()],
                 killed: false,

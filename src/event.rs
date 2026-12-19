@@ -9,6 +9,7 @@ pub type TaskId = String;
 pub enum VerifyOutcome {
     Pending,
     Running,
+    Stale,
     Passed { summary: String },
     Failed { exit_code: i32, output: String },
 }

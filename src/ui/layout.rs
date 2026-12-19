@@ -66,6 +66,7 @@ fn task_item(task: &ManagedTask) -> ListItem<'_> {
         }
     };
     let verify = match &task.verify {
+        Some(VerifyOutcome::Stale) => "[STALE] ".yellow(),
         Some(VerifyOutcome::Passed { .. }) => "[PASS] ".green(),
         Some(VerifyOutcome::Failed { .. }) => "[FAIL] ".red(),
         Some(VerifyOutcome::Running | VerifyOutcome::Pending) => "[VER] ".yellow(),
@@ -157,6 +158,7 @@ fn terminal(frame: &mut Frame, area: Rect, state: &AppState, tasks: &[ManagedTas
             VerifyOutcome::Failed { exit_code, .. } => {
                 format!(" Verify FAILED (exit {exit_code}) · press v for log ").red()
             }
+            VerifyOutcome::Stale => format!(" STALE - run cage verify {} ", task.id).yellow(),
             VerifyOutcome::Passed { summary } => format!(" Verify PASSED: {summary} ").green(),
             VerifyOutcome::Running | VerifyOutcome::Pending => " Verifying... ".yellow(),
         });
@@ -272,6 +274,10 @@ fn verify_log(frame: &mut Frame, state: &mut AppState, tasks: &[ManagedTask]) {
         return;
     };
     let (title, body) = match outcome {
+        VerifyOutcome::Stale => (
+            " Stale ".yellow(),
+            "No matching worktree snapshot. Run cage verify <id> before accepting.",
+        ),
         VerifyOutcome::Passed { summary } => (" Passed ".green(), summary.as_str()),
         VerifyOutcome::Failed { exit_code, output } => (
             format!(" Failed (exit {exit_code}) ").red(),

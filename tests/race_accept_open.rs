@@ -361,6 +361,7 @@ args = ["-c", 'printf "%s" "{prompt}" > "$CAGE_TASK_ID"']
         "--no-sandbox",
         "--unsafe-auto-approve",
     ])?;
+    assert!(repo.cage(&["verify", "env-local-1"])?.contains("PASS"));
     for id in ["env-local-1", "env-local-2"] {
         assert!(
             table

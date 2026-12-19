@@ -36,6 +36,10 @@ pub struct WorktreeRecord {
     #[serde(default)]
     pub last_verify: Option<VerifyOutcome>,
     #[serde(default)]
+    pub verify_fingerprint: Option<String>,
+    #[serde(default)]
+    pub race: bool,
+    #[serde(default)]
     pub killed: bool,
     #[serde(default)]
     pub has_run: bool,
@@ -74,9 +78,20 @@ pub fn format_duration_ms(ms: u64) -> String {
 }
 
 impl WorktreeRecord {
+    // Check when displaying or accepting a result. Old PASS records have no evidence.
+    pub fn refresh_verification(&mut self) {
+        if matches!(self.last_verify, Some(VerifyOutcome::Passed { .. }))
+            && !self.verify_fingerprint.as_ref().is_some_and(|saved| {
+                super::verification_fingerprint(self).is_ok_and(|current| current == *saved)
+            })
+        {
+            self.last_verify = Some(VerifyOutcome::Stale);
+        }
+    }
+
     pub fn duration_ms(&self, active: bool, now_ms: u64) -> Option<u64> {
         let start = self.started_at_ms?;
-        let end = if active { now_ms } else { self.finished_at_ms? };
+        let end = self.finished_at_ms.or_else(|| active.then_some(now_ms))?;
         Some(end.saturating_sub(start))
     }
 }
@@ -216,16 +231,27 @@ pub fn record_task_error(ctx: &RepoContext, id: &str, message: &str) -> Result<(
         record.last_error = Some(sanitized);
         record.finished_at_ms = Some(now_unix_ms());
         if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
+            record.verify_fingerprint = None;
             record.last_verify = None;
         }
     })
 }
 
 pub fn record_task_verify(ctx: &RepoContext, id: &str, outcome: VerifyOutcome) -> Result<()> {
+    record_verification_result(ctx, id, outcome, None)
+}
+
+pub(crate) fn record_verification_result(
+    ctx: &RepoContext,
+    id: &str,
+    outcome: VerifyOutcome,
+    fingerprint: Option<String>,
+) -> Result<()> {
     update_record(ctx, id, |record| {
         if !matches!(outcome, VerifyOutcome::Running | VerifyOutcome::Pending) {
             record.finished_at_ms = Some(now_unix_ms());
         }
+        record.verify_fingerprint = fingerprint;
         record.last_verify = Some(outcome);
     })
 }
@@ -237,11 +263,24 @@ pub fn mark_task_started(
     verify_cmd: Option<String>,
     verify_timeout_secs: Option<u64>,
 ) -> Result<()> {
+    mark_run_started(ctx, id, agent, verify_cmd, verify_timeout_secs, false)
+}
+
+pub(crate) fn mark_run_started(
+    ctx: &RepoContext,
+    id: &str,
+    agent: String,
+    verify_cmd: Option<String>,
+    verify_timeout_secs: Option<u64>,
+    race: bool,
+) -> Result<()> {
     update_record(ctx, id, |record| {
         record.agent = Some(agent);
+        record.race = race;
         record.has_run = true;
         record.killed = false;
         record.last_exit_code = None;
+        record.verify_fingerprint = None;
         record.last_verify = None;
         record.last_error = None;
         record.verify_cmd = verify_cmd;
@@ -260,6 +299,7 @@ pub fn record_task_running_exit(
     update_record(ctx, id, |record| {
         record.killed = false;
         record.last_exit_code = Some(exit_code);
+        record.verify_fingerprint = None;
         record.last_verify = verify_running.then_some(VerifyOutcome::Running);
         if !verify_running {
             record.finished_at_ms = Some(now_unix_ms());
@@ -270,6 +310,7 @@ pub fn record_task_running_exit(
 pub fn record_task_killed(ctx: &RepoContext, id: &str) -> Result<()> {
     update_record(ctx, id, |record| {
         record.killed = true;
+        record.verify_fingerprint = None;
         record.last_verify = None;
         record.last_error = None;
         record.finished_at_ms = Some(now_unix_ms());

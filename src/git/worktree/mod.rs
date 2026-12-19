@@ -1,8 +1,11 @@
 mod accept;
+mod fingerprint;
+pub use fingerprint::verification_fingerprint;
 mod locks;
 mod logs;
 mod store;
 
+pub(crate) use accept::accept_with_policy;
 pub use accept::{accept_worktree, AcceptReport};
 use locks::cleanup_control_files;
 pub(crate) use locks::{
@@ -20,6 +23,7 @@ pub use store::{
     record_task_error, record_task_killed, record_task_running_exit, record_task_verify,
     save_metadata, WorktreeMetadata, WorktreeRecord,
 };
+pub(crate) use store::{mark_run_started, record_verification_result};
 use store::{metadata_files, metadata_path};
 
 use super::{

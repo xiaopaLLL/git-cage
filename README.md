@@ -192,8 +192,23 @@ Use `cage --version` (`-V`), `cage help <command>`, or `cage <command> --help` (
 | `diff <id>` | `--stat` | Show changes since the task's base commit. Use `--stat` for just statistics and untracked paths. |
 | `logs <id>` | `--tail <LINES>`, `-f, --follow` | Print saved terminal output (optionally last `N` lines), or follow a running task's log until it finishes. |
 | `open <id>` | `--with <editor>` | Launch the specified editor or auto-detect `cursor`, `code`, then `zed`. |
-| `accept <id>` | `--squash`, `--keep`, `--prune-others` | Merge into the current branch (`--squash` creates a single commit). Serialized with `.cage/accept.lock`. |
+| `verify <id>` or `verify --all` | `--cmd <cmd>`, `--verify-timeout <seconds>`, `--unsafe-verify` | Run checks in existing task worktrees without launching agents. |
+| `accept <id>` | `--squash`, `--keep`, `--prune-others`, `--allow-failed` | Merge into the current branch after checking the task result and local file conflicts. |
 | `clean` | `--id <id>`, `--force` | Clean one task by ID, or all tasks when omitted. |
+
+### Recheck a task before merging
+
+```bash
+cage verify ttl-codex --cmd "cargo test" --verify-timeout 600
+cage verify ttl-codex
+cage accept ttl-codex --squash
+```
+
+The command and timeout default to the saved task settings, then the repository configuration. Overrides are saved for future checks and resumes. The usual verification sandbox applies. `--unsafe-verify` affects only this invocation. Use `cage stop <id>` to cancel a check. `cage verify --all` checks tasks sequentially and exits nonzero if any task is busy, lacks a command or fails, or if no tasks exist. Manual verification preserves the agent's exit status, errors and timing.
+
+Both automatic and manual checks compare the task branch, HEAD, index, modified files and non-ignored untracked files before and after a successful check. Hydrated paths are excluded. Keep generated artifacts in ignored directories. Changes during verification invalidate the result. Subsequent edits and older passes without a matching snapshot show `STALE` in `list`, JSON and the dashboard. Run `cage verify <id>` again. The snapshot covers the task worktree only. A later merge can include changes from the target branch.
+
+`accept` rechecks under the task lease. Failed checks, worker errors, stopped tasks and unsuccessful agent exits require explicit CLI approval with `--allow-failed`. This flag cannot override active tasks, stale or pending checks, or local file conflicts. Tasks without configured checks can still be accepted after a successful run or manual `spawn`. Before either merge mode, Cage checks incoming paths for ignored files and file/directory collisions. If blocked, move the local files aside and inspect the task. A task snapshot commit may already exist and require a fresh check.
 
 ### Task IDs, multi-agent runs, and `-r` resume semantics
 

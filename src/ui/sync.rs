@@ -1,7 +1,7 @@
 //! Background cross-terminal task metadata synchronization.
 
 use crate::{
-    event::AppEvent,
+    event::{AppEvent, VerifyOutcome},
     git::{worktree, RepoContext},
     runner::TaskSnapshot,
 };
@@ -16,10 +16,34 @@ use std::{
 };
 
 pub fn load_task_snapshots(ctx: &RepoContext) -> Result<Vec<TaskSnapshot>> {
+    collect_snapshots(ctx, &[])
+}
+
+fn collect_snapshots(ctx: &RepoContext, recent: &[TaskSnapshot]) -> Result<Vec<TaskSnapshot>> {
     let mut snapshots = Vec::new();
-    for record in worktree::list_metadata(ctx)? {
+    for mut record in worktree::list_metadata(ctx)? {
         let active = worktree::is_task_active(ctx, &record.id)?;
         let worktree_exists = record.path.is_dir();
+        if matches!(record.last_verify, Some(VerifyOutcome::Passed { .. })) {
+            // Avoid streaming every modified file on each metadata poll. A new
+            // result invalidates the cached verdict, and accept always rechecks.
+            let cached = recent.iter().find(|prev| {
+                prev.record.id == record.id
+                    && prev.worktree_exists == worktree_exists
+                    && prev.record.verify_fingerprint == record.verify_fingerprint
+                    && matches!(
+                        prev.record.last_verify,
+                        Some(VerifyOutcome::Passed { .. } | VerifyOutcome::Stale)
+                    )
+            });
+            if let Some(prev) = cached {
+                if prev.record.last_verify == Some(VerifyOutcome::Stale) {
+                    record.last_verify = Some(VerifyOutcome::Stale);
+                }
+            } else {
+                record.refresh_verification();
+            }
+        }
         snapshots.push(TaskSnapshot {
             record,
             active,
@@ -45,8 +69,18 @@ impl TaskSync {
             .name("task-sync".into())
             .spawn(move || {
                 let mut last: Option<Arc<[TaskSnapshot]>> = None;
+                let mut refresh_at = Instant::now();
                 while !stopped.load(Ordering::Acquire) {
-                    if let Ok(current) = load_task_snapshots(&ctx) {
+                    let refresh = Instant::now() >= refresh_at;
+                    let recent = if refresh {
+                        &[][..]
+                    } else {
+                        last.as_deref().unwrap_or_default()
+                    };
+                    if let Ok(current) = collect_snapshots(&ctx, recent) {
+                        if refresh {
+                            refresh_at = Instant::now() + Duration::from_secs(2);
+                        }
                         if last.as_deref() != Some(current.as_slice()) {
                             let current: Arc<[TaskSnapshot]> = current.into();
                             *shared.lock().unwrap_or_else(|e| e.into_inner()) =

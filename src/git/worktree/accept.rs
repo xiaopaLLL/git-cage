@@ -1,8 +1,11 @@
+mod ignored;
+
 use super::{
     acquire_scope_leases, acquire_task_lease, cleanup_control_files, cleanup_scope,
     cleanup_task_tmp_dir, delete_branch, git_path, load_metadata, lock_accept, remove_checkout,
-    remove_scope, remove_task_files, resolve_task_branch, sanitize_id, TaskLease,
+    remove_scope, remove_task_files, resolve_task_branch, sanitize_id, TaskLease, WorktreeRecord,
 };
+use crate::event::VerifyOutcome;
 use crate::git::{
     attached_branch, current_branch, diff::status_porcelain, git_output, resolve_git_dir, run_git,
     RepoContext,
@@ -37,12 +40,55 @@ fn check_branch(root: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_result(record: &mut WorktreeRecord, allow_failed: bool) -> Result<()> {
+    record.refresh_verification();
+    let id = &record.id;
+    let agent_failed = record.killed
+        || record.last_error.is_some()
+        || record.last_exit_code.is_some_and(|code| code != 0)
+        || (record.has_run && record.last_exit_code.is_none());
+    if agent_failed && !allow_failed {
+        let reason = if record.killed {
+            "was stopped".into()
+        } else if record.last_error.is_some() {
+            "reported a worker error".into()
+        } else if let Some(code) = record.last_exit_code {
+            format!("exited with code {code}")
+        } else {
+            "did not report an exit code".into()
+        };
+        bail!("Task '{id}' {reason}. Review the changes before using --allow-failed");
+    }
+    match record.last_verify {
+        Some(VerifyOutcome::Stale) =>
+            bail!("Verification is STALE. Run cage verify {id} before accepting"),
+        Some(VerifyOutcome::Running | VerifyOutcome::Pending) =>
+            bail!("Verification did not finish. Run cage verify {id} before accepting"),
+        None if record.verify_cmd.is_some() && !agent_failed =>
+            bail!("Missing verification result. Run cage verify {id} before accepting"),
+        Some(VerifyOutcome::Failed { exit_code, .. }) if !allow_failed =>
+            bail!("Verification failed (exit {exit_code}). Run cage verify {id} or explicitly accept with --allow-failed"),
+        _ => Ok(()),
+    }
+}
+
 pub fn accept_worktree(
     ctx: &RepoContext,
     id: &str,
     squash: bool,
     keep: bool,
     prune_others: bool,
+) -> Result<AcceptReport> {
+    accept_with_policy(ctx, id, squash, keep, prune_others, false)
+}
+
+pub(crate) fn accept_with_policy(
+    ctx: &RepoContext,
+    id: &str,
+    squash: bool,
+    keep: bool,
+    prune_others: bool,
+    allow_failed: bool,
 ) -> Result<AcceptReport> {
     let id = sanitize_id(id);
     let record = load_metadata(ctx, &id)?;
@@ -62,9 +108,12 @@ pub fn accept_worktree(
     };
     let root = &ctx.repo_root;
     let target_branch = attached_branch(root)?;
-    let record = load_metadata(ctx, &id)?;
+    let mut record = load_metadata(ctx, &id)?;
     let branch = resolve_task_branch(ctx, &id, record.as_ref())?;
     check_branch(root, &branch)?;
+    if let Some(meta) = &mut record {
+        check_result(meta, allow_failed)?;
+    }
     let fallback = ctx.worktrees_dir.join(&id);
     let path = record.as_ref().map_or(&fallback, |meta| &meta.path);
     ensure!(
@@ -93,6 +142,9 @@ pub fn accept_worktree(
         };
     }
 
+    // Git's three-way merge may overwrite ignored paths even with --no-overwrite-ignore.
+    // Refuse before touching the main checkout or entering the rollback path.
+    ignored::check(root, &branch)?;
     if squash {
         let git_dir = resolve_git_dir(root, "--git-dir")?;
         if let Err(error) = squash_merge(root, &branch, &id) {
@@ -100,7 +152,10 @@ pub fn accept_worktree(
                 .with_context(|| format!("Squash failed ({error:#}) and rollback failed"))?;
             return Err(error.context("Squash merge aborted. Restored the main checkout"));
         }
-    } else if let Err(error) = git_output(root, &["merge", "--no-edit", &branch]) {
+    } else if let Err(error) = git_output(
+        root,
+        &["merge", "--no-edit", "--no-overwrite-ignore", &branch],
+    ) {
         rollback_merge(root)
             .with_context(|| format!("Merge failed ({error:#}) and rollback failed"))?;
         return Err(
@@ -214,10 +269,11 @@ fn snapshot(
     let mut changes = status_porcelain(path)?;
     changes.retain(|entry| !hydrated(&entry.path));
     check_sensitive_paths(path, base, changes.iter().map(|entry| entry.path.as_path()))?;
-    // Staged deletions are already absent from the index and cannot be added again.
+    // Restaging clean index entries can reject deletions or a force-added
+    // file under an ignored directory. Only add actual working tree changes.
     let to_add = changes
         .iter()
-        .filter(|entry| entry.code != "D ")
+        .filter(|entry| !entry.code.ends_with(' '))
         .map(|entry| git_path(&entry.path))
         .collect::<Result<Vec<_>>>()?;
     if !to_add.is_empty() {
@@ -252,7 +308,10 @@ fn snapshot(
 }
 
 fn squash_merge(root: &Path, branch: &str, id: &str) -> Result<()> {
-    git_output(root, &["merge", "--squash", branch])?;
+    git_output(
+        root,
+        &["merge", "--squash", "--no-overwrite-ignore", branch],
+    )?;
     ensure!(
         !staged_paths(root)?.is_empty(),
         "No changes to merge from {branch}"

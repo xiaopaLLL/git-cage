@@ -67,7 +67,9 @@ pub(in crate::cli) fn dashboard(
             task_id,
             squash,
             prune_others,
-        } => accept_task(ctx, &task_id, squash, false, prune_others).map(ActionOutcome::Exit),
+        } => {
+            accept_task(ctx, &task_id, squash, false, prune_others, false).map(ActionOutcome::Exit)
+        }
     };
     config.sandbox.disable |= ui_options.no_sandbox;
     if let Some(message) =

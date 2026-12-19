@@ -134,6 +134,8 @@ pub(super) fn create_task_record(
             task,
             hydrated_symlinks: report.symlinked.clone(),
             last_exit_code: None,
+            race: false,
+            verify_fingerprint: None,
             last_verify: None,
             killed: false,
             has_run: false,
@@ -172,7 +174,7 @@ pub(in crate::cli) fn spawn(
     Ok((record.task, report, lease))
 }
 
-pub(super) fn resolve_verify_extra_rw_paths(
+pub(in crate::cli) fn resolve_verify_extra_rw_paths(
     ctx: &RepoContext,
     config: &CageConfig,
 ) -> Result<Vec<PathBuf>> {
@@ -199,11 +201,6 @@ pub(super) fn sandbox_policy(
     command: &CommandSpec,
     disabled: bool,
 ) -> Result<SandboxPolicy> {
-    let git_dir = git::run_git(&task.path, &["rev-parse", "--absolute-git-dir"])?;
-    let worktree_id = Path::new(&git_dir)
-        .file_name()
-        .and_then(|id| id.to_str())
-        .context("Resolving Git worktree id")?;
     let mut extra_rw_paths: Vec<_> = config
         .sandbox
         .extra_rw_paths
@@ -213,8 +210,24 @@ pub(super) fn sandbox_policy(
     for dir in &command.rw_config_dirs {
         extra_rw_paths.push(sandbox::resolve_config_rw_dir(dir)?);
     }
+    let policy = worktree_policy(ctx, task, disabled, extra_rw_paths)?;
+    sandbox::prepare_sandbox_paths(&policy, &command.rw_config_dirs)?;
+    Ok(policy)
+}
+
+pub(in crate::cli) fn worktree_policy(
+    ctx: &RepoContext,
+    task: &WorktreeMetadata,
+    disabled: bool,
+    extra_rw_paths: Vec<PathBuf>,
+) -> Result<SandboxPolicy> {
+    let git_dir = git::run_git(&task.path, &["rev-parse", "--absolute-git-dir"])?;
+    let worktree_id = Path::new(&git_dir)
+        .file_name()
+        .and_then(|id| id.to_str())
+        .context("Resolving Git worktree id")?;
     let tmp_dir = Some(worktree::ensure_task_tmp_dir(ctx, &task.id)?);
-    let policy = SandboxPolicy {
+    Ok(SandboxPolicy {
         worktree_path: task.path.clone(),
         repo_root: ctx.repo_root.clone(),
         git_common_dir: ctx.git_common_dir.clone(),
@@ -223,9 +236,7 @@ pub(super) fn sandbox_policy(
         tmp_dir,
         extra_rw_paths,
         disabled,
-    };
-    sandbox::prepare_sandbox_paths(&policy, &command.rw_config_dirs)?;
-    Ok(policy)
+    })
 }
 
 #[cfg(test)]

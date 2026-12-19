@@ -87,8 +87,9 @@ pub(super) fn wait_for_tasks(ctx: &RepoContext, launched: &mut [LaunchedTask]) -
 }
 
 fn report_single(ctx: &RepoContext, id: &str) -> Result<()> {
-    let record = worktree::load_metadata(ctx, id)?
+    let mut record = worktree::load_metadata(ctx, id)?
         .with_context(|| format!("Missing metadata for task '{id}'"))?;
+    record.refresh_verification();
     if record.killed {
         bail!("Task {id} was stopped (killed)");
     }
@@ -107,6 +108,9 @@ fn report_single(ctx: &RepoContext, id: &str) -> Result<()> {
                 eprintln!("{output}");
                 bail!("Verify failed with exit code {exit_code}");
             }
+            Some(VerifyOutcome::Stale) => {
+                bail!("Verification is STALE. Check worktree changes and run cage verify {id}")
+            }
             _ => bail!("Verification did not finish"),
         }
     }
@@ -121,8 +125,9 @@ fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
     );
     let mut succeeded = false;
     for task in launched {
-        let record = worktree::load_metadata(ctx, &task.id)?
+        let mut record = worktree::load_metadata(ctx, &task.id)?
             .with_context(|| format!("Missing metadata for task '{}'", task.id))?;
+        record.refresh_verification();
         let status = if record.killed {
             "Killed".to_owned()
         } else if record.last_error.is_some() {
@@ -135,6 +140,7 @@ fn report_summary(ctx: &RepoContext, launched: &[LaunchedTask]) -> Result<()> {
         let verdict = match &record.last_verify {
             Some(VerifyOutcome::Passed { .. }) => "PASS",
             Some(VerifyOutcome::Failed { .. }) => "FAIL",
+            Some(VerifyOutcome::Stale) => "STALE",
             _ => "-",
         };
         println!(
@@ -183,6 +189,8 @@ mod tests {
                 },
                 hydrated_symlinks: Vec::new(),
                 last_exit_code: None,
+                race: false,
+                verify_fingerprint: None,
                 last_verify: None,
                 killed: false,
                 has_run: true,

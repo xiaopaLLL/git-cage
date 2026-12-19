@@ -54,6 +54,7 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
     };
     let verify = match &record.last_verify {
         Some(VerifyOutcome::Passed { .. }) => "PASS".into(),
+        Some(VerifyOutcome::Stale) => "STALE".into(),
         Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
         Some(VerifyOutcome::Running) if !active => "INTERRUPTED".into(),
         Some(VerifyOutcome::Running) => "RUNNING".into(),
@@ -94,7 +95,10 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
 
 pub(super) fn list(json: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
-    let records = worktree::list_metadata(&ctx)?;
+    let mut records = worktree::list_metadata(&ctx)?;
+    for record in &mut records {
+        record.refresh_verification();
+    }
     let rows = records
         .iter()
         .map(|record| task_row(&ctx, record))
@@ -256,8 +260,9 @@ pub(super) fn accept_task(
     squash: bool,
     keep: bool,
     prune_others: bool,
+    allow_failed: bool,
 ) -> Result<String> {
-    let report = worktree::accept_worktree(ctx, id, squash, keep, prune_others)?;
+    let report = worktree::accept_with_policy(ctx, id, squash, keep, prune_others, allow_failed)?;
     Ok(format!(
         "Merged {} -> {} (squashed={}, auto-committed={}, cleaned={} tasks)",
         report.branch,

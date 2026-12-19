@@ -5,6 +5,18 @@ All notable changes to `git-cage` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-19
+
+### Added
+
+- Run `cage verify <id>` or `cage verify --all` to recheck existing tasks with saved commands, timeouts, task leases and verification sandbox settings.
+- CLI and dashboard show `STALE` when successful verification no longer matches the task checkout. Recheck legacy passes after upgrading.
+
+### Fixed
+
+- Check ignored file and directory collisions before merging or squashing into the main checkout.
+- Reject failed, stopped or incomplete tasks by default. Explicit `accept --allow-failed` can override a failed run or check. Stale checks require re-verification.
+
 ## [0.3.1] - 2026-12-19
 
 Cross-platform stability (especially Windows), deepened OS sandbox fencing, `O(N)` log compaction, Skill-friendly JSON/prompt/timing ergonomics, and one-line installers.
@@ -126,6 +138,7 @@ Initial open-source release of `git-cage` (`cage`) — a zero-config, Docker-fre
   - Cross-platform CI (Linux, macOS, Windows + MSRV Rust 1.89) and 4-target GitHub Release workflow with SHA-256 checksums.
   - Bilingual documentation (`README.md` / `README_ZH.md`) with live TUI demo assets.
 
+[0.3.2]: https://github.com/xiaopaLLL/git-cage/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/xiaopaLLL/git-cage/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/xiaopaLLL/git-cage/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xiaopaLLL/git-cage/compare/v0.1.0...v0.2.0

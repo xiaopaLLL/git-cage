@@ -53,6 +53,8 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
             },
             hydrated_symlinks: vec![],
             last_exit_code: Some(0),
+            race: false,
+            verify_fingerprint: None,
             last_verify: Some(outcome.clone()),
             killed: false,
             has_run: true,
@@ -162,6 +164,19 @@ fn dashboard_renders_tasks_and_parsed_output() -> Result<()> {
     assert_eq!(manager.tasks()[1].status, TaskStatus::Idle);
     assert_eq!(terminal.backend().buffer()[(3, 4)].fg, Color::Gray);
     assert!(!screen.contains("OK idle"));
+    manager.get_mut("live").unwrap().verify = Some(VerifyOutcome::Stale);
+    terminal.draw(|frame| render(frame, &mut state, manager.tasks()))?;
+    let stale: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        stale.contains("[STALE]") && stale.contains("cage verify live"),
+        "{stale}"
+    );
     state.selected = 1;
     state.modal = ModalState::ConfirmStop {
         task_id: "idle".into(),

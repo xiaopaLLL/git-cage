@@ -2,7 +2,7 @@
 
 use crate::{
     adapter::CommandSpec,
-    event::TaskId,
+    event::{TaskId, VerifyOutcome},
     git::{self, worktree},
     observer::verifier::{run_until_cancelled_sandboxed, DEFAULT_VERIFY_TIMEOUT},
     runner::{guard::spawn_sandboxed_worker, pty_worker::PtySpawnConfig},
@@ -359,7 +359,7 @@ fn run_worker_inner(
     result
 }
 
-fn push_tmp_env(env: &mut Vec<(String, String)>, tmp_dir: Option<&Path>) {
+pub(crate) fn push_tmp_env(env: &mut Vec<(String, String)>, tmp_dir: Option<&Path>) {
     let Some(tmp) = tmp_dir else {
         return;
     };
@@ -386,13 +386,18 @@ fn run_job(
         record.id == *id && record.path == job.policy.worktree_path,
         "Mismatched worker metadata"
     );
+    let race = job
+        .extra_env
+        .iter()
+        .any(|(key, _)| key == "CAGE_RACE_AGENT");
     let acknowledge_start = |verify_cmd| -> Result<()> {
-        worktree::mark_task_started(
+        worktree::mark_run_started(
             ctx,
             id,
             job.agent_label,
             verify_cmd,
             job.verify_timeout_secs,
+            race,
         )?;
         write_handshake("OK\n");
         *handshake_ok = true;
@@ -468,34 +473,48 @@ fn run_job(
             disabled: job.policy.disabled || !job.verify_sandbox,
             ..job.policy
         };
-        verify_task(
-            ctx,
-            id,
+        let (outcome, fingerprint) = verify_task(
+            &record,
             verify_policy,
             &command,
             &verify_env,
             timeout,
             cancelled,
-        )?;
+        )
+        .unwrap_or_else(verification_error);
+        if !cancelled() {
+            worktree::record_verification_result(ctx, id, outcome, fingerprint)?;
+        }
     }
     Ok(())
 }
 
-fn verify_task(
-    ctx: &git::RepoContext,
-    id: &str,
+pub(crate) fn verification_error(error: anyhow::Error) -> (VerifyOutcome, Option<String>) {
+    (
+        VerifyOutcome::Failed {
+            exit_code: -1,
+            output: format!("{error:#}"),
+        },
+        None,
+    )
+}
+
+pub(crate) fn verify_task(
+    record: &worktree::WorktreeRecord,
     mut policy: SandboxPolicy,
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<(VerifyOutcome, Option<String>)> {
     if !policy.disabled {
         policy
             .extra_rw_paths
             .extend(default_verify_cache_dirs(&policy));
         prepare_sandbox_paths(&policy, &[]).context("Preparing verification sandbox")?;
     }
+    let before = worktree::verification_fingerprint(record)
+        .context("Capturing worktree before verification")?;
     let driver = create_driver(policy.disabled);
     let outcome = run_until_cancelled_sandboxed(
         &policy.worktree_path,
@@ -505,10 +524,16 @@ fn verify_task(
         cancelled,
         Some((driver.as_ref(), &policy)),
     );
-    if !cancelled() {
-        worktree::record_task_verify(ctx, id, outcome)?;
+    if cancelled() || !matches!(outcome, VerifyOutcome::Passed { .. }) {
+        return Ok((outcome, None));
     }
-    Ok(())
+    // A successful command may itself change files that accept would snapshot.
+    let after = worktree::verification_fingerprint(record)
+        .context("Checking worktree after verification")?;
+    if before != after {
+        return Ok((VerifyOutcome::Stale, None));
+    }
+    Ok((outcome, Some(before)))
 }
 
 #[cfg(test)]

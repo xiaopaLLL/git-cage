@@ -413,7 +413,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
             "EXITED(0)",
             "cage/demo/work",
             &task.port.to_string(),
-            "PASS",
+            "STALE",
             "-",
             "2"
         ]
@@ -427,7 +427,7 @@ fn inspect_saved_task_reports_changes_and_preserves_log_line_endings() -> Result
     assert_eq!(rows[0]["branch"], "cage/demo/work");
     assert_eq!(rows[0]["port"], task.port);
     assert_eq!(rows[0]["path"], serde_json::json!(task.path));
-    assert_eq!(rows[0]["verify"], "PASS");
+    assert_eq!(rows[0]["verify"], "STALE");
     assert_eq!(rows[0]["changes"], 2);
     assert!(rows[0]["last_error"].is_null());
     assert!(rows[0]["started_at_ms"].is_null());

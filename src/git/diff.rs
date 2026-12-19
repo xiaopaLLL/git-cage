@@ -127,7 +127,7 @@ pub fn status_porcelain(worktree_dir: &Path) -> Result<Vec<StatusEntry>> {
     Ok(entries)
 }
 
-fn literal_path(bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn literal_path(bytes: &[u8]) -> Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

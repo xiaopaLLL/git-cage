@@ -4,11 +4,8 @@ mod stop;
 mod wait;
 
 pub(super) use dashboard::{dashboard, UiLaunchOptions};
-pub(super) use prepare::spawn;
-use prepare::{
-    allocate_task_ids, create_task_record, resolve_verify_extra_rw_paths, rollback_created,
-    sandbox_policy,
-};
+use prepare::{allocate_task_ids, create_task_record, rollback_created, sandbox_policy};
+pub(super) use prepare::{resolve_verify_extra_rw_paths, spawn, worktree_policy};
 use stop::stop_and_wait;
 pub(super) use stop::{stop_all, stop_task, StopOutcome};
 use wait::wait_for_tasks;
@@ -274,7 +271,7 @@ fn dispatch(
     }
     let resolved = resolve_agents(ctx, config, options, resolved_prompt.as_deref())?;
     let disabled = options.no_sandbox || config.sandbox.disable;
-    let verify = VerifyOptions::resolve(config, options.verify.clone(), options.verify_timeout);
+    let verify = VerifyOptions::resolve(config, options.verify.clone(), options.verify_timeout)?;
     let mut existing = worktree::existing_task_ids(ctx)?;
     let ids = allocate_task_ids(&mut existing, options.name.as_deref(), &options.agent)?;
     let base_commit = git::run_git(
@@ -445,7 +442,7 @@ fn dispatch_resume(
         config,
         request.verify.clone().or(record.verify_cmd),
         request.verify_timeout.or(record.verify_timeout_secs),
-    );
+    )?;
     record.task.agent = Some(resolved.agent_id);
     record.verify_cmd = verify.command;
     record.verify_timeout_secs = verify.timeout_secs;
@@ -488,15 +485,22 @@ fn adapter_auto_approve(
 }
 
 #[derive(Default)]
-struct VerifyOptions {
-    command: Option<String>,
-    timeout_secs: Option<u64>,
+pub(super) struct VerifyOptions {
+    pub(super) command: Option<String>,
+    pub(super) timeout_secs: Option<u64>,
 }
 
 impl VerifyOptions {
-    fn resolve(config: &CageConfig, command: Option<String>, seconds: Option<u64>) -> Self {
+    pub(super) fn resolve(
+        config: &CageConfig,
+        command: Option<String>,
+        seconds: Option<u64>,
+    ) -> Result<Self> {
         let configured = config.verify.as_ref();
         let command = command.or_else(|| configured.and_then(|v| v.command()).map(str::to_owned));
+        if command.as_deref().is_some_and(|cmd| cmd.trim().is_empty()) {
+            bail!("Verification command must not be empty");
+        }
         let timeout_secs = seconds.or_else(|| {
             command.as_ref().map(|_| {
                 configured
@@ -505,10 +509,10 @@ impl VerifyOptions {
                     .as_secs()
             })
         });
-        Self {
+        Ok(Self {
             command,
             timeout_secs,
-        }
+        })
     }
 }
 
@@ -516,6 +520,17 @@ impl VerifyOptions {
 mod tests {
     use super::*;
     use crate::git::tests::TempRepo;
+
+    #[test]
+    fn verify_rejects_empty_commands_from_config_and_overrides() -> Result<()> {
+        let repo = TempRepo::new()?;
+        fs::write(repo.0.join(".cage.toml"), "verify = '    '")?;
+        let config = CageConfig::load(&repo.0)?;
+        assert!(VerifyOptions::resolve(&config, None, None).is_err());
+        assert!(VerifyOptions::resolve(&config, Some("\t".into()), None).is_err());
+        assert!(VerifyOptions::resolve(&config, Some("echo ok".into()), None).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn resolve_prompt_handles_inline_file_stdin_and_errors() -> Result<()> {

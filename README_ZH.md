@@ -192,8 +192,23 @@ cage run -r docs -p "为每个公共方法添加示例"
 | `diff <id>` | `--stat` | 查看相对任务起始提交的改动。加 `--stat` 仅显示统计和未跟踪路径。 |
 | `logs <id>` | `--tail <LINES>`、`-f, --follow` | 输出已保存的终端日志（可只取最后 N 行），或实时跟随运行中任务的日志直至结束。 |
 | `open <id>` | `--with <editor>` | 启动指定编辑器，默认依次检测 `cursor`、`code`、`zed`。 |
-| `accept <id>` | `--squash`、`--keep`、`--prune-others` | 合并到当前分支；`--squash` 将全部改动压成一次提交。全程由 `.cage/accept.lock` 串行保护。 |
+| `verify <id>` 或 `verify --all` | `--cmd <cmd>`、`--verify-timeout <秒>`、`--unsafe-verify` | 在现有任务工作树中重新验收，无需运行 Agent。 |
+| `accept <id>` | `--squash`、`--keep`、`--prune-others`、`--allow-failed` | 检查任务状态与本地文件冲突后合并到当前分支。 |
 | `clean` | `--id <id>`、`--force` | 按 ID 清理单个任务，省略时清理全部任务。 |
+
+### 合并前重新验收
+
+```bash
+cage verify ttl-codex --cmd "cargo test" --verify-timeout 600
+cage verify ttl-codex
+cage accept ttl-codex --squash
+```
+
+验收命令和超时优先沿用任务的保存值，其次使用仓库配置。显式指定的命令和超时会保存，供后续重验和续跑使用。验收沿用原有沙箱策略，`--unsafe-verify` 仅对本次调用生效。使用 `cage stop <id>` 可停止验收。`cage verify --all` 依次检查所有任务，遇到忙碌任务、缺少命令或验收失败会继续检查其余任务，并最终返回非零退出码。没有任务时也会报错。手动验收保留 Agent 的退出状态、错误及执行时间。
+
+自动验收和手动验收都会比对命令执行前后的任务分支、HEAD、暂存区、工作区修改及未被忽略的未跟踪文件，排除环境准备时复制或链接的路径。建议将生成物放在 Git 已忽略的目录。验收时发生改动、通过后又修改代码，或旧版 PASS 缺少匹配快照时，`list`、JSON 和工作台会显示 `STALE`。请执行 `cage verify <id>` 重新验收。快照仅覆盖任务工作树，最终合并还可能包含目标分支的新改动。
+
+`accept` 持有任务锁时会再次检查结果。验收失败、Worker 出错、任务被停止或 Agent 异常退出时，默认拒绝合并。审查后可在 CLI 显式使用 `--allow-failed`。这个选项无法跳过活动任务锁、过期或进行中的验收以及本地文件保护。未配置验收的成功任务和手动 `spawn` 的任务仍可正常合并。普通合并和压缩合并都会预检主工作区中的忽略文件及文件与目录冲突。被拦截后请先移开冲突文件，再检查任务分支。此时任务分支可能已经生成快照提交，需要重新验收。
 
 ### 任务 ID、多助手并发与 `-r` 续跑规则
 

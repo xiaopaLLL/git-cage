@@ -1,5 +1,6 @@
 mod inspect;
 mod run;
+mod verify;
 
 use crate::{
     config::CageConfig,
@@ -90,6 +91,24 @@ pub(crate) enum Commands {
         #[arg(last = true)]
         passthrough: Vec<String>,
     },
+    /// Check a task again without running an agent. Defaults to the saved or configured check.
+    Verify {
+        /// Task ID from cage list.
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        id: Option<String>,
+        /// Check every task in sequence. Any unsuccessful check fails the command.
+        #[arg(long)]
+        all: bool,
+        /// Override and save the verification shell command.
+        #[arg(long)]
+        cmd: Option<String>,
+        /// Override and save the verification timeout.
+        #[arg(long, value_name = "SECONDS")]
+        verify_timeout: Option<u64>,
+        /// Disable OS filesystem write sandboxing for this verification only.
+        #[arg(long)]
+        unsafe_verify: bool,
+    },
     /// Stop an active background task.
     Stop {
         /// Task ID to stop.
@@ -148,6 +167,9 @@ pub(crate) enum Commands {
     Accept {
         /// Task ID to merge into the current branch.
         id: String,
+        /// Accept a failed or stopped task. Stale checks still require cage verify.
+        #[arg(long)]
+        allow_failed: bool,
         /// Combine the task changes into one commit.
         #[arg(long)]
         squash: bool,
@@ -234,6 +256,13 @@ pub fn run_cli() -> Result<()> {
             unsafe_auto_approve,
             passthrough,
         })?,
+        Commands::Verify {
+            id,
+            all,
+            cmd,
+            verify_timeout,
+            unsafe_verify,
+        } => verify::verify(id, all, cmd, verify_timeout, unsafe_verify)?,
         Commands::Stop { id, all } => {
             let ctx = git::discover(Path::new("."))?;
             if all {
@@ -277,12 +306,16 @@ pub fn run_cli() -> Result<()> {
         }
         Commands::Accept {
             id,
+            allow_failed,
             squash,
             keep,
             prune_others,
         } => {
             let ctx = git::discover(Path::new("."))?;
-            println!("{}", accept_task(&ctx, &id, squash, keep, prune_others)?);
+            println!(
+                "{}",
+                accept_task(&ctx, &id, squash, keep, prune_others, allow_failed)?
+            );
         }
     }
     Ok(())

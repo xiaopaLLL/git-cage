@@ -140,11 +140,9 @@ impl ManagedTask {
 
     pub fn duration_ms(&self) -> Option<u64> {
         let start = self.started_at_ms?;
-        let end = if self.is_active() {
-            crate::git::worktree::now_unix_ms()
-        } else {
-            self.finished_at_ms?
-        };
+        let end = self
+            .finished_at_ms
+            .or_else(|| self.is_active().then(crate::git::worktree::now_unix_ms))?;
         Some(end.saturating_sub(start))
     }
 
