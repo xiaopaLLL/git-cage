@@ -48,21 +48,7 @@ fn task_row<'a>(
     fast: bool,
 ) -> Result<TaskRow<'a>> {
     let active = worktree::is_task_active(ctx, &record.id)?;
-    let state = if active {
-        if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
-            "VERIFYING".into()
-        } else {
-            "ACTIVE".into()
-        }
-    } else if record.killed {
-        "KILLED".into()
-    } else if record.last_error.is_some() {
-        "ERROR".into()
-    } else if let Some(code) = record.last_exit_code {
-        format!("EXITED({code})")
-    } else {
-        "IDLE".into()
-    };
+    let state = crate::cli::output::format_task_state(record, active);
     let (current, changes) = if fast {
         (None, None)
     } else if record.path.try_exists().context("Checking task worktree")? {
@@ -70,11 +56,13 @@ fn task_row<'a>(
         let count = paths
             .iter()
             .filter(|path| {
-                !record
-                    .hydrated_copies
-                    .iter()
-                    .chain(&record.hydrated_symlinks)
-                    .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+                !worktree::is_hydrated_path(
+                    path.as_path(),
+                    record
+                        .hydrated_copies
+                        .iter()
+                        .chain(&record.hydrated_symlinks),
+                )
             })
             .count();
         (current, Some(count))
@@ -88,12 +76,7 @@ fn task_row<'a>(
             _ => "STALE",
         }
         .into(),
-        Some(VerifyOutcome::Stale) => "STALE".into(),
-        Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
-        Some(VerifyOutcome::Running) if !active => "INTERRUPTED".into(),
-        Some(VerifyOutcome::Running) => "RUNNING".into(),
-        Some(VerifyOutcome::Pending) => "PENDING".into(),
-        None => "-".into(),
+        other => crate::cli::output::format_verify_state(other.as_ref(), active),
     };
     let duration_ms = record.duration_ms(active, worktree::now_unix_ms());
     Ok(TaskRow {

@@ -144,6 +144,7 @@ pub(super) fn create_task_record(
             last_error: None,
             started_at_ms: None,
             finished_at_ms: None,
+            sandbox_tier: None,
         };
         worktree::save_metadata(ctx, &record)?;
         Ok((record, report))

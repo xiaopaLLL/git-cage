@@ -64,6 +64,7 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 last_error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                sandbox_tier: None,
             },
         },
         TaskSnapshot {
@@ -91,6 +92,7 @@ pub fn dashboard_tasks(repo: &TempRepo) -> Result<TaskManager> {
                 last_error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                sandbox_tier: None,
             },
         },
     ]);

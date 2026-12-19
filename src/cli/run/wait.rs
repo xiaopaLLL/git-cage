@@ -222,6 +222,7 @@ mod tests {
                 last_error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                sandbox_tier: None,
             },
         )?;
         Ok(LaunchedTask {

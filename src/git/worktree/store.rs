@@ -53,6 +53,8 @@ pub struct WorktreeRecord {
     pub started_at_ms: Option<u64>,
     #[serde(default)]
     pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub sandbox_tier: Option<crate::sandbox::SandboxTier>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -266,6 +268,16 @@ pub fn mark_task_started(
     mark_run_started(ctx, id, agent, verify_cmd, verify_timeout_secs, false)
 }
 
+pub(crate) fn record_task_sandbox_tier(
+    ctx: &RepoContext,
+    id: &str,
+    tier: crate::sandbox::SandboxTier,
+) -> Result<()> {
+    update_record(ctx, id, |record| {
+        record.sandbox_tier = Some(tier);
+    })
+}
+
 pub(crate) fn mark_run_started(
     ctx: &RepoContext,
     id: &str,
@@ -287,6 +299,7 @@ pub(crate) fn mark_run_started(
         record.verify_timeout_secs = verify_timeout_secs;
         record.started_at_ms = Some(now_unix_ms());
         record.finished_at_ms = None;
+        record.sandbox_tier = None;
     })
 }
 

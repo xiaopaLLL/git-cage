@@ -432,6 +432,7 @@ fn run_job(
         Vec::new()
     };
     let driver = create_driver(job.policy.disabled);
+    let actual_tier = driver.tier();
     let cfg = PtySpawnConfig {
         command: job.command,
         cwd: job.policy.worktree_path.clone(),
@@ -447,6 +448,7 @@ fn run_job(
         spawn_sandboxed_worker(cfg, driver.as_ref(), &job.policy, sink, || {}, |_| {})
             .with_context(|| format!("Starting task {id}"))?;
     acknowledge_start(job.verify_cmd.clone())?;
+    let _ = worktree::record_task_sandbox_tier(ctx, id, actual_tier);
     let code = loop {
         if cancelled() {
             let stopped = guard.terminate();

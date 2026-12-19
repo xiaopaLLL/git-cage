@@ -24,7 +24,7 @@ pub use store::{
     record_task_error, record_task_killed, record_task_running_exit, record_task_verify,
     save_metadata, WorktreeMetadata, WorktreeRecord,
 };
-pub(crate) use store::{mark_run_started, record_verification_result};
+pub(crate) use store::{mark_run_started, record_task_sandbox_tier, record_verification_result};
 use store::{metadata_files, metadata_path};
 
 use super::{

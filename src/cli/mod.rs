@@ -1,5 +1,7 @@
 mod inspect;
+mod output;
 mod run;
+mod show;
 mod verify;
 
 use crate::{
@@ -144,6 +146,14 @@ pub(crate) enum Commands {
         /// Skip change counts and verification refresh. PASS? indicates an unchecked result.
         #[arg(long)]
         fast: bool,
+    },
+    /// Show detailed metadata and status for a single task.
+    Show {
+        /// Task ID from cage list.
+        id: String,
+        /// Print task details as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show changes since the task's starting commit.
     Diff {
@@ -302,6 +312,7 @@ pub fn run_cli() -> Result<()> {
             }
         }
         Commands::List { json, fast } => inspect::list(json, fast)?,
+        Commands::Show { id, json } => show::show(&id, json)?,
         Commands::Diff {
             id,
             stat,

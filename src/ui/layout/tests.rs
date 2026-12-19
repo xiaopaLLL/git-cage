@@ -63,6 +63,7 @@ fn tailer_renders_saved_ansi_and_verification() -> Result<()> {
             last_error: None,
             started_at_ms: None,
             finished_at_ms: None,
+            sandbox_tier: None,
         },
     }]);
     manager.tasks_mut()[0].set_log_parser(tailer.parser_for("saved"));
