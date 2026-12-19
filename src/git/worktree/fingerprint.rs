@@ -1,5 +1,11 @@
 use super::{accept::sensitive_file, WorktreeRecord};
-use crate::git::{diff::literal_path, git_output};
+use crate::{
+    event::VerifyOutcome,
+    git::{
+        diff::{self, literal_path},
+        git_output,
+    },
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     fs,
@@ -11,6 +17,38 @@ use std::{
 /// A local change detector, not a persistent Git object. The branch OID covers
 /// committed files. Porcelain v2 also includes index object IDs and file modes.
 pub fn verification_fingerprint(record: &WorktreeRecord) -> Result<String> {
+    fingerprint_from_status(record, &verification_status(record)?)
+}
+
+/// Reuse this scan only for display. Acceptance always takes its own snapshot.
+pub(crate) fn inspect_worktree(record: &WorktreeRecord) -> Result<(Option<String>, Vec<PathBuf>)> {
+    let changes = || diff::changed_files_since(&record.path, record.base_commit.as_deref());
+    if !matches!(record.last_verify, Some(VerifyOutcome::Passed { .. }))
+        || record.verify_fingerprint.is_none()
+    {
+        return Ok((None, changes()?));
+    }
+    let Ok(status) = verification_status(record) else {
+        return Ok((None, changes()?));
+    };
+    // Hash errors invalidate PASS, but must not hide the changed paths.
+    let fingerprint = fingerprint_from_status(record, &status).ok();
+    // Verification disables rename/copy detection and forces submodules visible.
+    // An added path can be a destination even without a matching deletion.
+    let needs_normal_status = status.split(|&b| b == 0).any(|entry| match entry {
+        [b'1', b' ', x, y, b' ', sub, ..] => *x == b'A' || *y == b'A' || *sub == b'S',
+        [b'u', ..] => true,
+        _ => false,
+    });
+    let paths = if needs_normal_status {
+        changes()?
+    } else {
+        diff::changed_files_from_status(&record.path, record.base_commit.as_deref(), &status)?
+    };
+    Ok((fingerprint, paths))
+}
+
+fn verification_status(record: &WorktreeRecord) -> Result<Vec<u8>> {
     ensure!(
         !record.path.is_symlink()
             && record
@@ -20,7 +58,7 @@ pub fn verification_fingerprint(record: &WorktreeRecord) -> Result<String> {
                 .context("Checking task Git directory")?,
         "Missing or invalid task checkout"
     );
-    let status = git_output(
+    git_output(
         &record.path,
         &[
             "--no-optional-locks",
@@ -34,7 +72,10 @@ pub fn verification_fingerprint(record: &WorktreeRecord) -> Result<String> {
             "--untracked-files=all",
         ],
     )
-    .context("Inspecting the task for verification")?;
+    .context("Inspecting the task for verification")
+}
+
+fn fingerprint_from_status(record: &WorktreeRecord, status: &[u8]) -> Result<String> {
     let mut digest = DefaultHasher::new();
     let mut has_head = false;
     for entry in status.split(|&b| b == 0).filter(|line| !line.is_empty()) {
@@ -168,6 +209,25 @@ mod tests {
             "hydrated_copies": ["local"], "hydrated_symlinks": ["link"]
         }))?;
         Ok((repo, record))
+    }
+
+    #[test]
+    fn inspection_counts_rename_once_and_keeps_verification_bytes() -> Result<()> {
+        let (repo, mut record) = fixture()?;
+        record.base_commit = Some(run_git(&repo.0, &["rev-parse", "HEAD"])?);
+        record.last_verify = Some(VerifyOutcome::Passed {
+            summary: String::new(),
+        });
+        run_git(&repo.0, &["mv", "tracked", "new name"])?;
+        record.verify_fingerprint = Some(verification_fingerprint(&record)?);
+        let (current, paths) = inspect_worktree(&record)?;
+        assert_eq!(current, record.verify_fingerprint);
+        assert_eq!(paths, [PathBuf::from("new name")]);
+        fs::write(repo.0.join(".env"), [])?;
+        let (current, paths) = inspect_worktree(&record)?;
+        assert!(current.is_none());
+        assert!(paths.contains(&PathBuf::from(".env")));
+        Ok(())
     }
 
     #[test]

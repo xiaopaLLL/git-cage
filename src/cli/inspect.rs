@@ -32,11 +32,21 @@ struct TaskRow<'a> {
     started_at_ms: Option<u64>,
     finished_at_ms: Option<u64>,
     duration_ms: Option<u64>,
-    changes: usize,
+    changes: Option<usize>,
     last_error: Option<&'a str>,
 }
 
-fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Result<TaskRow<'a>> {
+impl TaskRow<'_> {
+    fn changes_text(&self) -> String {
+        self.changes.map_or_else(|| "?".into(), |n| n.to_string())
+    }
+}
+
+fn task_row<'a>(
+    ctx: &RepoContext,
+    record: &'a worktree::WorktreeRecord,
+    fast: bool,
+) -> Result<TaskRow<'a>> {
     let active = worktree::is_task_active(ctx, &record.id)?;
     let state = if active {
         if matches!(record.last_verify, Some(VerifyOutcome::Running)) {
@@ -53,17 +63,11 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
     } else {
         "IDLE".into()
     };
-    let verify = match &record.last_verify {
-        Some(VerifyOutcome::Passed { .. }) => "PASS".into(),
-        Some(VerifyOutcome::Stale) => "STALE".into(),
-        Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
-        Some(VerifyOutcome::Running) if !active => "INTERRUPTED".into(),
-        Some(VerifyOutcome::Running) => "RUNNING".into(),
-        Some(VerifyOutcome::Pending) => "PENDING".into(),
-        None => "-".into(),
-    };
-    let changes = if record.path.try_exists().context("Checking task worktree")? {
-        git::diff::changed_files_since(&record.path, record.base_commit.as_deref())?
+    let (current, changes) = if fast {
+        (None, None)
+    } else if record.path.try_exists().context("Checking task worktree")? {
+        let (current, paths) = worktree::inspect_worktree(record)?;
+        let count = paths
             .iter()
             .filter(|path| {
                 !record
@@ -72,9 +76,24 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
                     .chain(&record.hydrated_symlinks)
                     .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
             })
-            .count()
+            .count();
+        (current, Some(count))
     } else {
-        0
+        (None, Some(0))
+    };
+    let verify = match &record.last_verify {
+        Some(VerifyOutcome::Passed { .. }) => match record.verify_fingerprint.as_ref() {
+            Some(_) if fast => "PASS?",
+            Some(saved) if current.as_ref() == Some(saved) => "PASS",
+            _ => "STALE",
+        }
+        .into(),
+        Some(VerifyOutcome::Stale) => "STALE".into(),
+        Some(VerifyOutcome::Failed { exit_code, .. }) => format!("FAIL({exit_code})"),
+        Some(VerifyOutcome::Running) if !active => "INTERRUPTED".into(),
+        Some(VerifyOutcome::Running) => "RUNNING".into(),
+        Some(VerifyOutcome::Pending) => "PENDING".into(),
+        None => "-".into(),
     };
     let duration_ms = record.duration_ms(active, worktree::now_unix_ms());
     Ok(TaskRow {
@@ -94,16 +113,17 @@ fn task_row<'a>(ctx: &RepoContext, record: &'a worktree::WorktreeRecord) -> Resu
     })
 }
 
-pub(super) fn list(json: bool) -> Result<()> {
+pub(super) fn list(json: bool, fast: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
-    let mut records = worktree::list_metadata(&ctx)?;
-    for record in &mut records {
-        record.refresh_verification();
-    }
-    let rows = records
-        .iter()
-        .map(|record| task_row(&ctx, record))
-        .collect::<Result<Vec<_>>>()?;
+    let records = worktree::list_metadata(&ctx)?;
+    let inspect = |record| task_row(&ctx, record, fast);
+    let rows = if fast || records.len() < 2 {
+        records.iter().map(inspect).collect::<Result<Vec<_>>>()?
+    } else {
+        git::map_worktrees(&records, inspect)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    };
     if json {
         println!(
             "{}",
@@ -127,7 +147,7 @@ pub(super) fn list(json: bool) -> Result<()> {
                 row.port,
                 row.verify,
                 duration,
-                row.changes
+                row.changes_text()
             );
             if let Some(err) = row.last_error {
                 println!("  error: {err}");
@@ -149,7 +169,7 @@ pub(super) fn diff(id: &str, stat: bool) -> Result<()> {
         path.display()
     );
     let base = record.as_ref().and_then(|task| task.base_commit.as_deref());
-    let view = git::diff::task_diff(path, base)?;
+    let view = git::diff::task_diff_view(path, base, stat)?;
     if view.stat_text.is_empty() && view.untracked.is_empty() && view.diff_text.is_empty() {
         println!("No changes");
     }
@@ -371,4 +391,85 @@ pub(super) fn doctor() -> Result<()> {
     }
     println!("  Smoke test: cage run --name smoke --wait -- git status --short --branch");
     Ok(())
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use crate::{
+        cli::{Cli, Commands},
+        git::{
+            run_git,
+            tests::{TempRepo, GIT_CALLS},
+        },
+    };
+    use clap::Parser;
+
+    #[test]
+    fn list_fast_preserves_unknowns_and_default_list_rechecks_pass() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let root = &repo.0;
+        let ctx = git::discover(root)?;
+        git::init_cage_dir(&ctx)?;
+        run_git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+        )?;
+        let mut record: worktree::WorktreeRecord = serde_json::from_value(serde_json::json!({
+            "id": "example", "path": root, "branch": "cage/example/work", "port": 4000,
+            "base_commit": run_git(root, &["rev-parse", "HEAD"])?,
+            "hydrated_copies": ["local"]
+        }))?;
+        std::fs::write(root.join("local"), "ignored")?;
+        std::fs::write(root.join("new file"), "one")?;
+        record.last_verify = Some(VerifyOutcome::Passed {
+            summary: String::new(),
+        });
+        record.verify_fingerprint = Some(worktree::verification_fingerprint(&record)?);
+        worktree::save_metadata(&ctx, &record)?;
+        GIT_CALLS.set(0);
+        for args in [
+            vec!["cage", "list", "--fast"],
+            vec!["cage", "list", "--fast", "--json"],
+        ] {
+            let Commands::List { fast, json } = Cli::try_parse_from(&args)?.command else {
+                anyhow::bail!("Expected list");
+            };
+            assert!(fast);
+            assert_eq!(json, args.contains(&"--json"));
+            let records = worktree::list_metadata(&ctx)?;
+            let row = task_row(&ctx, &records[0], fast)?;
+            assert_eq!(row.changes_text(), "?");
+            let value = serde_json::to_value(row)?;
+            assert_eq!(value.get("changes"), Some(&serde_json::Value::Null));
+            assert_eq!(value["verify"], "PASS?");
+        }
+        assert_eq!(GIT_CALLS.get(), 0);
+        let Commands::List { fast, .. } = Cli::try_parse_from(["cage", "list"])?.command else {
+            anyhow::bail!("Expected list");
+        };
+        assert!(!fast);
+        let row = task_row(&ctx, &record, fast)?;
+        assert_eq!(GIT_CALLS.get(), 1);
+        assert_eq!(row.verify, "PASS");
+        assert_eq!(row.changes_text(), "1");
+        assert_eq!(serde_json::to_value(row)?["changes"], 1);
+        std::fs::write(root.join("new file"), "two")?;
+        assert_eq!(task_row(&ctx, &record, false)?.verify, "STALE");
+        assert_eq!(task_row(&ctx, &record, true)?.verify, "PASS?");
+        record.verify_fingerprint = None;
+        assert_eq!(task_row(&ctx, &record, true)?.verify, "STALE");
+        assert_eq!(task_row(&ctx, &record, false)?.verify, "STALE");
+        Ok(())
+    }
 }

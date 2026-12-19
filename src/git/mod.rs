@@ -7,6 +7,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Command,
+    thread,
 };
 
 #[derive(Debug, Clone)]
@@ -31,7 +32,13 @@ fn format_command_failure(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    #[cfg(test)]
+    tests::GIT_CALLS.set(tests::GIT_CALLS.get() + 1);
+    let mut git = Command::new("git");
+    if matches!(args.first(), Some(&"status" | &"diff")) {
+        git.arg("--no-optional-locks");
+    }
+    let output = git
         .env("LC_ALL", "C")
         .current_dir(cwd)
         .args(args)
@@ -88,15 +95,29 @@ fn resolve_git_dir(cwd: &Path, flag: &str) -> Result<PathBuf> {
 }
 
 pub fn discover(start_dir: &Path) -> Result<RepoContext> {
-    let current_toplevel = resolve_git_dir(start_dir, "--show-toplevel")?;
-    let git_common_dir = resolve_git_dir(start_dir, "--git-common-dir")?;
-    let listing = run_git(start_dir, &["worktree", "list", "--porcelain"])?;
-    let repo_root = if listing.is_empty() {
+    let paths = git_output(
+        start_dir,
+        &["rev-parse", "--show-toplevel", "--git-common-dir"],
+    )?;
+    let paths = std::str::from_utf8(&paths).context("Git paths are not UTF-8")?;
+    let mut lines = paths.lines();
+    let top = lines.next().context("Missing Git toplevel")?;
+    let common = lines.next().context("Missing Git common directory")?;
+    ensure!(
+        !top.is_empty() && !common.is_empty() && lines.next().is_none(),
+        "Invalid Git repository paths"
+    );
+    let current_toplevel = canonicalize_path(&start_dir.join(top))?;
+    let git_common_dir = canonicalize_path(&start_dir.join(common))?;
+    let dot_git = current_toplevel.join(".git");
+    let repo_root = if dot_git.is_dir() && dot_git == git_common_dir {
         current_toplevel.clone()
     } else {
+        let listing = run_git(start_dir, &["worktree", "list", "--porcelain"])?;
         let main = listing
             .lines()
             .find_map(|field| field.strip_prefix("worktree "))
+            .or_else(|| listing.is_empty().then_some(top))
             .context("Missing main worktree in git worktree list")?;
         canonicalize_path(Path::new(main))
             .with_context(|| format!("Resolving main worktree {main}"))?
@@ -114,6 +135,39 @@ pub fn discover(start_dir: &Path) -> Result<RepoContext> {
         git_common_dir,
         cage_dir,
         worktrees_dir,
+    })
+}
+
+/// Bound concurrent Git processes and collect chunks in input order.
+pub(crate) fn map_worktrees<'a, T: Sync, U: Send>(
+    items: &'a [T],
+    inspect: impl Fn(&'a T) -> U + Sync,
+) -> Vec<U> {
+    if items.len() < 2 {
+        return items.iter().map(inspect).collect();
+    }
+    let workers = thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 6)
+        .min(items.len());
+    thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(workers))
+            .map(|chunk| {
+                let inspect = &inspect;
+                let scan = move || chunk.iter().map(inspect).collect::<Vec<_>>();
+                (chunk, thread::Builder::new().spawn_scoped(scope, scan))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(chunk, handle)| match handle {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => chunk.iter().map(&inspect).collect(),
+            })
+            .collect()
     })
 }
 
@@ -176,6 +230,10 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    thread_local! {
+        pub(crate) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     pub struct TempRepo(pub PathBuf);
     impl TempRepo {
         pub fn new() -> Result<Self> {
@@ -196,6 +254,72 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn discover_from_nested_main_and_linked_checkouts() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let root = canonicalize_path(&repo.0)?;
+        let nested = root.join("folder with spaces").join("nested");
+        fs::create_dir_all(&nested)?;
+        GIT_CALLS.set(0);
+        let ctx = discover(&nested)?;
+        assert_eq!(GIT_CALLS.get(), 1);
+        assert_eq!(ctx.repo_root, root);
+        assert_eq!(ctx.git_common_dir, root.join(".git"));
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+        )?;
+        let linked = root.join("linked checkout");
+        for dir in [&linked, &ctx.worktrees_dir.join("task")] {
+            run_git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    dir.to_str().context("Invalid test path")?,
+                ],
+            )?;
+        }
+        let subdir = linked.join("subdir");
+        fs::create_dir(&subdir)?;
+        GIT_CALLS.set(0);
+        let other = discover(&subdir)?;
+        assert_eq!(GIT_CALLS.get(), 2);
+        assert_eq!(other.repo_root, root);
+        assert_eq!(other.git_common_dir, ctx.git_common_dir);
+        let err = discover(&ctx.worktrees_dir.join("task")).unwrap_err();
+        assert!(err.to_string().contains("inside a cage worktree"));
+        assert!(discover(&ctx.worktrees_dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_scans_are_bounded_and_keep_input_order() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let tasks: Vec<_> = (0..19).rev().collect();
+        let results = map_worktrees(&tasks, |id| (id, thread::current().id(), discover(&repo.0)));
+        let mut threads = std::collections::HashSet::new();
+        assert_eq!(tasks.len(), results.len());
+        for (expected, (id, worker, ctx)) in tasks.iter().zip(results) {
+            assert_eq!(expected, id);
+            threads.insert(worker);
+            assert_eq!(ctx?.repo_root, canonicalize_path(&repo.0)?);
+        }
+        assert!(threads.len() <= 6);
+        Ok(())
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -20,6 +21,10 @@ pub fn load_task_snapshots(ctx: &RepoContext) -> Result<Vec<TaskSnapshot>> {
 }
 
 fn collect_snapshots(ctx: &RepoContext, recent: &[TaskSnapshot]) -> Result<Vec<TaskSnapshot>> {
+    let by_id: HashMap<_, _> = recent
+        .iter()
+        .map(|prev| (prev.record.id.as_str(), prev))
+        .collect();
     let mut snapshots = Vec::new();
     for mut record in worktree::list_metadata(ctx)? {
         let active = worktree::is_task_active(ctx, &record.id)?;
@@ -27,8 +32,11 @@ fn collect_snapshots(ctx: &RepoContext, recent: &[TaskSnapshot]) -> Result<Vec<T
         if matches!(record.last_verify, Some(VerifyOutcome::Passed { .. })) {
             // Avoid streaming every modified file on each metadata poll. A new
             // result invalidates the cached verdict, and accept always rechecks.
-            let cached = recent.iter().find(|prev| {
-                prev.record.id == record.id
+            let cached = by_id.get(record.id.as_str()).filter(|prev| {
+                prev.record.task == record.task
+                    && prev.record.hydrated_symlinks == record.hydrated_symlinks
+                    && prev.record.finished_at_ms == record.finished_at_ms
+                    && prev.active == active
                     && prev.worktree_exists == worktree_exists
                     && prev.record.verify_fingerprint == record.verify_fingerprint
                     && matches!(
@@ -142,6 +150,50 @@ mod tests {
             apply_task_sync,
         },
     };
+
+    #[test]
+    fn sync_reuses_recent_results_and_invalidates_on_new_verification() -> Result<()> {
+        use crate::git::{init_cage_dir, run_git, tests::GIT_CALLS};
+        let repo = TempRepo::new()?;
+        let ctx = discover(&repo.0)?;
+        init_cage_dir(&ctx)?;
+        run_git(
+            &repo.0,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+        )?;
+        let mut record: worktree::WorktreeRecord = serde_json::from_value(serde_json::json!({
+            "id": "cached", "path": repo.0, "branch": "cage/cached/work", "port": 4000
+        }))?;
+        record.last_verify = Some(VerifyOutcome::Passed {
+            summary: String::new(),
+        });
+        record.verify_fingerprint = Some(worktree::verification_fingerprint(&record)?);
+        worktree::save_metadata(&ctx, &record)?;
+        let recent = load_task_snapshots(&ctx)?;
+        assert_eq!(recent[0].record.last_verify, record.last_verify);
+        GIT_CALLS.set(0);
+        assert_eq!(collect_snapshots(&ctx, &recent)?, recent);
+        assert_eq!(GIT_CALLS.get(), 0);
+        std::fs::write(repo.0.join("changed"), "edit")?;
+        let refreshed = collect_snapshots(&ctx, &[])?;
+        assert_eq!(refreshed[0].record.last_verify, Some(VerifyOutcome::Stale));
+        assert_eq!(collect_snapshots(&ctx, &refreshed)?, refreshed);
+        record.verify_fingerprint = Some(worktree::verification_fingerprint(&record)?);
+        worktree::save_metadata(&ctx, &record)?;
+        let new_result = collect_snapshots(&ctx, &refreshed)?;
+        assert_eq!(new_result[0].record.last_verify, record.last_verify);
+        Ok(())
+    }
 
     #[test]
     fn sync_pins_pending_diff_and_clears_task_specific_state_on_removal() -> Result<()> {

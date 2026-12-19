@@ -1,5 +1,6 @@
 mod accept;
 mod fingerprint;
+pub(crate) use fingerprint::inspect_worktree;
 pub use fingerprint::verification_fingerprint;
 mod locks;
 mod logs;

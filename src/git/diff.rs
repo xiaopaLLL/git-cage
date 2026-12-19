@@ -29,8 +29,15 @@ pub struct TaskDiffView {
 }
 
 pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskDiffView> {
+    task_diff_view(worktree_dir, base_commit, false)
+}
+
+pub(crate) fn task_diff_view(
+    worktree_dir: &Path,
+    base_commit: Option<&str>,
+    stat_only: bool,
+) -> Result<TaskDiffView> {
     let base = base_commit.unwrap_or("HEAD");
-    let summary = diff_summary_since(worktree_dir, Some(base))?;
     let stat_text = run_git(
         worktree_dir,
         &[
@@ -42,7 +49,12 @@ pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskD
             "--",
         ],
     )?;
-    let diff_text = bounded_diff(worktree_dir, base)?;
+    let summary = parse_stat(&stat_text)?;
+    let diff_text = if stat_only {
+        String::new()
+    } else {
+        bounded_diff(worktree_dir, base)?
+    };
     let untracked = status_porcelain(worktree_dir)?
         .into_iter()
         .filter(|entry| entry.code == "??")
@@ -57,12 +69,15 @@ pub fn task_diff(worktree_dir: &Path, base_commit: Option<&str>) -> Result<TaskD
 }
 
 fn bounded_diff(dir: &Path, base: &str) -> Result<String> {
+    #[cfg(test)]
+    super::tests::GIT_CALLS.set(super::tests::GIT_CALLS.get() + 1);
     const LIMIT: usize = 256 * 1024;
     const NOTICE: &str = "\n[Diff truncated at 256 KiB]\n";
     let mut child = Command::new("git")
         .current_dir(dir)
         .env("LC_ALL", "C")
         .args([
+            "--no-optional-locks",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -140,11 +155,62 @@ pub(crate) fn literal_path(bytes: &[u8]) -> Result<PathBuf> {
 }
 
 pub fn changed_files_since(worktree_dir: &Path, base_ref: Option<&str>) -> Result<Vec<PathBuf>> {
-    let mut paths: BTreeSet<_> = status_porcelain(worktree_dir)?
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect();
-    if let Some(base) = base_ref {
+    let status = git_output(
+        worktree_dir,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "-uall",
+        ],
+    )?;
+    changed_files_from_status(worktree_dir, base_ref, &status)
+}
+
+pub(super) fn changed_files_from_status(
+    worktree_dir: &Path,
+    base_ref: Option<&str>,
+    status: &[u8],
+) -> Result<Vec<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut head = None;
+    let mut fields = status.split(|&b| b == 0);
+    while let Some(entry) = fields.next() {
+        if entry.is_empty() {
+            break;
+        }
+        if let Some(oid) = entry.strip_prefix(b"# branch.oid ") {
+            head = Some(oid);
+            continue;
+        }
+        // Porcelain v2 -z keeps the destination in the record and the source
+        // in the following field. Only split the fixed prefix of each record.
+        let columns = match entry {
+            [b'#', b' ', ..] => continue,
+            [b'?', b' ', ..] => 2,
+            [b'1', b' ', ..] => 9,
+            [b'2', b' ', ..] => {
+                fields
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .context("Missing rename source")?;
+                10
+            }
+            [b'u', b' ', ..] => 11,
+            _ => anyhow::bail!("Invalid Git status record"),
+        };
+        let path = entry
+            .splitn(columns, |&b| b == b' ')
+            .nth(columns - 1)
+            .filter(|s| !s.is_empty())
+            .context("Missing Git status path")?;
+        paths.insert(literal_path(path)?);
+    }
+    if let Some(base) =
+        base_ref.filter(|base| head != Some(base.as_bytes()) || *base == "(initial)")
+    {
         let range = format!("{base}...HEAD");
         let data = git_output(
             worktree_dir,
@@ -165,14 +231,14 @@ pub fn changed_files_since(worktree_dir: &Path, base_ref: Option<&str>) -> Resul
 }
 
 pub fn diff_summary(worktree_dir: &Path) -> Result<DiffSummary> {
-    diff_summary_since(worktree_dir, None)
+    parse_shortstat(&run_git(
+        worktree_dir,
+        &["diff", "--shortstat", "--end-of-options", "--"],
+    )?)
 }
 
-fn diff_summary_since(worktree_dir: &Path, base: Option<&str>) -> Result<DiffSummary> {
-    let mut args = vec!["diff", "--shortstat", "--end-of-options"];
-    args.extend(base);
-    args.push("--");
-    parse_shortstat(&run_git(worktree_dir, &args)?)
+fn parse_stat(output: &str) -> Result<DiffSummary> {
+    parse_shortstat(output.trim_end().lines().next_back().unwrap_or_default())
 }
 
 fn parse_shortstat(output: &str) -> Result<DiffSummary> {
@@ -196,7 +262,7 @@ fn parse_shortstat(output: &str) -> Result<DiffSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::tests::TempRepo;
+    use crate::git::tests::{TempRepo, GIT_CALLS};
     use std::fs;
 
     #[test]
@@ -217,7 +283,22 @@ mod tests {
         fs::write(dir.join("tracked"), "new\n")?;
         fs::write(dir.join("new file"), "untracked\n")?;
 
+        GIT_CALLS.set(0);
         let view = task_diff(dir, Some(&base))?;
+        assert_eq!(GIT_CALLS.get(), 3);
+        GIT_CALLS.set(0);
+        let stat = task_diff_view(dir, Some(&base), true)?;
+        assert_eq!(GIT_CALLS.get(), 2);
+        assert_eq!(stat.summary, view.summary);
+        assert_eq!(stat.stat_text, view.stat_text);
+        assert_eq!(stat.untracked, view.untracked);
+        assert!(stat.diff_text.is_empty());
+        GIT_CALLS.set(0);
+        assert_eq!(
+            changed_files_since(dir, Some(&base))?,
+            ["committed", "new file", "staged", "tracked"].map(PathBuf::from)
+        );
+        assert_eq!(GIT_CALLS.get(), 2);
         assert_eq!(
             view.summary,
             DiffSummary {
@@ -241,6 +322,7 @@ mod tests {
 
         fs::write(dir.join("tracked"), "界".repeat(100_000))?;
         let large = task_diff(dir, None)?;
+        assert_eq!(large.summary, task_diff_view(dir, None, true)?.summary);
         assert!(large.diff_text.len() <= 256 * 1024);
         assert!(large.diff_text.contains("truncated"));
         Ok(())
@@ -250,6 +332,32 @@ mod tests {
     fn shortstat_handles_missing_counts() -> Result<()> {
         let repo = TempRepo::new()?;
         assert_eq!(diff_summary(&repo.0)?, DiffSummary::default());
+        assert_eq!(parse_stat("")?, DiffSummary::default());
+        for (tail, files_changed, insertions, deletions) in [
+            ("1 file changed, 1 insertion(+)", 1, 1, 0),
+            ("1 file changed, 1 deletion(-)", 1, 0, 1),
+            (
+                "3 files changed, 2 insertions(+), 17 deletions(-)",
+                3,
+                2,
+                17,
+            ),
+            (
+                "10000 files changed, 1234567 insertions(+)",
+                10000,
+                1234567,
+                0,
+            ),
+        ] {
+            assert_eq!(
+                parse_stat(&format!(" file, with spaces | 1 +\n {tail}\n"))?,
+                DiffSummary {
+                    files_changed,
+                    insertions,
+                    deletions
+                }
+            );
+        }
         assert_eq!(
             parse_shortstat(" 1 file changed, 2 deletions(-)")?,
             DiffSummary {
@@ -317,6 +425,26 @@ mod tests {
         let dest = "new name";
         run_git(&repo.0, &["mv", "old", dest])?;
         assert_eq!(changed_files_since(&repo.0, None)?, [PathBuf::from(dest)]);
+        let base = run_git(&repo.0, &["rev-parse", "HEAD"])?;
+        GIT_CALLS.set(0);
+        assert_eq!(
+            changed_files_since(&repo.0, Some(&base))?,
+            [PathBuf::from(dest)]
+        );
+        assert_eq!(GIT_CALLS.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unmerged_and_copy_records_preserve_literal_names() -> Result<()> {
+        let repo = TempRepo::new()?;
+        let status = b"# branch.oid abc\0\
+            u UU N... 1 2 3 4 a b c  conflict path\0\
+            2 C. N... 1 2 3 a b C100 dest\0? source\0? extra file\0";
+        assert_eq!(
+            changed_files_from_status(&repo.0, None, status)?,
+            [" conflict path", "dest", "extra file"].map(PathBuf::from)
+        );
         Ok(())
     }
 }

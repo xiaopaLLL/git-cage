@@ -141,6 +141,9 @@ pub(crate) enum Commands {
         /// Print the task list as JSON.
         #[arg(long)]
         json: bool,
+        /// Skip change counts and verification refresh. PASS? indicates an unchecked result.
+        #[arg(long)]
+        fast: bool,
     },
     /// Show changes since the task's starting commit.
     Diff {
@@ -295,7 +298,7 @@ pub fn run_cli() -> Result<()> {
                 }
             }
         }
-        Commands::List { json } => inspect::list(json)?,
+        Commands::List { json, fast } => inspect::list(json, fast)?,
         Commands::Diff { id, stat } => inspect::diff(&id, stat)?,
         Commands::Logs {
             id,

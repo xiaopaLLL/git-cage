@@ -2,7 +2,7 @@
 
 use crate::{
     event::{AppEvent, ConflictSnapshot, TaskId},
-    git::diff::changed_files_since,
+    git::{diff::changed_files_since, map_worktrees},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -27,9 +27,12 @@ pub struct ConflictTarget {
 pub fn scan_worktrees(worktrees: &[ConflictTarget]) -> ConflictSnapshot {
     let mut snapshot = ConflictSnapshot::default();
     let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
-    for target in worktrees {
+    let scans = map_worktrees(worktrees, |target| {
+        changed_files_since(&target.path, target.base_commit.as_deref())
+    });
+    for (target, scan) in worktrees.iter().zip(scans) {
         let id = &target.id;
-        let Ok(mut files) = changed_files_since(&target.path, target.base_commit.as_deref()) else {
+        let Ok(mut files) = scan else {
             continue;
         };
         files.retain(|file| {
