@@ -22,26 +22,30 @@ case "$2" in
 esac
 EOF
 chmod +x tools/curl
-run() { sh "$installer" >result 2>&1 || { cat result; exit 1; }; }
+# Some shells retain assignments made before a function call. Scope each
+# scenario to the installer process so one simulated failure cannot leak.
+run() { env "$@" sh "$installer" >result 2>&1 || { cat result; exit 1; }; }
 reject() {
-    if sh "$installer" >result 2>&1; then cat result; exit 1; fi
-    grep -qi "$1" result || { cat result; exit 1; }
+    expected=$1
+    shift
+    if env "$@" sh "$installer" >result 2>&1; then cat result; exit 1; fi
+    grep -qi "$expected" result || { cat result; exit 1; }
 }
 
 run
 grep -q '/releases/latest/download/' urls
 test "$(cage --version)" = 'cage 0.2.0'
-TEST_GLIBC_WARNING=1 reject 'platform compatibility'
-CAGE_VERSION=v0.2.0 run
+reject 'platform compatibility' TEST_GLIBC_WARNING=1
+run CAGE_VERSION=v0.2.0
 grep -q '/releases/download/v0.2.0/' urls
 if [ "$(uname -s)" = Linux ]; then
-    CAGE_LIBC=musl run
+    run CAGE_LIBC=musl
     grep -q 'cage-x86_64-unknown-linux-musl.tar.gz' urls
-    CAGE_LIBC=bad reject 'CAGE_LIBC'
+    reject 'CAGE_LIBC' CAGE_LIBC=bad
 fi
-CAGE_VERSION=v0.3.1 reject 'Expected'
-CAGE_CHANNEL=main CAGE_VERSION=0.2.0 reject 'cannot be combined'
-CAGE_CHANNEL=main run
+reject 'Expected' CAGE_VERSION=v0.3.1
+reject 'cannot be combined' CAGE_CHANNEL=main CAGE_VERSION=0.2.0
+run CAGE_CHANNEL=main
 test "$(cage --version)" = "$TEST_VERSION"
 reject 'CAGE_ALLOW_DOWNGRADE'
 test "$(cage --version)" = "$TEST_VERSION"
@@ -49,7 +53,7 @@ mv "$CAGE_INSTALL_DIR/cage" tools/cage
 ln -s "$PWD/tools/cage" "$CAGE_INSTALL_DIR/cage"
 reject 'CAGE_ALLOW_DOWNGRADE'
 test -L "$CAGE_INSTALL_DIR/cage"
-CAGE_ALLOW_DOWNGRADE=1 run
+run CAGE_ALLOW_DOWNGRADE=1
 grep -q 'higher PATH priority' result
 reject 'CAGE_ALLOW_DOWNGRADE'
 test "$("$CAGE_INSTALL_DIR/cage" --version)" = 'cage 0.2.0'
