@@ -1,8 +1,9 @@
-use super::{stop_and_wait, LaunchedTask};
+use super::{stop_if_interrupted, LaunchedTask};
 use crate::{
     event::VerifyOutcome,
     git::{worktree, RepoContext},
     runner::{
+        plain::PlainTextFilter,
         tailer::{LogTracker, LogUpdate},
         SignalShutdown,
     },
@@ -19,27 +20,46 @@ fn drain_tracker(
     path: &Path,
     output: &mut impl Write,
     last_byte: &mut Option<u8>,
+    filter: Option<&mut PlainTextFilter>,
 ) -> Result<()> {
-    match tracker.poll(path)? {
-        LogUpdate::Appended(bytes) | LogUpdate::Reset(bytes) => {
-            if bytes.is_empty() {
-                return Ok(());
+    let bytes = match tracker.poll(path)? {
+        LogUpdate::Appended(bytes) => {
+            if let Some(filter) = filter {
+                filter.feed(&bytes)
+            } else {
+                bytes
             }
-            output.write_all(&bytes).context("Streaming task output")?;
-            output.flush().context("Flushing task output")?;
-            *last_byte = bytes.last().copied();
         }
-        LogUpdate::Unchanged | LogUpdate::Missing => {}
+        LogUpdate::Reset(bytes) => {
+            if let Some(filter) = filter {
+                filter.reset();
+                filter.feed(&bytes)
+            } else {
+                bytes
+            }
+        }
+        LogUpdate::Unchanged | LogUpdate::Missing => return Ok(()),
+    };
+    if bytes.is_empty() {
+        return Ok(());
     }
+    output.write_all(&bytes).context("Streaming task output")?;
+    output.flush().context("Flushing task output")?;
+    *last_byte = bytes.last().copied();
     Ok(())
 }
 
-pub(super) fn wait_for_tasks(ctx: &RepoContext, launched: &mut [LaunchedTask]) -> Result<()> {
-    let shutdown = SignalShutdown::new()?;
+pub(super) fn wait_for_tasks(
+    ctx: &RepoContext,
+    launched: &mut [LaunchedTask],
+    shutdown: Option<&SignalShutdown>,
+    plain: bool,
+) -> Result<()> {
     let ids: Vec<String> = launched.iter().map(|task| task.id.clone()).collect();
 
     let mut stdout = io::stdout();
     let mut last_byte = None;
+    let mut filter = plain.then(PlainTextFilter::new);
     let mut stream = match launched {
         [task] => match task.log_tracker.take() {
             Some(tracker) => Some((worktree::log_path(ctx, &task.id)?, tracker)),
@@ -48,10 +68,7 @@ pub(super) fn wait_for_tasks(ctx: &RepoContext, launched: &mut [LaunchedTask]) -
         _ => None,
     };
     loop {
-        if shutdown.interrupted() {
-            stop_and_wait(ctx, &ids, Duration::from_secs(3));
-            bail!("Interrupted by signal");
-        }
+        stop_if_interrupted(ctx, &ids, shutdown)?;
         let mut active = false;
         for id in &ids {
             if worktree::is_task_active(ctx, id)? {
@@ -61,16 +78,22 @@ pub(super) fn wait_for_tasks(ctx: &RepoContext, launched: &mut [LaunchedTask]) -
         }
 
         if let Some((path, tracker)) = &mut stream {
-            drain_tracker(tracker, path, &mut stdout, &mut last_byte)?;
+            drain_tracker(tracker, path, &mut stdout, &mut last_byte, filter.as_mut())?;
         }
         if !active {
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    if shutdown.interrupted() {
-        stop_and_wait(ctx, &ids, Duration::from_secs(3));
-        bail!("Interrupted by signal");
+    stop_if_interrupted(ctx, &ids, shutdown)?;
+
+    if let Some(filter) = &mut filter {
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            stdout.write_all(&rest).context("Flushing task output")?;
+            stdout.flush().context("Flushing task output")?;
+            last_byte = rest.last().copied();
+        }
     }
 
     if let [task] = launched {

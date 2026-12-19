@@ -171,15 +171,16 @@ fn single_line(message: &str) -> String {
 
 #[cfg(unix)]
 fn worker_signals() -> Result<Arc<AtomicBool>> {
-    use signal_hook::consts::{SIGHUP, SIGINT};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let terminate = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGTERM, Arc::clone(&terminate))
+        .context("Registering worker termination handler")?;
+    // Terminal signals must not cancel a detached task.
     let flag = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT] {
         let _ = signal_hook::flag::register(signal, Arc::clone(&flag))
             .context("Registering worker signal handler")?;
     }
-    let terminate = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&terminate))
-        .context("Registering worker termination handler")?;
     Ok(terminate)
 }
 
@@ -341,16 +342,18 @@ fn run_worker_inner(
         )),
     };
     // Keep potentially slow temporary file cleanup under the task lease only.
-    let _ = worktree::cleanup_task_tmp_dir(&ctx, &id);
+    let cleanup = worktree::cleanup_task_tmp_dir(&ctx, &id);
+    let result = result.and(cleanup);
     // No stop request can slip between this final check and lease release.
     let transition = worktree::lock_lifecycle(&ctx)?;
     if cancelled() {
         let killed = worktree::record_task_killed(&ctx, &id);
         worktree::remove_stop_sentinel(&ctx, &id)?;
         killed?;
-    } else if let Err(ref err) = result {
+    }
+    if let Err(ref err) = result {
         if *handshake_ok {
-            let _ = worktree::record_task_error(&ctx, &id, &format!("{err:#}"));
+            worktree::record_task_error(&ctx, &id, &format!("{err:#}"))?;
         }
     }
     drop(lease);
@@ -437,15 +440,23 @@ fn run_job(
         cols: WORKER_COLS,
         scrollback: job.scrollback,
     };
+    if cancelled() {
+        return acknowledge_start(job.verify_cmd);
+    }
     let (mut worker, mut guard) =
         spawn_sandboxed_worker(cfg, driver.as_ref(), &job.policy, sink, || {}, |_| {})
             .with_context(|| format!("Starting task {id}"))?;
     acknowledge_start(job.verify_cmd.clone())?;
     let code = loop {
         if cancelled() {
-            let _ = guard.terminate();
-            let _ = worker.kill();
-            let _ = worker.wait_timeout(Duration::from_secs(1));
+            let stopped = guard.terminate();
+            let killed = worker.kill();
+            let waited = worker.wait_timeout(Duration::from_secs(1));
+            stopped.context("Stopping task process tree")?;
+            if waited?.is_none() && worker.try_exit_code().is_none() {
+                killed.context("Stopping PTY child")?;
+                bail!("Timed out reaping PTY child");
+            }
             return Ok(());
         }
         let exited = worker.wait_timeout(WORKER_POLL)?;

@@ -72,6 +72,12 @@ pub(crate) enum Commands {
         /// Wait for completion, streaming output for a single task or a summary table.
         #[arg(long, conflicts_with = "ui")]
         wait: bool,
+        /// Strip ANSI/ConPTY control sequences from streamed --wait output.
+        #[arg(long, requires = "wait", conflicts_with = "raw")]
+        plain: bool,
+        /// Stream raw terminal output bytes during --wait (default).
+        #[arg(long, requires = "wait", conflicts_with = "plain")]
+        raw: bool,
         /// Open the unified dashboard focused on the first launched task.
         #[arg(long, conflicts_with = "wait")]
         ui: bool,
@@ -154,6 +160,12 @@ pub(crate) enum Commands {
         /// Follow a running task's log until it finishes.
         #[arg(short, long)]
         follow: bool,
+        /// Strip ANSI/ConPTY control sequences and emit clean UTF-8 text.
+        #[arg(long, conflicts_with = "raw")]
+        plain: bool,
+        /// Emit raw terminal output bytes without filtering (default).
+        #[arg(long, conflicts_with = "plain")]
+        raw: bool,
     },
     /// Open a task worktree.
     Open {
@@ -233,6 +245,8 @@ pub fn run_cli() -> Result<()> {
             verify,
             verify_timeout,
             wait,
+            plain,
+            raw,
             ui,
             json,
             no_sandbox,
@@ -249,6 +263,8 @@ pub fn run_cli() -> Result<()> {
             verify,
             verify_timeout,
             wait,
+            plain,
+            raw,
             ui,
             json,
             no_sandbox,
@@ -281,7 +297,13 @@ pub fn run_cli() -> Result<()> {
         }
         Commands::List { json } => inspect::list(json)?,
         Commands::Diff { id, stat } => inspect::diff(&id, stat)?,
-        Commands::Logs { id, tail, follow } => inspect::logs(&id, tail, follow)?,
+        Commands::Logs {
+            id,
+            tail,
+            follow,
+            plain,
+            raw,
+        } => inspect::logs(&id, tail, follow, plain && !raw)?,
         Commands::Ui {
             no_sandbox,
             unsafe_verify,

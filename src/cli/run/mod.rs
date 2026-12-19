@@ -22,6 +22,7 @@ use crate::{
     runner::{
         tailer::LogTracker,
         worker::{self, WorkerJob},
+        SignalShutdown,
     },
     sandbox::{self, create_driver, SandboxTier},
 };
@@ -45,6 +46,8 @@ pub(super) struct RunOptions {
     pub(super) verify: Option<String>,
     pub(super) verify_timeout: Option<u64>,
     pub(super) wait: bool,
+    pub(super) plain: bool,
+    pub(super) raw: bool,
     pub(super) ui: bool,
     pub(super) json: bool,
     pub(super) no_sandbox: bool,
@@ -92,11 +95,17 @@ struct ResolvedAgent {
 }
 
 pub(super) fn run(options: RunOptions) -> Result<()> {
+    let shutdown = options.wait.then(SignalShutdown::new).transpose()?;
     let ctx = git::discover(Path::new("."))?;
     let config = CageConfig::load(&ctx.repo_root)?;
-    let mut launched = dispatch(&ctx, &config, &options)?;
+    let mut launched = dispatch(&ctx, &config, &options, shutdown.as_ref())?;
     if options.wait {
-        return wait_for_tasks(&ctx, &mut launched);
+        return wait_for_tasks(
+            &ctx,
+            &mut launched,
+            shutdown.as_ref(),
+            options.plain && !options.raw,
+        );
     }
     if options.ui {
         let focus = launched.first().map(|task| task.id.as_str());
@@ -138,19 +147,48 @@ pub(super) fn run(options: RunOptions) -> Result<()> {
     Ok(())
 }
 
-fn resolve_prompt(options: &RunOptions) -> Result<Option<String>> {
-    resolve_prompt_from(
-        options.prompt.as_deref(),
-        options.prompt_file.as_deref(),
-        options.ui,
-        || {
-            let mut text = String::new();
-            io::stdin()
-                .read_to_string(&mut text)
-                .context("Reading prompt from stdin")?;
-            Ok(text)
-        },
-    )
+fn read_stdin_prompt() -> Result<String> {
+    let mut text = String::new();
+    io::stdin()
+        .read_to_string(&mut text)
+        .context("Reading prompt from stdin")?;
+    Ok(text)
+}
+
+fn resolve_prompt(
+    options: &RunOptions,
+    shutdown: Option<&SignalShutdown>,
+) -> Result<Option<String>> {
+    let prompt = options.prompt.as_deref();
+    let file = options.prompt_file.as_deref();
+    // A restarted stdin or FIFO read may never see EOF. Keep the CLI responsive
+    // to the first signal even before there is a task to stop.
+    if cfg!(unix) && shutdown.is_some() && (prompt == Some("-") || file.is_some()) {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let (tx, rx) = mpsc::channel();
+        let source = file.unwrap_or(Path::new("-")).to_owned();
+        let ui = options.ui;
+        std::thread::Builder::new()
+            .name("prompt-reader".into())
+            .spawn(move || {
+                let _ = tx.send(resolve_prompt_from(
+                    None,
+                    Some(&source),
+                    ui,
+                    read_stdin_prompt,
+                ));
+            })
+            .context("Starting prompt reader")?;
+        loop {
+            check_shutdown(shutdown)?;
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(error) => return Err(error).context("Waiting for prompt reader"),
+            }
+        }
+    }
+    resolve_prompt_from(prompt, file, options.ui, read_stdin_prompt)
 }
 
 fn resolve_prompt_from(
@@ -255,19 +293,37 @@ fn resolve_agents(
     Ok(resolved)
 }
 
+fn check_shutdown(shutdown: Option<&SignalShutdown>) -> Result<()> {
+    if shutdown.is_some_and(SignalShutdown::interrupted) {
+        bail!("Interrupted by signal");
+    }
+    Ok(())
+}
+
 fn dispatch(
     ctx: &RepoContext,
     config: &CageConfig,
     options: &RunOptions,
+    shutdown: Option<&SignalShutdown>,
 ) -> Result<Vec<LaunchedTask>> {
-    let resolved_prompt = resolve_prompt(options)?;
+    check_shutdown(shutdown)?;
+    let prompt = resolve_prompt(options, shutdown);
+    check_shutdown(shutdown)?;
+    let resolved_prompt = prompt?;
     if let Some(id) = &options.resume {
         if options.agent.len() > 1 {
             bail!("--resume cannot be combined with multiple --agent values");
         }
 
-        return dispatch_resume(ctx, config, id, options, resolved_prompt.as_deref())
-            .map(|task| vec![task]);
+        return dispatch_resume_with_shutdown(
+            ctx,
+            config,
+            id,
+            options,
+            resolved_prompt.as_deref(),
+            shutdown,
+        )
+        .map(|task| vec![task]);
     }
     let resolved = resolve_agents(ctx, config, options, resolved_prompt.as_deref())?;
     let disabled = options.no_sandbox || config.sandbox.disable;
@@ -285,6 +341,7 @@ fn dispatch(
 
     for (id, agent) in ids.into_iter().zip(resolved) {
         let result = (|| {
+            check_shutdown(shutdown)?;
             let (record, _, lease) = create_task_record(
                 ctx,
                 config,
@@ -294,6 +351,7 @@ fn dispatch(
                 &verify,
             )?;
             created.push(id);
+            check_shutdown(shutdown)?;
             PreparedLaunch::new(
                 ctx,
                 config,
@@ -323,16 +381,30 @@ fn dispatch(
         }
     }
     let mut launched = Vec::with_capacity(prepared.len());
-    let mut plans = prepared.into_iter();
-    while let Some(plan) = plans.next() {
-        match plan.launch(ctx, options.wait && single) {
-            Ok(task) => launched.push(task),
-            Err(error) => {
-                drop(plans);
-                stop_and_wait(ctx, &created[..launched.len()], Duration::from_secs(5));
-                return Err(rollback_created(ctx, &created, error));
-            }
+    let result = (|| -> Result<()> {
+        for plan in prepared {
+            check_shutdown(shutdown)?;
+            launched.push(plan.launch(ctx, options.wait && single)?);
+            check_shutdown(shutdown)?;
         }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // The iterator has released every unlaunched lease. Keep interrupted
+        // attempts inspectable, just as if the signal arrived in wait_for_tasks.
+        let (started, pending) = created.split_at(launched.len());
+        let interrupted = check_shutdown(shutdown).err();
+        let stopped = stop_and_wait(ctx, started, Duration::from_secs(5));
+        let rollback = if interrupted.is_some() || stopped.is_err() {
+            pending
+        } else {
+            &created
+        };
+        let mut error = interrupted.unwrap_or(error);
+        if let Err(stop) = stopped {
+            error = error.context(format!("Could not stop launched tasks: {stop:#}"));
+        }
+        return Err(rollback_created(ctx, rollback, error));
     }
     Ok(launched)
 }
@@ -418,6 +490,19 @@ fn dispatch_resume(
     request: &RunOptions,
     prompt: Option<&str>,
 ) -> Result<LaunchedTask> {
+    // Dashboard follow-ups are detached from the UI's signal lifetime.
+    dispatch_resume_with_shutdown(ctx, config, id, request, prompt, None)
+}
+
+fn dispatch_resume_with_shutdown(
+    ctx: &RepoContext,
+    config: &CageConfig,
+    id: &str,
+    request: &RunOptions,
+    prompt: Option<&str>,
+    shutdown: Option<&SignalShutdown>,
+) -> Result<LaunchedTask> {
+    check_shutdown(shutdown)?;
     let id = worktree::sanitize_id(id);
     worktree::load_metadata(ctx, &id)?.with_context(|| format!("Unknown task '{id}'"))?;
     let lease = worktree::acquire_launch_lease(ctx, &id)?;
@@ -446,7 +531,7 @@ fn dispatch_resume(
     record.task.agent = Some(resolved.agent_id);
     record.verify_cmd = verify.command;
     record.verify_timeout_secs = verify.timeout_secs;
-    PreparedLaunch::new(
+    let plan = PreparedLaunch::new(
         ctx,
         config,
         record,
@@ -457,8 +542,29 @@ fn dispatch_resume(
             unsafe_verify: request.unsafe_verify,
             append_log: true,
         },
-    )?
-    .launch(ctx, request.wait)
+    )?;
+    if let Err(error) = check_shutdown(shutdown) {
+        // Still holding the launch lease. Only this attempt's temporary files
+        // belong to us, never the resumed checkout.
+        worktree::cleanup_task_tmp_dir(ctx, &id).context("Interrupted by signal")?;
+        worktree::remove_stop_sentinel(ctx, &id).context("Interrupted by signal")?;
+        return Err(error);
+    }
+    let task = plan.launch(ctx, request.wait)?;
+    stop_if_interrupted(ctx, &[id], shutdown)?;
+    Ok(task)
+}
+
+fn stop_if_interrupted(
+    ctx: &RepoContext,
+    ids: &[String],
+    shutdown: Option<&SignalShutdown>,
+) -> Result<()> {
+    if let Err(error) = check_shutdown(shutdown) {
+        stop_and_wait(ctx, ids, Duration::from_secs(3)).context("Interrupted by signal")?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn adapter_auto_approve(

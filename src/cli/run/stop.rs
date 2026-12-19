@@ -87,13 +87,31 @@ fn wait_inactive(ctx: &RepoContext, ids: &[String], timeout: Duration) -> Result
     }
 }
 
-pub(super) fn stop_and_wait(ctx: &RepoContext, ids: &[String], timeout: Duration) {
-    if let Ok(_transition) = worktree::lock_lifecycle(ctx) {
-        for id in ids {
-            if worktree::is_task_active(ctx, id).unwrap_or(false) {
-                let _ = worktree::create_stop_sentinel(ctx, id);
+pub(super) fn stop_and_wait(ctx: &RepoContext, ids: &[String], timeout: Duration) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let transition = worktree::lock_lifecycle(ctx)?;
+    let mut requested = Vec::new();
+    let mut errors = Vec::new();
+    for id in ids {
+        let request = worktree::is_task_active(ctx, id).and_then(|active| {
+            if active {
+                worktree::create_stop_sentinel(ctx, id)?;
+                requested.push(id.clone());
             }
+            Ok(())
+        });
+        if let Err(error) = request {
+            errors.push(format!("{id}: {error:#}"));
         }
     }
-    let _ = wait_inactive(ctx, ids, timeout);
+    drop(transition);
+    if let Err(error) = wait_inactive(ctx, &requested, timeout) {
+        errors.push(format!("{error:#}"));
+    }
+    if !errors.is_empty() {
+        bail!("Stopping tasks failed: {}", errors.join(", "));
+    }
+    Ok(())
 }

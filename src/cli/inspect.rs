@@ -4,6 +4,7 @@ use crate::{
     event::VerifyOutcome,
     git::{self, worktree, RepoContext},
     runner::{
+        plain::{plain_tail_lines, strip_plain, PlainTextFilter},
         tailer::{LogTracker, LogUpdate},
         SignalShutdown,
     },
@@ -179,7 +180,18 @@ fn tail_lines(bytes: &[u8], lines: usize) -> &[u8] {
     &bytes[start..]
 }
 
-pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
+fn write_and_flush(stdout: &mut impl Write, bytes: &[u8], context: &str) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    stdout
+        .write_all(bytes)
+        .with_context(|| context.to_owned())?;
+    stdout.flush().with_context(|| context.to_owned())?;
+    Ok(())
+}
+
+pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool, plain: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
     let id = worktree::sanitize_id(id);
     let initial = worktree::read_log(&ctx, &id)?;
@@ -188,8 +200,18 @@ pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
         || ctx.worktrees_dir.join(&id).is_dir();
     if !follow {
         if let Some(bytes) = initial {
-            let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
-            io::stdout().write_all(output).context("Writing task log")?;
+            let output = if plain {
+                match tail {
+                    Some(lines) => plain_tail_lines(&bytes, lines),
+                    None => strip_plain(&bytes),
+                }
+            } else {
+                tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines))
+                    .to_vec()
+            };
+            io::stdout()
+                .write_all(&output)
+                .context("Writing task log")?;
         } else {
             ensure!(exists, "Unknown task '{id}'");
             println!("No logs recorded for task '{id}'.");
@@ -199,10 +221,24 @@ pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
     ensure!(exists, "Unknown task '{id}'");
     let log_path = worktree::log_path(&ctx, &id)?;
     let mut stdout = io::stdout();
+    let mut filter = PlainTextFilter::new();
     let mut tracker = if let Some(bytes) = initial {
-        let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
-        stdout.write_all(output).context("Writing task log")?;
-        stdout.flush().context("Flushing task log")?;
+        if plain {
+            let output = match tail {
+                Some(lines) => plain_tail_lines(&bytes, lines),
+                None => filter.feed(&bytes),
+            };
+            if tail.is_some() {
+                // Initial tail already emitted complete historical lines; advance
+                // the filter state over the raw log so mid-sequence appends align.
+                let _ = filter.feed(&bytes);
+                let _ = filter.flush_live();
+            }
+            write_and_flush(&mut stdout, &output, "Writing task log")?;
+        } else {
+            let output = tail.map_or(bytes.as_slice(), |lines| tail_lines(&bytes, lines));
+            write_and_flush(&mut stdout, output, "Writing task log")?;
+        }
         LogTracker::from_content(&bytes)
     } else if !worktree::is_task_active(&ctx, &id)? {
         println!("No logs recorded for task '{id}'.");
@@ -213,17 +249,25 @@ pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
     let shutdown = SignalShutdown::new()?;
     loop {
         if shutdown.interrupted() {
+            if plain {
+                write_and_flush(&mut stdout, &filter.finish(), "Flushing followed task log")?;
+            }
             return Ok(());
         }
         let active = worktree::is_task_active(&ctx, &id)?;
         match tracker.poll(&log_path)? {
-            LogUpdate::Appended(bytes) | LogUpdate::Reset(bytes) => {
-                if !bytes.is_empty() {
-                    stdout
-                        .write_all(&bytes)
-                        .context("Writing followed task log")?;
-                    stdout.flush().context("Flushing followed task log")?;
-                }
+            LogUpdate::Appended(bytes) => {
+                let output = if plain { filter.feed(&bytes) } else { bytes };
+                write_and_flush(&mut stdout, &output, "Writing followed task log")?;
+            }
+            LogUpdate::Reset(bytes) => {
+                let output = if plain {
+                    filter.reset();
+                    filter.feed(&bytes)
+                } else {
+                    bytes
+                };
+                write_and_flush(&mut stdout, &output, "Writing followed task log")?;
             }
             LogUpdate::Unchanged | LogUpdate::Missing => {}
         }
@@ -231,6 +275,9 @@ pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool) -> Result<()> {
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
+    }
+    if plain {
+        write_and_flush(&mut stdout, &filter.finish(), "Flushing followed task log")?;
     }
     Ok(())
 }
