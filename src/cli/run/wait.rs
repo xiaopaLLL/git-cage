@@ -151,8 +151,9 @@ fn report_json(ctx: &RepoContext, ids: &[String], require_all: bool) -> Result<(
         let mut record = worktree::load_metadata(ctx, id)?
             .with_context(|| format!("Missing metadata for task '{id}'"))?;
         record.refresh_verification();
+        let active = worktree::is_task_active(ctx, id)?;
         let changes = worktree_change_count(&record);
-        results.push(output::build_task_result(&record, false, changes, now_ms));
+        results.push(output::build_task_result(&record, active, changes, now_ms));
     }
     let summary = output::build_wait_summary(results, require_all, false);
     println!(
@@ -194,6 +195,7 @@ fn report_task_failure(id: &str, record: &WorktreeRecord) -> Result<()> {
     match record.last_exit_code {
         Some(0) => {}
         Some(code) => bail!("Task {id} exited with code {code}"),
+        None if !record.has_run => bail!("Task {id} has not run"),
         None => bail!("Task {id} did not report an exit code"),
     }
     match &record.last_verify {

@@ -1244,7 +1244,7 @@ args = ["-c", "echo b"]
     assert!(no_logs[0]["log_path"].is_null(), "{no_logs}");
     wait_inactive(&ctx, "quiet")?;
 
-    for conflict in ["--wait", "--ui"] {
+    for conflict in ["--ui", "--plain", "--raw"] {
         let out = repo.output(&["run", "--json", conflict, "--", "git", "--version"])?;
         assert!(!out.status.success(), "{conflict} should fail");
         let stderr = String::from_utf8_lossy(&out.stderr);

@@ -483,14 +483,17 @@ pub fn preview_clean(
     id: Option<&str>,
     force: bool,
 ) -> Result<Vec<CleanPreviewItem>> {
+    let branches = cage_branches(ctx)?;
     if let Some(raw) = id {
         validate_id(raw)?;
-        return Ok(preview_clean_task(ctx, raw, force)?.into_iter().collect());
+        return Ok(preview_clean_task(ctx, raw, force, &branches)?
+            .into_iter()
+            .collect());
     }
     let scope = cleanup_scope(ctx)?;
     let mut items = Vec::with_capacity(scope.ids.len());
     for id in &scope.ids {
-        if let Some(item) = preview_clean_task(ctx, id, force)? {
+        if let Some(item) = preview_clean_task(ctx, id, force, &branches)? {
             items.push(item);
         }
     }
@@ -501,6 +504,7 @@ fn preview_clean_task(
     ctx: &RepoContext,
     id: &str,
     force: bool,
+    branches: &[String],
 ) -> Result<Option<CleanPreviewItem>> {
     let metadata_exists = metadata_path(ctx, id)
         .ok()
@@ -512,11 +516,12 @@ fn preview_clean_task(
         .join(id)
         .try_exists()
         .unwrap_or(false);
-    let record = load_metadata(ctx, id)?;
-    let branches = cage_branches(ctx)?;
+    // Keep preview usable even if a task's metadata JSON is corrupted.
+    let record = load_metadata(ctx, id).ok().flatten();
     let resolved_branch = resolve_task_branch(ctx, id, record.as_ref())?;
     let branch = branches
-        .contains(&resolved_branch)
+        .iter()
+        .any(|name| name == &resolved_branch)
         .then_some(resolved_branch);
     let worktree_dir = ctx.worktrees_dir.join(id);
     let worktree_path = worktree_dir.is_dir().then_some(worktree_dir);

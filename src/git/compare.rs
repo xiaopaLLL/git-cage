@@ -79,7 +79,6 @@ pub fn compare_worktrees(
         identical: task_a.worktree_exists && task_b.worktree_exists,
         ..Default::default()
     };
-    let mut diffs = Vec::new();
     for path in union {
         let in_a = changed_a.contains(&path);
         let in_b = changed_b.contains(&path);
@@ -105,15 +104,7 @@ pub fn compare_worktrees(
                 note,
             });
         }
-        if !equal {
-            diffs.push((path, entry_a, entry_b));
-        }
-    }
-    if !stat_only {
-        for (path, entry_a, entry_b) in diffs {
-            if report.truncated {
-                break;
-            }
+        if !stat_only && !equal && !report.truncated {
             let chunk = build_file_diff(&path, &entry_a, &entry_b)?;
             append_diff(&mut report.diff_text, &chunk, &mut report.truncated);
         }

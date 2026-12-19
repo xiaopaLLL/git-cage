@@ -136,8 +136,14 @@ pub(super) fn wait(
 
     // Signal handling only stops this wait command; it never stops background tasks.
     let shutdown = SignalShutdown::new()?;
-    let deadline =
-        timeout_secs.and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
+    let deadline = match timeout_secs {
+        Some(secs) => Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(secs))
+                .context("Timeout value is too large")?,
+        ),
+        None => None,
+    };
     let mut timed_out = false;
     loop {
         if shutdown.interrupted() {

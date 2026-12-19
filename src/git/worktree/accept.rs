@@ -210,11 +210,28 @@ pub(crate) fn sensitive_file(path: &Path) -> bool {
     ) {
         return false;
     }
+    let parent_name = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|part| part.to_string_lossy().to_ascii_lowercase());
+    if (parent_name.as_deref() == Some(".aws") && name == "credentials")
+        || (parent_name.as_deref() == Some(".docker") && name == "config.json")
+    {
+        return true;
+    }
     matches!(
         name.as_str(),
-        ".env" | "id_rsa" | "id_ed25519" | "id_ecdsa" | ".npmrc" | ".pypirc" | "credentials.json"
+        ".env"
+            | ".netrc"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials.json"
     ) || name.starts_with(".env.")
-        || [".pem", ".key", ".p12", ".pfx"]
+        || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
             .iter()
             .any(|suffix| name.ends_with(suffix))
 }

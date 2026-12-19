@@ -77,12 +77,11 @@ pub fn task_diff_with_options(
     options: DiffOptions<'_>,
 ) -> Result<TaskDiffView> {
     let base = base_commit.unwrap_or("HEAD");
-    let mut args = vec!["--no-color"];
+    let mut args = vec!["--no-color", "--no-textconv"];
     let mut exclusions = Vec::new();
     if options.include_untracked {
         let root = fs::symlink_metadata(worktree_dir).context("Checking task worktree")?;
         ensure!(root.is_dir() && !is_link(&root), "Unsafe task worktree");
-        args.push("--no-textconv");
         // Hydrated paths may already be staged. Apply the same literal exclusions
         // to Git's stat and patch, including directory prefixes.
         for path in options.excluded_paths {
@@ -95,10 +94,7 @@ pub fn task_diff_with_options(
     }
     args.extend(["--end-of-options", base, "--"]);
     args.extend(exclusions.iter().map(String::as_str));
-    let mut stat_args = vec!["diff", "--stat"];
-    if options.include_untracked {
-        stat_args.push("--no-ext-diff");
-    }
+    let mut stat_args = vec!["diff", "--stat", "--no-ext-diff"];
     stat_args.extend_from_slice(&args);
     let stat_text = run_git(worktree_dir, &stat_args)?;
     let mut view = TaskDiffView {
