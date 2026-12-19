@@ -144,7 +144,7 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
     ])?;
     for (id, agent, verdict) in [
         ("race-mock-win", "mock-win", "PASS"),
-        ("race-mock-lose", "mock-lose", "FAIL"),
+        ("race-mock-lose", "mock-lose", "FAIL(1)"),
     ] {
         let row = table
             .lines()
@@ -156,7 +156,7 @@ fn race_verify_accept_and_clean_full_flow() -> Result<()> {
             fields.get(2).copied(),
             Some(format!("cage/{id}/work").as_str())
         );
-        assert_eq!(fields.get(3), Some(&"Exited(0)"), "{table}");
+        assert_eq!(fields.get(3), Some(&"EXITED(0)"), "{table}");
         assert_eq!(fields.last(), Some(&verdict), "{table}");
         let record = worktree::load_metadata(&ctx, id)?.unwrap();
         assert_eq!(record.last_exit_code, Some(0));
@@ -283,7 +283,7 @@ fn race_rolls_back_only_new_tasks_and_reports_total_failure() -> Result<()> {
     let table = String::from_utf8(failed.stdout)?;
     assert!(table
         .lines()
-        .any(|row| row.starts_with("race-mock-win") && row.ends_with("FAIL")));
+        .any(|row| row.starts_with("race-mock-win") && row.contains("FAIL(")));
     assert!(table
         .lines()
         .any(|row| row.starts_with("race-mock-error") && row.ends_with('-')));

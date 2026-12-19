@@ -252,6 +252,12 @@ pub(crate) enum Commands {
         /// Discard unmerged branches, uncommitted changes and untracked files.
         #[arg(long)]
         force: bool,
+        /// Preview what would be removed without making any changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the dry-run preview as JSON (requires --dry-run).
+        #[arg(long, requires = "dry_run")]
+        json: bool,
     },
 }
 
@@ -285,7 +291,12 @@ pub fn run_cli() -> Result<()> {
                 report.symlinked.len()
             );
         }
-        Commands::Clean { id, force } => clean(id.as_deref(), force)?,
+        Commands::Clean {
+            id,
+            force,
+            dry_run,
+            json,
+        } => clean(id.as_deref(), force, dry_run, json)?,
         Commands::Doctor => doctor()?,
         Commands::Run {
             agent,

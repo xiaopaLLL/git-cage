@@ -32,6 +32,7 @@ use super::{
     init_cage_dir, resolve_git_dir, run_git, RepoContext,
 };
 use anyhow::{ensure, Context, Result};
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     fs,
@@ -42,6 +43,22 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct WorktreeEntry {
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CleanPreviewItem {
+    pub id: String,
+    pub worktree_path: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub log_exists: bool,
+    pub metadata_exists: bool,
+    pub tmp_dir_exists: bool,
+    pub active: bool,
+    pub dirty: bool,
+    pub unmerged: bool,
+    pub needs_force: bool,
+    pub would_remove: bool,
+    pub blockers: Vec<String>,
 }
 
 fn filtered_id(raw: &str) -> String {
@@ -459,6 +476,91 @@ pub fn clean_all(ctx: &RepoContext, force: bool) -> Result<Vec<String>> {
     drop(transition);
     sweep_orphan_tmp_files(ctx);
     Ok(cleaned)
+}
+
+pub fn preview_clean(
+    ctx: &RepoContext,
+    id: Option<&str>,
+    force: bool,
+) -> Result<Vec<CleanPreviewItem>> {
+    if let Some(raw) = id {
+        validate_id(raw)?;
+        return Ok(preview_clean_task(ctx, raw, force)?.into_iter().collect());
+    }
+    let scope = cleanup_scope(ctx)?;
+    let mut items = Vec::with_capacity(scope.ids.len());
+    for id in &scope.ids {
+        if let Some(item) = preview_clean_task(ctx, id, force)? {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+fn preview_clean_task(
+    ctx: &RepoContext,
+    id: &str,
+    force: bool,
+) -> Result<Option<CleanPreviewItem>> {
+    let metadata_exists = metadata_path(ctx, id)
+        .ok()
+        .is_some_and(|path| path.is_file());
+    let log_exists = log_path(ctx, id).ok().is_some_and(|path| path.is_file());
+    let tmp_dir_exists = ctx
+        .cage_dir
+        .join("tmp")
+        .join(id)
+        .try_exists()
+        .unwrap_or(false);
+    let record = load_metadata(ctx, id)?;
+    let branches = cage_branches(ctx)?;
+    let resolved_branch = resolve_task_branch(ctx, id, record.as_ref())?;
+    let branch = branches
+        .contains(&resolved_branch)
+        .then_some(resolved_branch);
+    let worktree_dir = ctx.worktrees_dir.join(id);
+    let worktree_path = worktree_dir.is_dir().then_some(worktree_dir);
+    if worktree_path.is_none()
+        && branch.is_none()
+        && !metadata_exists
+        && !log_exists
+        && !tmp_dir_exists
+    {
+        return Ok(None);
+    }
+    let active = is_task_active(ctx, id)?;
+    let dirty = worktree_path
+        .as_ref()
+        .is_some_and(|path| path.is_dir() && status_porcelain(path).is_ok_and(|s| !s.is_empty()));
+    let unmerged = branch
+        .as_deref()
+        .is_some_and(|name| ensure_merged(ctx, name).is_err());
+    let needs_force = dirty || unmerged;
+    let mut blockers = Vec::new();
+    if active {
+        blockers.push("task is active (running or verifying)".to_owned());
+    }
+    if !force && dirty {
+        blockers.push("worktree has uncommitted changes (use --force)".to_owned());
+    }
+    if !force && unmerged {
+        blockers.push("branch is not merged into HEAD (use --force)".to_owned());
+    }
+    let would_remove = blockers.is_empty();
+    Ok(Some(CleanPreviewItem {
+        id: id.to_owned(),
+        worktree_path,
+        branch,
+        log_exists,
+        metadata_exists,
+        tmp_dir_exists,
+        active,
+        dirty,
+        unmerged,
+        needs_force,
+        would_remove,
+        blockers,
+    }))
 }
 
 #[cfg(any(windows, test))]

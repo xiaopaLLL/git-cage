@@ -299,8 +299,61 @@ pub(super) fn logs(id: &str, tail: Option<usize>, follow: bool, plain: bool) -> 
     Ok(())
 }
 
-pub(super) fn clean(id: Option<&str>, force: bool) -> Result<()> {
+#[derive(Serialize)]
+struct CleanPreviewJson {
+    schema_version: u32,
+    force: bool,
+    items: Vec<worktree::CleanPreviewItem>,
+}
+
+pub(super) fn clean(id: Option<&str>, force: bool, dry_run: bool, json: bool) -> Result<()> {
     let ctx = git::discover(Path::new("."))?;
+    if dry_run {
+        let items = worktree::preview_clean(&ctx, id, force)?;
+        if json {
+            let payload = CleanPreviewJson {
+                schema_version: crate::cli::output::JSON_SCHEMA_VERSION,
+                force,
+                items,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).context("Encoding clean preview")?
+            );
+            return Ok(());
+        }
+        if items.is_empty() {
+            println!("Nothing to clean.");
+            return Ok(());
+        }
+        for item in items {
+            let verdict = if item.would_remove {
+                "would remove"
+            } else {
+                "blocked"
+            };
+            println!(
+                "{} [{}] branch={} path={} log={} meta={} tmp={} active={} dirty={} unmerged={} needs_force={}",
+                item.id,
+                verdict,
+                item.branch.as_deref().unwrap_or("-"),
+                item.worktree_path
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |p| p.display().to_string()),
+                if item.log_exists { "yes" } else { "no" },
+                if item.metadata_exists { "yes" } else { "no" },
+                if item.tmp_dir_exists { "yes" } else { "no" },
+                if item.active { "yes" } else { "no" },
+                if item.dirty { "yes" } else { "no" },
+                if item.unmerged { "yes" } else { "no" },
+                if item.needs_force { "yes" } else { "no" },
+            );
+            for blocker in item.blockers {
+                println!("  blocker: {blocker}");
+            }
+        }
+        return Ok(());
+    }
     if let Some(id) = id {
         worktree::remove_worktree(&ctx, id, force)?;
         println!("Cleaned {id}");
