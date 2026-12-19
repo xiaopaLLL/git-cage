@@ -13,11 +13,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Build and smoke-test Linux GNU and static musl archives in Ubuntu 22.04. The GNU package checks its glibc requirements before publication.
 - Run `cage verify <id>` or `cage verify --all` to recheck existing tasks with saved commands, timeouts, task leases and verification sandbox settings.
 - CLI and dashboard show `STALE` when successful verification no longer matches the task checkout. Recheck legacy passes after upgrading.
+- **Plain-text terminal log output**: `cage logs <id> --plain` / `--raw` (mutually exclusive; `--plain --tail N` counts visible lines and `--plain --follow` handles log rollover), plus `cage run --wait --plain` / `--raw` via the bounded pure-stdlib `PlainTextFilter` (`src/runner/plain.rs`).
+- **Fast task listing**: `cage list --fast` / `--fast --json` performs 0 Git calls per task, reports `changes: null` / `?`, distinguishes unchecked fingerprinted passes as `PASS?` and legacy un-fingerprinted passes as `STALE`.
+- **Safe untracked file diffs**: `cage diff <id> --include-untracked` (and `--stat --include-untracked`) is read-only, excludes hydrated paths and sensitive files, emits safe binary/symlink summaries, and enforces 64 KiB per-file and 256 KiB total UTF-8-safe caps.
+- **Detailed task inspection**: `cage show <id>` / `--json` (`schema_version = 1`) reports the real persisted `sandbox_tier` (or `unknown` / `null` for legacy records) and never exposes `verify_cmd`, prompts, env vars, or raw command args.
+- **Two-task comparison**: `cage compare <id-a> <id-b>` / `--json` / `--stat` is read-only, handles same/different bases, committed/unstaged/untracked/deleted/binary/sensitive/symlink/missing worktrees, uses neutral `only_a` / `only_b` / `both_modified` with `same_content`, and streams a bounded diff.
+- **Standalone waiting & structured run results**: `cage wait <id...>` / `--all` / `--timeout <seconds>` / `--json` / `--require-all` (Ctrl+C/SIGTERM exits waiting without stopping background workers), `cage run --wait --json` (pure `WaitSummaryJson` on stdout, diagnostics on stderr), and the `--require-all` policy unifying all 9 exit/verify states via `src/cli/output.rs`.
+- **Safe cleanup preview**: `cage clean --dry-run` (`--id`, `--force`, `--json`) is a 100% read-only preview that includes legacy `cage/<id>` branches and blocks active tasks even with `--force`.
+- **TUI enhancements**: `V` for detached non-blocking re-verification, `D` for an extended diff with untracked files plus `n` / `N` (`]` / `[`) file section jumps, `C` for a two-task compare picker & pane, and task-bound async diff/compare replies.
+
+### Changed
+
+- **Reduced redundant Git calls**: `discover()` now makes 3→1 calls in main repos (3→2 in linked worktrees), read-only `status`/`diff` use `--no-optional-locks`, `diff` always passes `--no-ext-diff --no-textconv`, `--stat` skips the full patch, single-status fingerprint+change reuse is used, and bounded `thread::scope` parallelism (max 6 workers) is used in `list` and `ConflictRadar`.
+- **Unified state labels**: Task/verify state labels (`EXITED(code)`, `FAIL(code)`, etc.) are consistent across `list`, `show`, `compare`, `wait`, and `run --wait` via `src/cli/output.rs`.
+- **Broadened `sensitive_file` denylist**: Added coverage for `.netrc`, `.git-credentials`, `*.jks`, `*.keystore`, `.aws/credentials`, and `.docker/config.json`.
 
 ### Fixed
 
 - Check ignored file and directory collisions before merging or squashing into the main checkout.
 - Reject failed, stopped or incomplete tasks by default. Explicit `accept --allow-failed` can override a failed run or check. Stale checks require re-verification.
+- Closed Unix SIGTERM/SIGINT/SIGHUP races during `run --wait` prompt reading, worktree creation, multi-agent partial launch, worker handoff, resume, and auto-verification (registering `SignalShutdown` before `dispatch()`).
+- Streamed `compare` file diffs inline to avoid buffering all file entries in memory; rejected overflowing `--timeout` values in `cage wait`; passed the real `active` state in `run --wait --json`.
 
 ## [0.3.1] - 2026-12-19
 

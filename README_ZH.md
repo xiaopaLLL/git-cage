@@ -204,16 +204,19 @@ cage run -r docs -p "为每个公共方法添加示例"
 | `doctor` | — | 检测 Git、宿主助手、桌面编辑器、宿主沙箱级别，并输出针对当前平台的 `Next Steps` 引导。 |
 | `init` | `--write-config` | 准备 `.cage/`；传入 `--write-config` 时仅在 `.cage.toml` 不存在时写入默认配置。 |
 | `spawn <name>` | `--base <ref>` | 在 `cage/<id>/work` 分支上从 `HEAD` 或指定提交创建工作树并准备环境，不启动后台 Worker。 |
-| `run` | `-a, --agent <a,b>`、`-p, --prompt <text>`、`--prompt-file <PATH>`、`-r, --resume <id>`、`--name <id>`、`--base <ref>`、`--verify <cmd>`、`--verify-timeout <SECONDS>`、`--wait`、`--ui`、`--json`、`--no-sandbox`、`--unsafe-verify`、`--unsafe-auto-approve`、`-- <cmd...>` | 启动独立后台任务或通过 `-r <id>` 续跑已有任务。给 `-p` 或 `--prompt-file` 传入 `-` 可从 stdin 读取 UTF-8 提示词（与 `--ui` 互斥）。默认打印启动的任务 ID 后立即返回终端；`--json` 输出 JSON 数组（`id`、`agent`、`branch`、`path`、`port`、`log_path`）；`--wait` 阻塞等待完成（单任务流式输出，多任务打印汇总表）；`--ui` 打开统一工作台并聚焦首个启动的任务。 |
+| `run` | `-a, --agent <a,b>`、`-p, --prompt <text>`、`--prompt-file <PATH>`、`-r, --resume <id>`、`--name <id>`、`--base <ref>`、`--verify <cmd>`、`--verify-timeout <SECONDS>`、`--wait`、`--require-all`、`--plain`、`--raw`、`--ui`、`--json`、`--no-sandbox`、`--unsafe-verify`、`--unsafe-auto-approve`、`-- <cmd...>` | 启动独立后台 Worker，或通过 `-r <id>` 续跑已有任务。给 `-p` 或 `--prompt-file` 传入 `-` 可从 stdin 读取 UTF-8 提示词（与 `--ui` 互斥）。默认打印启动的任务 ID 后立即返回终端；单独使用 `--json`（不带 `--wait`）输出已启动任务元数据的 JSON 数组（`id`、`agent`、`branch`、`path`、`port`、`log_path`）；`--wait` 阻塞等待并流式输出（多任务打印汇总表），`--wait --json` 仅在 stdout 输出 `WaitSummaryJson`。`--require-all` 必须与 `--wait` 同用，要求所有启动的任务均成功（默认至少一个成功）。`--plain` 从 `--wait` 输出中剥离 ANSI/ConPTY 控制序列，`--raw` 保留原始字节（默认）；两者都要求配合 `--wait`，且彼此互斥、也与 `--json` 互斥。`--ui` 打开 `cage ui` 并聚焦首个启动的任务。 |
 | `stop` | `<id>` \| `--all` | 通过跨平台停止哨兵安全停止指定活动任务或仓库内全部活动任务。 |
 | `ui` | `--no-sandbox`、`--unsafe-verify`、`--unsafe-auto-approve` | 打开全仓库统一实时工作台；选项用于工作台内按 `r` 派发追问任务。 |
-| `list` | `--json` | 以表格或 JSON 显示任务 ID、助手、状态（`ACTIVE`、`VERIFYING`、`EXITED(code)`、`ERROR`、`KILLED`、`IDLE`）、分支、端口、验证结果、耗时（`DURATION`）、改动文件数及 `last_error`（JSON 含 `started_at_ms`、`finished_at_ms`、`duration_ms`、`last_error`）。 |
-| `diff <id>` | `--stat` | 查看相对任务起始提交的改动。加 `--stat` 仅显示统计和未跟踪路径。 |
-| `logs <id>` | `--tail <LINES>`、`-f, --follow` | 输出已保存的终端日志（可只取最后 N 行），或实时跟随运行中任务的日志直至结束。 |
+| `list` | `--fast`、`--json` | 以表格或 JSON 显示任务 ID、助手、状态（`ACTIVE`、`VERIFYING`、`EXITED(code)`、`ERROR`、`KILLED`、`IDLE`）、分支、端口、验证结果、耗时（`DURATION`）、改动文件数及 `last_error`。`--fast` 不对每个任务调用 Git：改动数显示为 `?`（JSON 为 `changes: null`），尚未重新核验指纹的通过结果显示 `PASS?`，旧版缺少指纹的通过结果显示 `STALE`；不带 `--fast` 的普通 `list` 会重新校验指纹并显示 `PASS` 或 `STALE`。JSON 行包含 `started_at_ms`、`finished_at_ms`、`duration_ms`、`changes` 与 `last_error`。 |
+| `show <id>` | `--json` | 显示单个任务的详细元数据与状态，包括实际持久化的 `sandbox_tier`（未记录沙箱级别时，例如旧版元数据，文本显示 `unknown`、JSON 返回 `null`）。绝不暴露 `verify_cmd`、提示词、环境变量或原始命令参数。 |
+| `diff <id>` | `--stat`、`--include-untracked` | 查看相对任务起始提交的改动。`--stat` 仅显示统计和未跟踪路径。`--include-untracked` 为只读操作，额外提供未跟踪文本预览与统计，跳过敏感文件和已水合路径，对二进制/符号链接/非常规文件做安全摘要，且单文件预览上限 64 KiB、总输出上限 256 KiB，并按 UTF-8 安全截断。 |
+| `compare <id-a> <id-b>` | `--stat`、`--json` | 只读比较两个任务：支持相同或不同基线，使用中性措辞（不判定胜者）报告带 `same_content` 的 `only_a`、`only_b` 与 `both_modified` 条目；未传 `--stat` 时附带受大小上限约束的 diff。 |
+| `logs <id>` | `--tail <LINES>`、`-f, --follow`、`--plain`、`--raw` | 输出已保存的终端日志（可只取最后 N 行），或持续跟随运行中任务的日志直至结束。`--plain` 将 ANSI/ConPTY 控制序列剥离为干净的 UTF-8 文本；与 `--tail` 同用时按可见非空行计数。`--raw` 输出未经过滤的原始字节（默认），与 `--plain` 互斥。`--follow` 可正确处理日志回卷。 |
 | `open <id>` | `--with <editor>` | 启动指定编辑器，默认依次检测 `cursor`、`code`、`zed`。 |
 | `verify <id>` 或 `verify --all` | `--cmd <cmd>`、`--verify-timeout <秒>`、`--unsafe-verify` | 在现有任务工作树中重新验收，无需运行 Agent。 |
-| `accept <id>` | `--squash`、`--keep`、`--prune-others`、`--allow-failed` | 检查任务状态与本地文件冲突后合并到当前分支。 |
-| `clean` | `--id <id>`、`--force` | 按 ID 清理单个任务，省略时清理全部任务。 |
+| `accept <id>` | `--squash`、`--keep`、`--prune-others`、`--allow-failed` | 检查任务结果与本地文件冲突后合并到当前分支。合并前始终在任务租约下刷新验证状态，拒绝过期或旧版无指纹的通过结果，直到 `cage verify <id>` 重新通过。 |
+| `wait <ids...>` 或 `wait --all` | `--timeout <SECONDS>`、`--json`、`--require-all` | 等待已有任务完成，但不会停止它们。Ctrl+C/SIGTERM 只退出等待命令，不会停止后台 Worker；达到 `--timeout` 时以非零状态退出。`--json` 在 stdout 输出 `WaitSummaryJson`。默认要求至少一个任务成功，`--require-all` 要求全部目标任务成功。尚未运行的 `spawn` 任务会立即判定失败。 |
+| `clean` | `--id <id>`、`--force`、`--dry-run`、`--json` | 按 ID 清理单个任务，省略 `--id` 时清理全部任务。`--dry-run` 为只读预览（`--json` 必须配合 `--dry-run`）；即使指定 `--force`，活动任务也始终会被阻止清理。未使用 `--dry-run` 时，`--force` 会丢弃未合并分支、本地改动与未跟踪文件。 |
 
 ### 合并前重新验收
 
@@ -223,11 +226,11 @@ cage verify ttl-codex
 cage accept ttl-codex --squash
 ```
 
-验收命令和超时优先沿用任务的保存值，其次使用仓库配置。显式指定的命令和超时会保存，供后续重验和续跑使用。验收沿用原有沙箱策略，`--unsafe-verify` 仅对本次调用生效。使用 `cage stop <id>` 可停止验收。`cage verify --all` 依次检查所有任务，遇到忙碌任务、缺少命令或验收失败会继续检查其余任务，并最终返回非零退出码。没有任务时也会报错。手动验收保留 Agent 的退出状态、错误及执行时间。
+验收命令和超时默认沿用任务保存值，其次使用仓库配置。显式覆盖会保存，供后续验收和续跑使用。验收沿用常规沙箱策略，`--unsafe-verify` 仅对本次调用生效。使用 `cage stop <id>` 可取消验收。`cage verify --all` 依次检查任务，若任一任务忙碌、缺少命令或验收失败，或不存在任何任务，则以非零状态退出。手动验收保留 Agent 的退出状态、错误及执行时间。
 
-自动验收和手动验收都会比对命令执行前后的任务分支、HEAD、暂存区、工作区修改及未被忽略的未跟踪文件，排除环境准备时复制或链接的路径。建议将生成物放在 Git 已忽略的目录。验收时发生改动、通过后又修改代码，或旧版 PASS 缺少匹配快照时，`list`、JSON 和工作台会显示 `STALE`。请执行 `cage verify <id>` 重新验收。快照仅覆盖任务工作树，最终合并还可能包含目标分支的新改动。
+自动验收和手动验收都会比对命令执行前后的任务分支、HEAD、暂存区、工作区修改及未被忽略的未跟踪文件，排除环境准备时复制或链接的路径。建议将生成物放在 Git 已忽略的目录。验收时发生改动、通过后又修改代码，或旧版 PASS 缺少匹配快照时，`list`、JSON 和工作台会显示 `STALE`。请执行 `cage verify <id>` 重新验收。快照仅覆盖任务工作树，最终合并还可能包含目标分支的新改动。`cage list --fast` 会跳过 Git 检查，将未知改动数显示为 `?`（JSON 为 `changes: null`），并将尚未核验指纹的通过结果显示为 `PASS?`；运行不带 `--fast` 的 `cage list` 或 `cage show <id>` 可刷新。
 
-`accept` 持有任务锁时会再次检查结果。验收失败、Worker 出错、任务被停止或 Agent 异常退出时，默认拒绝合并。审查后可在 CLI 显式使用 `--allow-failed`。这个选项无法跳过活动任务锁、过期或进行中的验收以及本地文件保护。未配置验收的成功任务和手动 `spawn` 的任务仍可正常合并。普通合并和压缩合并都会预检主工作区中的忽略文件及文件与目录冲突。被拦截后请先移开冲突文件，再检查任务分支。此时任务分支可能已经生成快照提交，需要重新验收。
+`accept` 持有任务锁时会再次检查结果。验收失败、Worker 出错、任务被停止或 Agent 退出失败时，需要在 CLI 显式传入 `--allow-failed` 批准合并。这个选项无法跳过活动任务锁、过期或进行中的验收以及本地文件保护。未配置验收的任务在成功运行或手动 `spawn` 后仍可正常合并。普通合并和压缩合并都会预检主工作区中的忽略文件及文件与目录冲突。被拦截后请先移开冲突文件，再检查任务分支。此时任务分支可能已经生成快照提交，需要重新验收。
 
 ### 任务 ID、多助手并发与 `-r` 续跑规则
 
@@ -260,7 +263,7 @@ cage accept ttl-codex --squash
 - **仓库级 `accept.lock` 与零 TOCTOU 租约锁：** `accept` 全程持有 `.cage/accept.lock`，防止多终端并发合并破坏主工作区状态；`accept` 与 `clean` 全程按序持有对应任务（以及 `--prune-others` 涉及的全部任务）的 `TaskLease`（`.cage/locks/<id>.lock`），彻底消除检查后释放导致的 TOCTOU 竞态。
 - **`accept` 安全护栏：** 要求主工作区干净，并拒绝在分离 `HEAD` 状态下合并。合并前会自动为任务未提交改动打快照（自动排除环境准备时记录的复制文件和符号链接），并拒绝自动提交未跟踪（`??`）敏感文件以及在 `base_commit` 中不存在的新增/重命名/复制暂存敏感路径（如 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa`）。文件名恰好为 `.env.example`、`.env.sample`、`.env.template` 的模板可通过检查。合并或压缩合并发生冲突时会自动中止并还原主工作区。
 - **默认仅清理胜出任务：** `accept` 成功后默认**只删除被采纳任务的工作树与分支**；使用 `--keep` 保留全部任务，使用 `--prune-others` 一并丢弃其余任务（含未保存改动），两选项互斥。
-- **安全清理 `clean`：** 使用 `git worktree remove` 和 `git branch -d`，默认拒绝清理脏工作树与未合并分支（注意压缩合并后 Git 仍可能视原分支为未合并）。**`--force` 会丢弃未合并分支、本地改动和未跟踪文件。**
+- **安全清理 `clean`：** 使用 `git worktree remove` 和 `git branch -d`，默认拒绝清理脏工作树与未合并分支（注意压缩合并后 Git 仍可能视原分支为未合并）。**`--force` 会丢弃未合并分支、本地改动和未跟踪文件**，但即使使用 `--force`，活动任务仍会被阻止清理。可使用 `cage clean --dry-run [--json]` 只读预览将清理的项目与阻塞原因，不修改任何内容。
 
 ---
 
@@ -275,14 +278,34 @@ cage accept ttl-codex --squash
 | 终端视图 | `r` | 打开 **Follow-up Prompt** 追问输入框（支持 UTF-8 编辑与括号粘贴；`Enter` 派发独立后台 Worker 续跑，`Esc` 取消）。 |
 | 终端视图 | `x` | 对运行中/验证中（`RUN`/`VER`）的任务打开**停止确认框**（`x`/`y`/`Enter` 写入停止哨兵终止任务，`n`/`Esc` 取消）。 |
 | 终端视图 | `d` | 打开彩色 Diff 视图（显示 `--stat` 摘要、相对基线的已提交/未提交改动及未跟踪路径）。 |
-| Diff 视图 | `j` / `k`、`↓` / `↑`、`PgUp` / `PgDn`、`Ctrl+u` / `Ctrl+d` | 滚动 1 行或 10 行（`g` / `Home` 回顶部，`d` / `Esc` 返回终端）。 |
+| 终端视图 | `D` | 打开包含未跟踪文件的 Diff 视图（只读；跳过敏感文件和已水合路径，对二进制/符号链接做安全摘要，单文件上限 64 KiB、总计上限 256 KiB）。 |
+| Diff 视图 | `j` / `k`、`↓` / `↑`、`PgUp` / `PgDn`、`Ctrl+u` / `Ctrl+d` | 滚动 1 行或 10 行（`g` / `Home` 回顶部，`G` / `End` 到底部；`n` / `]` 跳到下一段，`N` / `[` 跳到上一段；`d` / `Esc` 返回终端；`D` 切换是否包含未跟踪文件）。 |
 | 终端视图 | `v` | 打开验证日志（`j`/`k`/上下键滚动，`Home` 回顶部，`v`/`q`/`Enter`/`Esc` 关闭）。 |
+| 终端视图 | `V` | 对所选空闲任务异步重新执行验收（活动任务会被拒绝并显示状态提示）；结果始终绑定到该任务。 |
+| 终端视图 | `C` | 打开比较选择器，将所选任务与另一任务对比（`j`/`k`/方向键选择，`Enter`/`C` 确认，`q`/`Esc` 取消；至少需要两个任务）。 |
+| Compare 视图 | `j` / `k`、`↓` / `↑`、`PgUp` / `PgDn`、`Ctrl+u` / `Ctrl+d` | 滚动 1 行或 10 行（`g` / `Home` 回顶部，`G` / `End` 到底部；`n` / `]` 跳到下一段，`N` / `[` 跳到上一段；`C` / `Esc` 返回终端）。 |
 | 终端视图 | `o` | 用桌面编辑器打开所选工作树。 |
 | 终端视图 | `m` | 打开合并确认框（`m`/`Enter` 普通合并，`s` 压缩合并，`p` 切换是否清理其他任务）。 |
 | 终端视图 | `c` | 清理所选任务（`f` 切换强制清理以丢弃脏工作树或未合并改动，`c`/`Enter` 确认）。 |
 | 任意视图 | `q` / `Ctrl+C` | 立即安全退出 `cage ui`，**绝不终止后台正在运行的 Worker**。 |
 
 确认框中按 `n` 或 `Esc` 取消。
+
+---
+
+## JSON 输出与 CI 自动化
+
+结构化 JSON 负载统一使用 Schema 版本 1（`"schema_version": 1`）：`cage show <id> --json`、`cage compare <id-a> <id-b> --json`、`cage wait ... --json`、`cage run --wait --json` 与 `cage clean --dry-run --json`。`WaitSummaryJson` 包含 `schema_version`、`require_all`、`total`、`succeeded`、`failed`、`success`、`timed_out` 与 `tasks[]`（其中 `TaskResultJson` 条目同样携带 `schema_version`，以及 `id`、`agent`、`branch`、`path`、`state`、`exit_code`、`verify`、`verify_stale`、`started_at_ms`、`finished_at_ms`、`duration_ms`、`changes`、`last_error`、`success`、`failure_reason`）。`compare --json` 额外包含 `same_base`、`identical`、`truncated`、`task_a`、`task_b`、`only_a`、`only_b`、`both_modified`（`path`、`same_content`、`note`）与 `diff_text`；`clean --dry-run --json` 包含 `schema_version`、`force` 与 `items`。`cage list --json` 是任务行的普通数组（`--fast` 下 `changes: null`），不带 `--wait` 的 `cage run --json` 是已启动任务元数据的普通数组；这两个数组不带 `schema_version` 包装。
+
+`cage run --wait --json` 仅在 stdout 输出汇总 JSON（不流式输出日志），失败时以非零状态退出；诊断信息输出到 stderr。使用 `--require-all` 可要求所有启动的任务都成功，而非默认的至少一个成功。`cage wait` 等待已有任务完成但不会停止它们：Ctrl+C/SIGTERM 只退出等待命令并保留后台 Worker 继续运行，达到 `--timeout` 时以非零状态退出，尚未运行的 `spawn` 任务会立即失败。
+
+```bash
+# 在 CI 中启动并等待；要求所有任务通过并捕获结构化输出
+cage run --name ci-a -p "Fix parser" --verify "cargo test" --wait --json --require-all > result.json
+
+# 等待当前全部任务（以启动时快照为准），超时 10 分钟
+cage wait --all --timeout 600 --json
+```
 
 ---
 
@@ -393,6 +416,18 @@ flowchart LR
 - 在未使用 cgroups 的 Unix 系统上，若孙进程调用 `setsid()` 脱离进程组且在其父进程自然退出后仍存活，可能逃逸清理。
 - 在 Windows 上，进程创建与绑定 Job Object 之间存在极短暂窗口（此期间快速退出的命令已做兼容处理，不会误报错误）。
 - `.git/refs/heads/cage/<id>` 的精细写入授权面向 Git 标准 `files` 引用后端，暂未专门适配 `reftable`。
+
+---
+
+## 故障排查
+
+- **`list --fast` 显示 `?` / `PASS?`：** `--fast` 按设计跳过 Git 检查；请运行不带 `--fast` 的 `cage list`（或 `cage show <id>`）获取实时改动数与经指纹核验的 `PASS` / `STALE`。
+- **验收显示 `STALE`：** 验收后工作树发生了改动，或记录早于验证指纹机制。请重新运行 `cage verify <id>`；`accept` 始终会刷新验证状态并拒绝过期的通过结果。
+- **任务显示 `Sandbox Tier: unknown`：** 未持久化沙箱级别（例如旧版元数据）；`show --json` 报告 `sandbox_tier: null`。
+- **日志包含转义码或 ConPTY 噪声：** 使用 `cage logs <id> --plain`（或 `cage run --wait --plain`）。`--plain` 与 `--raw` 不能同时使用。
+- **`diff` 中缺少未跟踪文件或内容被截断：** 传入 `--include-untracked`；敏感文件和已水合路径会被跳过，二进制/符号链接文件仅做摘要，单文件预览上限 64 KiB，总输出上限 256 KiB。
+- **`cage wait` / `run --wait` 在任务仍在运行时退出：** 超时或 Ctrl+C/SIGTERM 只会结束本次等待；请用 `cage list` 查看状态，并用 `cage stop <id>` 停止任务。尚未运行的 `spawn` 任务会立即计为失败。
+- **`clean` 拒绝清理任务：** 即使使用 `--force`，活动任务也会被阻止；请等待其完成或先运行 `cage stop <id>`。可使用 `cage clean --dry-run [--json]` 只读预览将清理的项目与阻塞原因。
 
 ---
 
