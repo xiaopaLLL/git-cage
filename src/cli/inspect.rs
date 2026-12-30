@@ -401,12 +401,53 @@ fn print_probe(probe: ProbeResult) {
     println!("  {:<20} {path}", probe.id);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadStatus {
+    HasCommit,
+    Unborn,
+    OtherError,
+}
+
+fn head_status(repo_root: &Path) -> HeadStatus {
+    let probe = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("LC_ALL", "C").current_dir(repo_root).args(args);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| {
+                k.get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_TRACE"))
+            }) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.output().ok()
+    };
+    if probe(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .is_some_and(|out| out.status.success())
+    {
+        return HeadStatus::HasCommit;
+    }
+    let Some(sym) = probe(&["symbolic-ref", "--quiet", "HEAD"]).filter(|out| out.status.success())
+    else {
+        return HeadStatus::OtherError;
+    };
+    let head_ref = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+    if head_ref.is_empty() {
+        return HeadStatus::OtherError;
+    }
+    match probe(&["show-ref", "--verify", "--quiet", &head_ref]) {
+        Some(out) if out.status.code() == Some(1) && out.stderr.is_empty() => HeadStatus::Unborn,
+        _ => HeadStatus::OtherError,
+    }
+}
+
 pub(super) fn doctor() -> Result<()> {
     let repo_ctx = git::discover(Path::new(".")).ok();
     let config = match &repo_ctx {
         Some(ctx) => CageConfig::load(&ctx.repo_root)?,
         None => CageConfig::default(),
     };
+    let head = repo_ctx.as_ref().map(|ctx| head_status(&ctx.repo_root));
     let tier = detect_host_tier();
     let adapters = probe_adapters(&config);
     let has_agent = adapters.iter().any(|probe| probe.installed_path.is_some());
@@ -440,6 +481,11 @@ pub(super) fn doctor() -> Result<()> {
     if !has_agent {
         println!(
             "  No agent CLI found; raw passthrough `cage run -c --wait -- <cmd...>` works without one."
+        );
+    }
+    if head == Some(HeadStatus::Unborn) {
+        println!(
+            "  Create an initial commit first (creating a task with `cage run -c` defaults to `HEAD`) before running the smoke test."
         );
     }
     println!("  Smoke test: cage run -c smoke --wait -- git status --short --branch");
