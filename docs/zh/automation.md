@@ -34,3 +34,94 @@ cage wait --all --timeout 600 --json
 - `tasks[]` (`TaskResultJson`) — `schema_version`, `id`, `agent`, `branch`, `path`, `state`, `exit_code`, `verify`, `verify_stale`, `started_at_ms`, `finished_at_ms`, `duration_ms`, `changes`, `last_error`, `success`, `failure_reason`.
 - `compare` — `same_base`, `identical`, `truncated`, `task_a`, `task_b`, `only_a`, `only_b`, `both_modified` (`path`, `same_content`, `note`), `diff_text`.
 - `clean --all --dry-run` — `force`, `items`.
+
+## 在 Python 中处理失败结果
+
+`cage run -c <id> --wait --json` 中任务失败时会返回非零退出码，但仍会在 stdout 输出 `schema_version: 1` 的汇总；而启动前失败（例如 `--base` 指定的修订不存在）会在 stderr 输出诊断信息且 stdout 为空。解析 JSON 前应先检查 stdout，避免抛出二次 `JSONDecodeError` 而掩盖原始错误。
+
+```python
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def run_wait_json(repo, args):
+    proc = subprocess.run(
+        ["cage", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    summary = None
+    raw = proc.stdout.strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(data, dict) and data.get("schema_version") == 1:
+                summary = data
+    return proc.returncode, summary, proc.stderr.strip() or raw
+
+
+def init_repo(repo):
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.name", "Example"],
+        ["git", "config", "user.email", "example@local"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+# (task_id, expected_outcome, extra_cage_args, command)
+cases = [
+    ("py-ok", "ok", [], ["git", "status", "--short"]),
+    ("py-fail", "task_failed", [], ["git", "rev-parse", "--verify", "refs/heads/missing"]),
+    ("py-launch-err", "launch_error", ["--base", "refs/heads/missing"], ["git", "status", "--short"]),
+]
+
+unexpected = False
+with tempfile.TemporaryDirectory() as tmp:
+    repo = Path(tmp)
+    init_repo(repo)
+    created = []
+    try:
+        for task_id, expected, extra, cmd in cases:
+            args = ["run", "-c", task_id, *extra, "--wait", "--json", "--", *cmd]
+            code, summary, err = run_wait_json(repo, args)
+            if summary is not None:
+                created.extend(task["id"] for task in summary["tasks"])
+                if code == 0 and summary["success"]:
+                    outcome = "ok"
+                    print(f"{task_id}: ok (exit={code}, summary=yes)")
+                else:
+                    outcome = "task_failed"
+                    reason = summary["tasks"][0]["failure_reason"] if summary["tasks"] else "no tasks"
+                    print(f"{task_id}: task failed (exit={code}, summary=yes, reason={reason})")
+            else:
+                outcome = "launch_error"
+                detail = err.splitlines()[0] if err else "<empty>"
+                print(f"{task_id}: launch error (exit={code}, summary=no, stderr={detail})")
+            if outcome != expected:
+                unexpected = True
+    finally:
+        if created:
+            subprocess.run(
+                ["cage", "clean", "--force", *created],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+
+if unexpected:
+    sys.exit(1)
+```
+
+不带 `--wait` 的后台调用 `cage run -c <id> --json -- git ...` 返回的是已启动任务的 JSON 数组，而不是 `WaitSummaryJson` 对象，因为单次 `run` 可以同时启动多个任务（例如多助手 `-a codex,claude`），并在任务结束前立即返回各任务的启动元数据。清理时请将脚本实际创建的任务 ID 传给 `cage clean --force <id...>`，避免误删仓库中的其他任务。
